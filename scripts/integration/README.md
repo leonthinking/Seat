@@ -1,6 +1,6 @@
 # 本机真实服务集成验证
 
-这些脚本只管理 `theater-dev-jellyfin`、`theater-dev-emby` 两个带当前工作区归属标签的测试容器，以及相同标签的 `theater-dev-{jellyfin,emby}-{config,media,cache}` 专属 Docker volumes，不复用、重置或清理其他容器。只开放本机回环地址端口 18096 / 28096。人工样片源文件和随机测试凭据放在仓库忽略的 `.runtime/` 中。测试账户仅属于这两套空白服务，不是用户现有账户。SeatSix 沿用已有容器、卷和归属标签；测试入口同时识别新旧人工片库与片名。主机和专属卷按直放、转码两种用途复用样片。重建容器只补充卷内缺少的样片及对应说明，目标片库同时索引两种用途后才开始播放验证。
+这些脚本只管理 `theater-dev-jellyfin`、`theater-dev-emby` 两个带当前工作区归属标签的测试容器，以及相同标签的 `theater-dev-{jellyfin,emby}-{config,media,cache}` 专属 Docker volumes，不复用、重置或清理其他容器。只开放本机回环地址端口 18096 / 28096。人工样片源文件和随机测试凭据放在仓库忽略的 `.runtime/` 中。测试账户仅属于这两套空白服务，不是用户现有账户。Seat 沿用已有容器、卷和归属标签；测试入口同时识别新旧人工片库与片名。主机和专属卷按直放、转码两种用途复用样片。重建容器只补充卷内缺少的样片及对应说明，目标片库同时索引两种用途后才开始播放验证。
 
 为避免 macOS 对 Downloads 目录的枚举限制，样片只从 `.runtime/media/` 复制进专属 volume，容器不挂载任何主机目录；配置也在各自独立 volume 中。首次迁移会删除本脚本创建且归属标签匹配的旧 bind-mount 测试容器，再用同一份测试凭据初始化新容器，不删除主机文件。
 
@@ -16,10 +16,10 @@ python3 -B scripts/integration/run.py --no-pull
 
 测试失败、准备失败、Ctrl-C 和 SIGTERM 都会进入收尾；SIGKILL、系统断电无法执行收尾。不同工作区的托管入口使用同一用户锁，同时只允许一个测试会话。本入口明确使用 `orbstack` Docker context，不切换用户默认 context，也不操作环境变量所指向的远程 Docker。收尾前若有其他工作负载启动，保留 OrbStack；外部工具不受此锁约束，因此不要在托管会话收尾的同时启动其他容器任务。
 
-需要额外的播放器或接口验证时，把前台测试命令放在 `--` 后；命令退出即表示测试结束，因此不要传入会立即返回的 `open SeatSix.app` 或后台启动命令：
+需要额外的播放器或接口验证时，把前台测试命令放在 `--` 后；命令退出即表示测试结束，因此不要传入会立即返回的 `open Seat.app` 或后台启动命令：
 
 ```sh
-python3 -B scripts/integration/run.py --no-pull -- .build/debug/SeatSixProbe YOUR_TEST_ARGUMENTS
+python3 -B scripts/integration/run.py --no-pull -- .build/debug/SeatProbe YOUR_TEST_ARGUMENTS
 ```
 
 `setup.py` 的旧调用也转入上述完整流程（包括默认 smoke 验证和收尾），不再作为长驻测试服务器的启动入口。不要手动执行 `orbctl start` / `open -a OrbStack` 来绕过生命周期管理。`smoke.py` 是底层验证步骤，不负责启动环境。
@@ -56,23 +56,23 @@ python3 -B scripts/integration/cleanup.py --purge-test-data
 
 ## 用户提供的服务器
 
-`SeatSixProbe --server` 用于明确授权后的私有服务器联调。配置和报告必须放在忽略的 `.runtime/` 中，不能提交账户、地址、影片清单或证书。配置包含 `kind`、`address`、`username`、`password`、`compatibilityMode`；只有用户核对并批准了完整指纹后，才增加 `approvedFingerprint`。不提供该字段时仍使用系统证书信任。
+`SeatProbe --server` 用于明确授权后的私有服务器联调。配置和报告必须放在忽略的 `.runtime/` 中，不能提交账户、地址、影片清单或证书。配置包含 `kind`、`address`、`username`、`password`、`compatibilityMode`；只有用户核对并批准了完整指纹后，才增加 `approvedFingerprint`。不提供该字段时仍使用系统证书信任。
 
 ```sh
 # 无凭据证书检查：取消 TLS 挑战，不发送登录请求
-.build/debug/SeatSixProbe --server inspect .runtime/user-server.json .runtime/certificate.json
+.build/debug/SeatProbe --server inspect .runtime/user-server.json .runtime/certificate.json
 
 # 已获授权后的登录与媒体库读取，报告包含私有片库信息，权限为 0600
-.build/debug/SeatSixProbe --server inventory .runtime/user-server.json .runtime/catalog.json
+.build/debug/SeatProbe --server inventory .runtime/user-server.json .runtime/catalog.json
 
 # 明确指定一部影片，沿用原有位置短暂播放、回写进度，再用新播放器续播
-.build/debug/SeatSixProbe --server play .runtime/user-server.json .runtime/playback.json ITEM_ID
+.build/debug/SeatProbe --server play .runtime/user-server.json .runtime/playback.json ITEM_ID
 
 # 本地解码倍速：四档真实音视频时钟、暂停改速、seek保速、停止回写及新播放器续播
-.build/debug/SeatSixProbe --server experience .runtime/user-server.json .runtime/experience.json ITEM_ID
+.build/debug/SeatProbe --server experience .runtime/user-server.json .runtime/experience.json ITEM_ID
 
 # 剧集分季查询及前两集独立播放 / 停止 / 回读 / 续播；参数为真实父剧 ID
-.build/debug/SeatSixProbe --server series-play .runtime/user-server.json .runtime/series-play.json SERIES_ID
+.build/debug/SeatProbe --server series-play .runtime/user-server.json .runtime/series-play.json SERIES_ID
 ```
 
 播放验证会改变指定影片的观看进度，只能在用户授权的服务器和影片范围内执行。验证检查真实像素帧、时间推进、停止后的远端位置及全新播放器恢复位置；`play` 模式另外检查第二次停止回写。失败不会输出含令牌的播放地址；原始报告不应直接拷入公开验证记录。

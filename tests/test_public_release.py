@@ -37,8 +37,8 @@ class PublicReleaseTests(unittest.TestCase):
 
 
 class AtomicReleaseTests(unittest.TestCase):
-    name = "SeatSix-0.1.0-universal.dmg"
-    source = "SeatSix-0.1.0-decoder-sources.tar.gz"
+    name = "Seat-0.1.0-universal.dmg"
+    source = "Seat-0.1.0-decoder-sources.tar.gz"
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -47,11 +47,12 @@ class AtomicReleaseTests(unittest.TestCase):
         self.target = self.root / "v0.1.0"
         self.publisher = ROOT / "scripts/publish-release.py"
 
-    def assets(self, directory, data, legacy=False):
+    def assets(self, directory, data, legacy=False, brand="Seat", version="0.1.0"):
         directory.mkdir()
-        payloads = {self.name: data}
+        dmg = f"{brand}-{version}-universal.dmg"
+        payloads = {dmg: data}
         if not legacy:
-            payloads[self.source] = b"source for " + data
+            payloads[f"{brand}-{version}-decoder-sources.tar.gz"] = b"source for " + data
         for name, content in payloads.items():
             (directory / name).write_bytes(content)
             (directory / (name + ".sha256")).write_text(f"{hashlib.sha256(content).hexdigest()}  {name}\n")
@@ -83,6 +84,23 @@ class AtomicReleaseTests(unittest.TestCase):
         self.publish(candidate).check_returncode()
         self.assertEqual((self.target / self.source).read_bytes(), b"source for full")
         self.assertEqual({p.name for p in candidate.iterdir()}, {self.name, self.name + ".sha256"})
+
+    def test_rebranding_upgrades_verified_seatsix_release_only_as_previous_local_set(self):
+        previous_name = "SeatSix-0.1.0-universal.dmg"
+        self.assets(self.target, b"previous", brand="SeatSix")
+        legacy_candidate = self.assets(self.root / "legacy", b"bad", brand="SeatSix")
+        self.assertNotEqual(self.publish(legacy_candidate).returncode, 0)
+        bad = self.target / "SeatSix-0.1.0-decoder-sources.tar.gz.sha256"
+        original = bad.read_bytes()
+        bad.write_bytes(b"invalid")
+        candidate = self.assets(self.root / "next", b"seat")
+        self.assertNotEqual(self.publish(candidate).returncode, 0)
+        self.assertEqual((self.target / previous_name).read_bytes(), b"previous")
+        bad.write_bytes(original)
+        self.publish(candidate).check_returncode()
+        self.assertEqual((self.target / self.name).read_bytes(), b"seat")
+        self.assertFalse((self.target / previous_name).exists())
+        self.assertEqual((candidate / previous_name).read_bytes(), b"previous")
 
     def test_incomplete_candidate_mismatched_hash_and_user_files_keep_previous_release(self):
         self.assets(self.target, b"previous")
@@ -131,7 +149,7 @@ assert sys.argv[1] == "--verify-full-app" and Path(sys.argv[2]).is_dir()
 set -eu
 [[ "$1" == "release" && "$2" == "--full" && -d "$SEATSIX_DECODER_PREFIX" ]]
 [[ "$(cat "$SEATSIX_DECODER_NOTICES/LICENSE")" == "$BUILD_LABEL" ]]
-app="$SEATSIX_PUBLIC_OUTPUT_DIR/SeatSix.app/Contents"
+app="$SEATSIX_PUBLIC_OUTPUT_DIR/Seat.app/Contents"
 mkdir -p "$app"
 cp scripts/Info.plist "$app/Info.plist"
 echo "$BUILD_LABEL" > "$app/signature"
@@ -157,7 +175,9 @@ if sys.argv[1] == "create":
             sys.exit(1)
         time.sleep(0.02)
     volume = Path(sys.argv[sys.argv.index("-srcfolder") + 1])
-    label = (volume / "SeatSix.app/Contents/signature").read_text()
+    assert sys.argv[sys.argv.index("-volname") + 1] == "Seat"
+    assert {path.name for path in volume.iterdir()} == {"Seat.app", "Applications"}
+    label = (volume / "Seat.app/Contents/signature").read_text()
     assert label.strip() == os.environ["BUILD_LABEL"]
     Path(sys.argv[-1]).write_text(label)
 elif os.environ.get("IMAGE_VERIFY_FAILURE") == "1":
@@ -171,20 +191,22 @@ elif os.environ.get("IMAGE_VERIFY_FAILURE") == "1":
         env.pop("SEATSIX_DEVELOPER_ID", None)
         env.pop("SEATSIX_NOTARY_PROFILE", None)
         signed = dict(env, BUILD_LABEL="signed", SEATSIX_DEVELOPER_ID="A" * 40, SEATSIX_NOTARY_PROFILE="test")
+        version = plistlib.loads((scripts / "Info.plist").read_bytes())["CFBundleShortVersionString"]
+        published = self.root / "build/releases" / ("v" + version)
+        published.parent.mkdir(parents=True)
+        self.assets(published, b"previous", legacy=True, brand="SeatSix", version=version)
         runs = [subprocess.Popen([scripts / "package-release.sh"], cwd=self.root, env=environment,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 for environment in (signed, dict(env, BUILD_LABEL="adhoc"))]
         for process in runs:
             output, errors = process.communicate(timeout=20)
             self.assertEqual(process.returncode, 0, (output, errors))
-        version = plistlib.loads((scripts / "Info.plist").read_bytes())["CFBundleShortVersionString"]
-        published = self.root / "build/releases" / ("v" + version)
-        image = published / f"SeatSix-{version}-universal.dmg"
+        image = published / f"Seat-{version}-universal.dmg"
         data = image.read_bytes()
         self.assertIn(data, (b"signed\n", b"adhoc\n"))
         self.assertEqual((published / (image.name + ".sha256")).read_text(),
                          f"{hashlib.sha256(data).hexdigest()}  {image.name}\n")
-        source = published / f"SeatSix-{version}-decoder-sources.tar.gz"
+        source = published / f"Seat-{version}-decoder-sources.tar.gz"
         self.assertEqual(source.read_bytes(), data.strip())
         self.assertEqual((published / (source.name + ".sha256")).read_text(),
                          f"{hashlib.sha256(source.read_bytes()).hexdigest()}  {source.name}\n")

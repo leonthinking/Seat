@@ -20,14 +20,18 @@ output="$PWD/build/releases"
 mkdir -p "$output"
 stage=$(mktemp -d "$output/.stage.XXXXXX")
 assets="$stage/assets"
-name="SeatSix-$version-universal.dmg"
-source_name="SeatSix-$version-decoder-sources.tar.gz"
+name="Seat-$version-universal.dmg"
+source_name="Seat-$version-decoder-sources.tar.gz"
+previous_name="SeatSix-$version-universal.dmg"
+previous_source_name="SeatSix-$version-decoder-sources.tar.gz"
 cleanup() {
   rm -rf "$stage/volume" "$stage/sources"
   rm -f "$stage/notarize.zip"
   # An atomic exchange leaves the old release here. Preserve extra user files.
   if [[ -d "$assets" ]]; then
     rm -f "$assets/$name" "$assets/$name.sha256" "$assets/$source_name" "$assets/$source_name.sha256"
+    rm -f "$assets/$previous_name" "$assets/$previous_name.sha256" \
+      "$assets/$previous_source_name" "$assets/$previous_source_name.sha256"
     rmdir "$assets" || return 1
   fi
   rmdir "$stage"
@@ -40,7 +44,7 @@ python3 scripts/decoder-sources.py "$stage/sources"
 mv "$stage/sources/decoder-sources.tar.gz" "$assets/$source_name"
 SEATSIX_DECODER_PREFIX="$sdk" SEATSIX_DECODER_NOTICES="$stage/sources/ThirdPartyNotices" \
   SEATSIX_PUBLIC_OUTPUT_DIR="$stage/volume" ./scripts/build-app.sh release --full
-app="$stage/volume/SeatSix.app"
+app="$stage/volume/Seat.app"
 python3 scripts/bundle-media-libraries.py --verify-full-app "$app"
 codesign --verify --deep --strict "$app"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
@@ -54,7 +58,7 @@ if [[ -n "$identity" ]]; then
   spctl --assess --type execute "$app"
 fi
 
-hdiutil create -quiet -format UDZO -fs HFS+ -volname "SeatSix" -srcfolder "$stage/volume" "$assets/$name"
+hdiutil create -quiet -format UDZO -fs HFS+ -volname "Seat" -srcfolder "$stage/volume" "$assets/$name"
 if [[ -n "$identity" ]]; then
   codesign --force --timestamp --sign "$identity" "$assets/$name"
   xcrun notarytool submit "$assets/$name" --keychain-profile "$profile" --wait

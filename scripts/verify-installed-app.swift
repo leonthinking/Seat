@@ -12,6 +12,13 @@ struct InstalledAppCheck {
     static func main() async throws {
         guard CommandLine.arguments.count == 3 else { throw InstallError.arguments }
         let appURL = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
+        guard let bundle = Bundle(url: appURL),
+              bundle.bundleIdentifier == "com.theater.mac",
+              bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String == "Seat",
+              bundle.executableURL?.lastPathComponent == "Seat",
+              bundle.url(forResource: "Seat", withExtension: "icns") != nil else {
+            throw InstallError.unexpectedBundle
+        }
         let profile = URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFileURL
         try FileManager.default.createDirectory(
             at: profile.appendingPathComponent("Library/Application Support"), withIntermediateDirectories: true
@@ -21,10 +28,10 @@ struct InstalledAppCheck {
         options.activates = true
         options.environment = ["CFFIXED_USER_HOME": profile.path]
         let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: options)
-        guard app.bundleURL?.resolvingSymlinksInPath() == appURL.resolvingSymlinksInPath() else {
+        defer { if !app.isTerminated { app.terminate() } }
+        guard app.bundleURL?.resolvingSymlinksInPath().path == appURL.resolvingSymlinksInPath().path else {
             throw InstallError.unexpectedBundle
         }
-        defer { if !app.isTerminated { app.terminate() } }
         var consecutive = 0
         for _ in 0..<120 {
             try await Task.sleep(for: .milliseconds(250))
@@ -45,6 +52,6 @@ struct InstalledAppCheck {
         guard app.terminate() else { throw InstallError.failedToQuit }
         for _ in 0..<100 where !app.isTerminated { try await Task.sleep(for: .milliseconds(100)) }
         guard app.isTerminated else { throw InstallError.failedToQuit }
-        print("Installed SeatSix opened a native window in five consecutive observations and quit normally.")
+        print("Installed Seat opened a native window in five consecutive observations and quit normally.")
     }
 }

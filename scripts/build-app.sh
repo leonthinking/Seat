@@ -35,7 +35,7 @@ if [[ ( "$signing_mode" == public || "$signing_mode" == full ) && "$configuratio
   exit 2
 fi
 if [[ "$signing_mode" == local && ( "${SEATSIX_SIGNING_IDENTITY+x}" == x || "${THEATER_SIGNING_IDENTITY+x}" == x ) ]]; then
-  echo 'SeatSix signing: unset signing identity overrides when using --local.' >&2
+  echo 'Seat signing: unset signing identity overrides when using --local.' >&2
   exit 2
 fi
 build_app() {
@@ -61,34 +61,45 @@ build_app() {
     if [[ "$signing_mode" == public ]]; then export SEATSIX_SYSTEM_PLAYER=1; fi
   fi
   mkdir -p "$output_dir"
-  staging_root="$(mktemp -d "$output_dir/.SeatSix.XXXXXX")"
-  staging_app="$staging_root/SeatSix.app"
-  app_path="$output_dir/SeatSix.app"
+  staging_root="$(mktemp -d "$output_dir/.Seat.XXXXXX")"
+  staging_app="$staging_root/Seat.app"
+  app_path="$output_dir/Seat.app"
   previous_app="$app_path"
-  if [[ "$distribution" == false && ! -e "$app_path" && -d "$output_dir/Theater.app" && ! -L "$output_dir/Theater.app" ]]; then
-    previous_app="$output_dir/Theater.app"
+  if [[ "$distribution" == false && ! -e "$app_path" ]]; then
+    for name in SeatSix.app Theater.app; do
+      if [[ -d "$output_dir/$name" && ! -L "$output_dir/$name" ]]; then
+        previous_app="$output_dir/$name"
+        break
+      fi
+    done
   fi
   cleanup() {
     # A missing staged candidate or link means that rename already happened.
-    # Undo those moves before restoring the backups of either original entry.
+    # Undo those moves before restoring the backups of the original entries.
     if [[ -f "$staging_root/publishing" ]]; then
-      if [[ "$distribution" == false && ! -L "$staging_root/legacy-link" && -L "$output_dir/Theater.app" ]]; then
-        mv "$output_dir/Theater.app" "$staging_root/legacy-link" || return 1
-      fi
+      for name in Theater.app SeatSix.app; do
+        alias="$staging_root/link-$name"
+        target="$output_dir/$name"
+        if [[ -f "$staging_root/replace-$name" && ! -L "$alias" && -L "$target" &&
+              "$(readlink "$target")" == "Seat.app" ]]; then
+          mv "$target" "$alias" || return 1
+        fi
+      done
       if [[ ! -e "$staging_app" && -d "$app_path" ]]; then
         mv "$app_path" "$staging_app" || return 1
       fi
     fi
-    for name in SeatSix.app Theater.app; do
+    for name in Seat.app SeatSix.app Theater.app; do
       backup="$staging_root/previous-$name"
       target="$output_dir/$name"
-      if [[ -d "$backup" && ! -e "$target" && ! -L "$target" ]]; then
+      if [[ ( -d "$backup" || -L "$backup" ) && ! -e "$target" && ! -L "$target" ]]; then
         mv "$backup" "$target" || return 1
       fi
     done
     rm -rf "$staging_root"
   }
   trap cleanup EXIT
+  trap 'exit 130' INT
   mkdir -p "$staging_app/Contents/MacOS" "$staging_app/Contents/Resources"
   if [[ "$distribution" == true ]]; then
     slices=()
@@ -96,27 +107,27 @@ build_app() {
     if [[ "$signing_mode" == full ]]; then player=full; fi
     for cpu in arm64 x86_64; do
       args=(--scratch-path "$PWD/.build/$signing_mode" -c release --arch "$cpu")
-      swift build --disable-sandbox "${args[@]}" --product SeatSix \
+      swift build --disable-sandbox "${args[@]}" --product Seat \
         -Xswiftc -file-prefix-map -Xswiftc "$PWD=." -Xcc "-ffile-prefix-map=$PWD=." -Xlinker -S
       bin_path="$(swift build "${args[@]}" --show-bin-path)"
-      slice="$staging_root/SeatSix-$cpu"
-      cp "$bin_path/SeatSix" "$slice"
+      slice="$staging_root/Seat-$cpu"
+      cp "$bin_path/Seat" "$slice"
       python3 scripts/bundle-media-libraries.py "--prepare-$player-slice" "$slice"
       slices+=("$slice")
     done
-    lipo -create "${slices[@]}" -output "$staging_app/Contents/MacOS/SeatSix"
+    lipo -create "${slices[@]}" -output "$staging_app/Contents/MacOS/Seat"
     cp LICENSE "$staging_app/Contents/Resources/LICENSE"
     if [[ "$signing_mode" == full ]]; then
       python3 scripts/bundle-media-libraries.py --install-full-sdk "$SEATSIX_DECODER_PREFIX" "$staging_app"
       cp -R "$notices" "$staging_app/Contents/Resources/ThirdPartyNotices"
     fi
   else
-    swift build --disable-sandbox -c "$configuration" --product SeatSix
+    swift build --disable-sandbox -c "$configuration" --product Seat
     bin_path="$(swift build -c "$configuration" --show-bin-path)"
-    cp "$bin_path/SeatSix" "$staging_app/Contents/MacOS/SeatSix"
-    cp -R "$bin_path/SeatSix_SeatSixApp.bundle" "$staging_app/Contents/Resources/"
+    cp "$bin_path/Seat" "$staging_app/Contents/MacOS/Seat"
+    cp -R "$bin_path/Seat_SeatApp.bundle" "$staging_app/Contents/Resources/"
   fi
-  /bin/bash scripts/build-icon.sh icon/SeatSix.png "$staging_root" "$staging_app/Contents/Resources/SeatSix.icns"
+  /bin/bash scripts/build-icon.sh icon/Seat.png "$staging_root" "$staging_app/Contents/Resources/Seat.icns"
   cp scripts/Info.plist "$staging_app/Contents/Info.plist"
   if [[ "$distribution" == true ]]; then
     python3 scripts/sign-app.py "$staging_app" --public
@@ -150,5 +161,5 @@ os.fchmod(lock_fd, 0o600)
 fcntl.flock(lock_fd, fcntl.LOCK_EX)
 os.set_inheritable(lock_fd, True)
 command = "set -euo pipefail\n" + sys.argv[4] + '\nbuild_app "$1" "$2"\n'
-os.execv("/bin/bash", ["/bin/bash", "-c", command, "seatsix-build", sys.argv[2], sys.argv[3]])
+os.execv("/bin/bash", ["/bin/bash", "-c", command, "seat-build", sys.argv[2], sys.argv[3]])
 PY

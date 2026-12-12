@@ -30,7 +30,7 @@ _SAFE_HEADERS = {
     "if-unmodified-since", "cache-control",
 }
 _AUTHORIZATION = (
-    'MediaBrowser Client="SeatSix Capability Audit", Device="Mac", '
+    'MediaBrowser Client="Seat Capability Audit", Device="Mac", '
     'DeviceId="theater-readonly-capability-audit", Version="0.1"'
 )
 _ID = r"[A-Za-z0-9_.~-]+"

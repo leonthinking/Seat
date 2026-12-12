@@ -80,6 +80,7 @@ class PublicSourceTests(unittest.TestCase):
                 self.assertNotIn(name.split("/")[0], {".git", ".runtime", "build", "work", "outputs", "prototype"})
                 self.assertFalse(name.startswith(("docs/native-verification/", "docs/prototype-previews/")))
         for required in ("README.md", "LICENSE", "Package.swift", "scripts/build-app.sh",
+                         "icon/Seat.png", "Sources/SeatApp/Resources/SeatMark.png",
                          "scripts/test.sh", ".github/workflows/release.yml", "scripts/package-release.sh",
                          "scripts/verify-installed-app.swift", "scripts/test-release-decoder.py",
                          "tests/fixtures/hevc-ac3.mkv", "docs/decoder-sources.md",

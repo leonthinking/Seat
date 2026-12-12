@@ -279,10 +279,24 @@ def prepare_distribution_slice(path, full=False):
     run("/usr/bin/strip", "-S", "-x", path)
 
 
-def verify_system_app(app):
-    executable = app / "Contents/MacOS/SeatSix"
+def verify_distribution_metadata(app):
     with (app / "Contents/Info.plist").open("rb") as file:
-        declared = plistlib.load(file)["LSMinimumSystemVersion"]
+        plist = plistlib.load(file)
+    if any(plist.get(key) != "Seat" for key in ("CFBundleName", "CFBundleDisplayName", "CFBundleExecutable")):
+        raise BundleError("Unexpected Seat name in application metadata")
+    if plist.get("CFBundleIdentifier") != "com.theater.mac":
+        raise BundleError("Unexpected Seat bundle identifier")
+    if plist.get("CFBundleIconFile") != "Seat.icns":
+        raise BundleError("Unexpected Seat icon in application metadata")
+    with (app / "Contents/Resources/Seat.icns").open("rb") as file:
+        if file.read(4) != b"icns":
+            raise BundleError("Invalid Seat Finder icon")
+    return plist["LSMinimumSystemVersion"]
+
+
+def verify_system_app(app):
+    executable = app / "Contents/MacOS/Seat"
+    declared = verify_distribution_metadata(app)
     architectures = set(run("/usr/bin/lipo", "-archs", executable).split())
     if architectures != UNIVERSAL_ARCHS:
         raise BundleError(f"Expected an arm64 and x86_64 universal executable: {architectures}")
@@ -329,18 +343,11 @@ def test_bundled_mpv(library):
 
 
 def verify_full_app(app):
-    executable = app / "Contents/MacOS/SeatSix"
+    executable = app / "Contents/MacOS/Seat"
     frameworks = app / "Contents/Frameworks"
     resources = app / "Contents/Resources"
     notices = resources / "ThirdPartyNotices"
-    with (app / "Contents/Info.plist").open("rb") as file:
-        plist = plistlib.load(file)
-    declared = plist.get("LSMinimumSystemVersion")
-    if plist.get("CFBundleExecutable") != executable.name or plist.get("CFBundleIconFile") != "SeatSix.icns":
-        raise BundleError("Unexpected executable or icon in application metadata")
-    with (resources / "SeatSix.icns").open("rb") as file:
-        if file.read(4) != b"icns":
-            raise BundleError("Invalid SeatSix Finder icon")
+    declared = verify_distribution_metadata(app)
     if not (resources / "LICENSE").stat().st_size:
         raise BundleError("Missing application license")
     notice_files = list(notices.rglob("*"))
@@ -395,7 +402,7 @@ def verify_full_app(app):
 
 def bundle(app):
     app = app.resolve(strict=True)
-    executable = app / "Contents/MacOS/SeatSix"
+    executable = app / "Contents/MacOS/Seat"
     frameworks = app / "Contents/Frameworks"
     resources = app / "Contents/Resources"
     # Stage fresh app bundles in build-app.sh. Refuse destructive reuse here.

@@ -12,7 +12,7 @@ from common import API, CREDENTIALS, DEVICE_ID, RUNTIME, SERVERS, fixture_named,
 
 
 PROFILE = {
-    "Name": "SeatSix AVPlayer",
+    "Name": "Seat AVPlayer",
     "MaxStreamingBitrate": 8_000_000,
     "MaxStaticBitrate": 200_000_000,
     "MusicStreamingTranscodingBitrate": 192_000,

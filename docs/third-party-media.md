@@ -2,9 +2,9 @@
 
 ## GitHub 下载版
 
-下载版使用 IINA 项目发布的 Universal 解码库，包括 mpv 0.41.0 和 FFmpeg 9.0.1。SeatSix 将库安装到 `Contents/Frameworks`，移除外部搜索路径并重新签名。构建脚本验证主程序及解码库在 arm64、x86_64 两个切片上均能在 macOS 14 或更高版本运行，并核对每个非系统依赖均可从应用包内解析。
+下载版使用 IINA 项目发布的 Universal 解码库，包括 mpv 0.41.0 和 FFmpeg 9.0.1。Seat 将库安装到 `Contents/Frameworks`，移除外部搜索路径并重新签名。构建脚本验证主程序及解码库在 arm64、x86_64 两个切片上均能在 macOS 14 或更高版本运行，并核对每个非系统依赖均可从应用包内解析。
 
-项目许可位于 `Contents/Resources/LICENSE`，第三方许可和署名位于 `Contents/Resources/ThirdPartyNotices/`。与二进制对应的上游源文件、子模块和补丁可从同一 GitHub Release 的 `SeatSix-版本-decoder-sources.tar.gz` 获取。源码清单中记录固定版本、上游地址和 SHA-256，随附文档说明如何还原构建输入。[解码库源码与构建说明](decoder-sources.md) · [上游二进制发行](https://github.com/iina/deps-buildscripts/releases/tag/iina-1.5.0-release)
+项目许可位于 `Contents/Resources/LICENSE`，第三方许可和署名位于 `Contents/Resources/ThirdPartyNotices/`。与二进制对应的上游源文件、子模块和补丁可从同一 GitHub Release 的 `Seat-版本-decoder-sources.tar.gz` 获取（已发布的 v0.1.0 使用 `SeatSix-` 前缀）。源码清单中记录固定版本、上游地址和 SHA-256，随附文档说明如何还原构建输入。[解码库源码与构建说明](decoder-sources.md) · [上游二进制发行](https://github.com/iina/deps-buildscripts/releases/tag/iina-1.5.0-release)
 
 ## 系统播放版
 
@@ -22,4 +22,4 @@
 
 ## 再分发 libmpv 版
 
-SeatSix 的项目许可为 GPL-3.0-or-later。mpv 和 FFmpeg 的许可取决于编译选项和依赖。重新分发包含这些库的二进制时，要按实际打入包内的版本准备第三方声明、完整许可、对应源码、补丁和构建材料。构建清单会记录本机安装版本，Homebrew 当前软件目录中的源地址可能已指向新版。[mpv 版权说明](https://github.com/mpv-player/mpv/blob/master/Copyright) · [FFmpeg 许可说明](https://ffmpeg.org/legal.html) · [Homebrew mpv 配方](https://formulae.brew.sh/formula/mpv)
+Seat 的项目许可为 GPL-3.0-or-later。mpv 和 FFmpeg 的许可取决于编译选项和依赖。重新分发包含这些库的二进制时，要按实际打入包内的版本准备第三方声明、完整许可、对应源码、补丁和构建材料。构建清单会记录本机安装版本，Homebrew 当前软件目录中的源地址可能已指向新版。[mpv 版权说明](https://github.com/mpv-player/mpv/blob/master/Copyright) · [FFmpeg 许可说明](https://ffmpeg.org/legal.html) · [Homebrew mpv 配方](https://formulae.brew.sh/formula/mpv)

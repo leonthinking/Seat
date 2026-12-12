@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sign SeatSix builds with a pinned certificate, or explicitly for local use.
+"""Sign Seat builds with a pinned certificate, or explicitly for local use.
 
 The pin contains only a certificate fingerprint and a code requirement. Private
 keys remain in the user's Keychain and are accessed exclusively by codesign.
@@ -63,7 +63,7 @@ def validate_requirement(requirement: str) -> str:
     if re.search(r"\bcdhash\b", requirement, re.IGNORECASE):
         raise SigningError("The signing requirement depends on a build hash; a certificate identity is required.")
     if not re.search(r'\bidentifier\s+"com\.theater\.mac"', requirement):
-        raise SigningError("The signing requirement does not identify SeatSix.")
+        raise SigningError("The signing requirement does not identify Seat.")
     if not re.search(r"\bcertificate\s+(?:leaf|root|\d+)\b", requirement):
         raise SigningError("The signing requirement is missing a certificate constraint.")
     return requirement.strip()
@@ -255,7 +255,7 @@ def sign_public_app(app: Path, identity: str | None, runner=None) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("app", type=Path, help="The complete staged SeatSix.app bundle")
+    parser.add_argument("app", type=Path, help="The complete staged Seat.app bundle")
     parser.add_argument("--pin-file", type=Path, default=DEFAULT_PIN)
     parser.add_argument("--previous-app", type=Path, help="Previously published bundle, if any")
     modes = parser.add_mutually_exclusive_group()
@@ -271,7 +271,7 @@ def main(argv=None) -> int:
         explicit = os.environ.get("SEATSIX_SIGNING_IDENTITY")
         legacy = os.environ.get("THEATER_SIGNING_IDENTITY")
         if explicit is not None and legacy is not None and explicit.upper() != legacy.upper():
-            raise SigningError("Conflicting SeatSix and legacy signing identity overrides.")
+            raise SigningError("Conflicting Seat and legacy signing identity overrides.")
         if explicit is None:
             explicit = legacy
         if args.local:
@@ -279,12 +279,12 @@ def main(argv=None) -> int:
         else:
             sign_app(args.app, args.pin_file, explicit, args.previous_app)
     except SigningError as error:
-        print(f"SeatSix signing: {error}", file=sys.stderr)
+        print(f"Seat signing: {error}", file=sys.stderr)
         return 1
     if args.local:
-        print("SeatSix local ad-hoc signature verified; certificate signing pin unchanged.")
+        print("Seat local ad-hoc signature verified; certificate signing pin unchanged.")
     else:
-        print("SeatSix signature verified; the local signing identity is pinned.")
+        print("Seat signature verified; the local signing identity is pinned.")
     return 0
 
 

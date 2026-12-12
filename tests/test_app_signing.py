@@ -93,7 +93,7 @@ class SigningTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.app = self.make_app("SeatSix.app")
+        self.app = self.make_app("Seat.app")
         self.pin = self.root / ".runtime/signing-identity.json"
 
     def make_app(self, name):
@@ -285,7 +285,7 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(list(self.pin.parent.glob(".signing-identity-*")), [])
 
     def test_arguments_are_literal_and_never_sent_to_shell(self):
-        app = self.make_app("-SeatSix $(touch not-a-command); 'quoted'.app")
+        app = self.make_app("-Seat $(touch not-a-command); 'quoted'.app")
         commands = FakeCommands()
         signing.sign_app(app, self.pin, explicit=FIRST, runner=commands)
         self.assertEqual(commands.signing_calls()[0][-1], str(app))

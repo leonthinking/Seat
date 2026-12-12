@@ -2,7 +2,7 @@
 # Build both Finder and Retina representations from the committed 1024px artwork.
 set -euo pipefail
 source_png="$1"
-iconset="$2/SeatSix.iconset"
+iconset="$2/Seat.iconset"
 output="$3"
 mkdir "$iconset"
 for points in 16 32 128 256 512; do

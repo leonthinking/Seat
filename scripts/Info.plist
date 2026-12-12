@@ -2,10 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>com.theater.mac</string>
-  <key>CFBundleName</key><string>SeatSix</string>
-  <key>CFBundleDisplayName</key><string>SeatSix</string>
-  <key>CFBundleExecutable</key><string>SeatSix</string>
-  <key>CFBundleIconFile</key><string>SeatSix.icns</string>
+  <key>CFBundleName</key><string>Seat</string>
+  <key>CFBundleDisplayName</key><string>Seat</string>
+  <key>CFBundleExecutable</key><string>Seat</string>
+  <key>CFBundleIconFile</key><string>Seat.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>

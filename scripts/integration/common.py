@@ -102,7 +102,7 @@ class API:
         parsed = urllib.parse.urlsplit(url)
         if parsed.hostname != "127.0.0.1" or parsed.port != SERVERS[self.kind]["port"] or parsed.scheme != "http" or parsed.username is not None or parsed.password is not None:
             raise RuntimeError("Refusing a test media URL outside the owned loopback server")
-        auth = f'MediaBrowser Client="SeatSix Integration", Device="Synthetic Fixtures", DeviceId="{DEVICE_ID}", Version="0.1.0"'
+        auth = f'MediaBrowser Client="Seat Integration", Device="Synthetic Fixtures", DeviceId="{DEVICE_ID}", Version="0.1.0"'
         if self.token:
             auth += f', Token="{self.token}"'
         headers = {"Accept": "application/json", "Authorization": auth, "X-Emby-Authorization": auth}

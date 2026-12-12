@@ -1,19 +1,21 @@
-# SeatSix · 六号座
+# Seat
 
-SeatSix 是一款开源的原生 macOS 播放器，可以连接自己的 Emby 或 Jellyfin 服务器，浏览影片和剧集、搜索片库、收藏影片，并把观看进度同步回服务器。下载版内置 libmpv，在 Mac 上直接解码 MKV、HEVC 等格式。首次使用需要一个可访问的媒体服务器及其账户。
+Seat 是一款开源的原生 macOS 播放器，可以连接自己的 Emby 或 Jellyfin 服务器，浏览影片和剧集、搜索片库、收藏影片，并把观看进度同步回服务器。下载版内置 libmpv，在 Mac 上直接解码 MKV、HEVC 等格式。首次使用需要一个可访问的媒体服务器及其账户。
 
 ## 下载与安装
 
-1. 打开本仓库的 **Releases**，下载最新版本的 `SeatSix-版本-universal.dmg`。同一个安装包适用于 **macOS 14 或更高版本**的 Apple Silicon 和 Intel Mac。
-2. 打开 DMG，把 **SeatSix** 拖到 **Applications（应用程序）**，推出磁盘映像后，从“应用程序”打开 SeatSix。
+1. 打开本仓库的 **Releases**，下载 `Seat-版本-universal.dmg`。已发布的 v0.1.0 安装包和应用仍使用发布时的名称 **SeatSix**。同一个安装包适用于 **macOS 14 或更高版本**的 Apple Silicon 和 Intel Mac。
+2. 打开 DMG，把应用拖到 **Applications（应用程序）**，推出磁盘映像后，从“应用程序”打开。
 3. 点击“添加服务器”，选择 Emby 或 Jellyfin，输入服务器地址与账户，登录后勾选要浏览的媒体库。通过局域网连接时，请允许 macOS 的本地网络访问请求。
 
-发布说明列有签名状态。对于标明 **ad-hoc 签名、未经 Apple 公证** 的版本，先将同一 Release 的 DMG 与 `.dmg.sha256` 下载到同一目录，运行以下命令核对文件。若首次打开时 macOS 提示无法验证开发者，确认下载来源后，可在“系统设置 → 隐私与安全性”中对 SeatSix 选择“仍要打开”。[Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)
+发布说明列有签名状态。对于标明 **ad-hoc 签名、未经 Apple 公证** 的版本，先将同一 Release 的 DMG 与 `.dmg.sha256` 下载到同一目录，运行以下命令核对文件。若首次打开时 macOS 提示无法验证开发者，确认下载来源后，可在“系统设置 → 隐私与安全性”中对该应用选择“仍要打开”。以下命令以已发布的 v0.1.0 为例。[Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)
 
 ```sh
 cd ~/Downloads
 shasum -a 256 -c SeatSix-0.1.0-universal.dmg.sha256
 ```
+
+已安装 SeatSix 并升级到 Seat 时，可在确认 Seat 启动后移除旧应用副本。服务器连接、登录状态和播放设置存放在同一份用户数据中。
 
 ## 播放
 
@@ -34,14 +36,14 @@ open build/releases
 brew install mpv ffmpeg python
 export PATH="$(brew --prefix python)/libexec/bin:$PATH"
 ./scripts/build-app.sh release --local
-open build/SeatSix.app
+open build/Seat.app
 ./scripts/test.sh
 ```
 
-如需仅使用系统 AVPlayer，可执行 `./scripts/build-app.sh release --public`，生成 `build/public/SeatSix.app`。此配置可直放支持的 H.264/AAC 文件，其他媒体需要服务器提供 HLS 转码流。
+如需仅使用系统 AVPlayer，可执行 `./scripts/build-app.sh release --public`，生成 `build/public/Seat.app`。此配置可直放支持的 H.264/AAC 文件，其他媒体需要服务器提供 HLS 转码流。
 
 报告问题时，请附上 macOS 版本、Mac 芯片、服务器类型，以及可复现步骤。请隐去地址、账号、访问令牌和私人媒体信息。[发布与维护说明](docs/releases.md)
 
 ## 许可证
 
-SeatSix 项目代码及项目资源采用 GNU General Public License 第 3 版或任何更新版本（GPL-3.0-or-later）。安装包内附有各解码依赖的许可与署名。每个 Release 同时提供该版本的应用源码和解码依赖源码。[项目许可证](LICENSE) · [第三方媒体库说明](docs/third-party-media.md)
+Seat 项目代码及项目资源采用 GNU General Public License 第 3 版或任何更新版本（GPL-3.0-or-later）。安装包内附有各解码依赖的许可与署名。每个 Release 同时提供该版本的应用源码和解码依赖源码。[项目许可证](LICENSE) · [第三方媒体库说明](docs/third-party-media.md)

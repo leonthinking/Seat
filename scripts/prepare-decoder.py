@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the pinned Universal libmpv SDK used to compile SeatSix release builds."""
+"""Prepare the pinned Universal libmpv SDK used to compile Seat release builds."""
 import argparse
 import fcntl
 import hashlib

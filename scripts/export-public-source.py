@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create an independent public SeatSix source tree from reviewed files in a commit."""
+"""Create an independent public Seat source tree from reviewed files in a commit."""
 import argparse
 from pathlib import Path, PurePosixPath
 import re

@@ -9,8 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLISH = ROOT / "scripts/publish-github-release.sh"
-NAME = "SeatSix-0.1.0-universal.dmg"
-SOURCE = "SeatSix-0.1.0-decoder-sources.tar.gz"
+NAME = "Seat-0.1.0-universal.dmg"
+SOURCE = "Seat-0.1.0-decoder-sources.tar.gz"
 TAG = "v0.1.0"
 
 # Model draft creation, upload, download, publication, and an interruption.
@@ -25,6 +25,8 @@ if args[0] == "api":
         print(state.read_text())
 elif args[:2] == ["release", "create"]:
     assert "--draft" in args and not state.exists()
+    assert args[args.index("--title") + 1] == "Seat 0.1.0"
+    assert "把 Seat 拖入" in Path(args[args.index("--notes-file") + 1]).read_text()
     state.write_text("resume")
 elif args[:2] == ["release", "upload"]:
     assert state.read_text() == "resume"

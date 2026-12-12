@@ -19,13 +19,19 @@ class MediaBundleTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
-        self.app = self.file("app/Contents/MacOS/SeatSix")
+        self.app = self.file("app/Contents/MacOS/Seat")
 
     def file(self, name):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("original")
         return path
+
+    def install_distribution_metadata(self):
+        plist = self.file("app/Contents/Info.plist")
+        plist.write_bytes(SCRIPT.with_name("Info.plist").read_bytes())
+        self.file("app/Contents/Resources/Seat.icns").write_bytes(b"icns")
+        return plist
 
     def test_parse_spaces_weak_links_and_universal_duplicates(self):
         output = """/some binary (architecture arm64):
@@ -70,12 +76,12 @@ Load command 4
         self.assertEqual(bundle.version_key("27"), bundle.version_key("27.0.0"))
         path = self.root / "Info.plist"
         with path.open("wb") as file:
-            plistlib.dump({"LSMinimumSystemVersion": "14.0", "CFBundleName": "SeatSix"}, file)
+            plistlib.dump({"LSMinimumSystemVersion": "14.0", "CFBundleName": "Seat"}, file)
         self.assertEqual(bundle.apply_minimum_macos(path, "27.0"), "27.0")
         self.assertEqual(bundle.apply_minimum_macos(path, "10.15"), "27.0")
         with path.open("rb") as file:
             info = plistlib.load(file)
-        self.assertEqual(info["CFBundleName"], "SeatSix")
+        self.assertEqual(info["CFBundleName"], "Seat")
 
     def test_shared_cache_system_dependencies_do_not_need_files(self):
         path = bundle.resolve_dependency("@rpath/libswiftMissing.dylib", self.app,
@@ -158,7 +164,7 @@ Load command 4
 
     def test_universal_system_app_verifies_both_slices_and_rejects_private_paths(self):
         app = self.app.parents[2]
-        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"LSMinimumSystemVersion": "14.0"}))
+        self.install_distribution_metadata()
         clean = bundle.Metadata(("/usr/lib/libSystem.B.dylib",), (), minimum_macos="14.0")
         with mock.patch.object(bundle, "run", return_value="arm64 x86_64"), \
                 mock.patch.object(bundle, "metadata", return_value=clean) as read:
@@ -180,10 +186,7 @@ Load command 4
 
     def test_full_bundle_checks_the_transitive_graph_for_each_architecture_and_initializes_libmpv(self):
         app = self.app.parents[2]
-        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleExecutable": "SeatSix", "CFBundleIconFile": "SeatSix.icns", "LSMinimumSystemVersion": "14.0"
-        }))
-        self.file("app/Contents/Resources/SeatSix.icns").write_bytes(b"icns")
+        self.install_distribution_metadata()
         self.file("app/Contents/Resources/LICENSE")
         self.file("app/Contents/Resources/ThirdPartyNotices/COPYING")
         mpv = self.file("app/Contents/Frameworks/libmpv.2.dylib")
@@ -221,6 +224,18 @@ Load command 4
         (app / "Contents/Resources/ThirdPartyNotices/unsafe").symlink_to("/example")
         with self.assertRaisesRegex(bundle.BundleError, "ThirdPartyNotices"):
             bundle.verify_full_app(app)
+
+    def test_distribution_verifiers_reject_stale_names_or_changed_bundle_identity(self):
+        plist = self.install_distribution_metadata()
+        info = plistlib.loads(plist.read_bytes())
+        app = self.app.parents[2]
+        for key, value in (("CFBundleName", "SeatSix"), ("CFBundleDisplayName", "SeatSix"),
+                           ("CFBundleExecutable", "SeatSix"), ("CFBundleIconFile", "SeatSix.icns"),
+                           ("CFBundleIdentifier", "com.seat.mac")):
+            plist.write_bytes(plistlib.dumps({**info, key: value}))
+            for verifier in (bundle.verify_system_app, bundle.verify_full_app):
+                with self.subTest(key=key, verifier=verifier.__name__), self.assertRaisesRegex(bundle.BundleError, "Unexpected Seat"):
+                    verifier(app)
 
 
 if __name__ == "__main__":

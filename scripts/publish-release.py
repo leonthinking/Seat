@@ -12,11 +12,14 @@ import sys
 def validate(directory, tag, allow_previous_format=False):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError(f"Invalid release version: {tag}")
-    prefix = "SeatSix-" + tag[1:]
-    names = [prefix + "-universal.dmg", prefix + "-decoder-sources.tar.gz"]
+    prefix = "Seat-" + tag[1:]
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError(f"Expected a release directory: {directory}")
     files = {p.name: p for p in directory.iterdir()}
+    legacy_prefix = "SeatSix-" + tag[1:]
+    if allow_previous_format and legacy_prefix + "-universal.dmg" in files:
+        prefix = legacy_prefix
+    names = [prefix + "-universal.dmg", prefix + "-decoder-sources.tar.gz"]
     if allow_previous_format and set(files) == {names[0], names[0] + ".sha256"}:
         names = names[:1]
     if (set(files) != {item for name in names for item in (name, name + ".sha256")}
