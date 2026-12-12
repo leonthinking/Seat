@@ -4,6 +4,56 @@ import XCTest
 @testable import SeatApp
 
 final class SeatChromeTests: XCTestCase {
+    func testWelcomeLoadsNestedTicketWhenMainIconIsMissingOrInvalid() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/SeatApp/Resources/SeatMark.png")
+        for name in ["Missing", "Invalid", "Flat"] {
+            let app = root.appendingPathComponent("\(name).app")
+            let resources = app.appendingPathComponent("Contents/Resources")
+            let package = resources.appendingPathComponent("Seat_SeatApp.bundle")
+            let nested = name == "Flat" ? package : package.appendingPathComponent("Contents/Resources")
+            try files.createDirectory(at: nested, withIntermediateDirectories: true)
+            try files.copyItem(at: source, to: nested.appendingPathComponent("SeatMark.png"))
+            if name == "Invalid" {
+                try Data("broken".utf8).write(to: resources.appendingPathComponent("Seat.icns"))
+            }
+            let bundle = try XCTUnwrap(Bundle(url: app))
+            let icon = try XCTUnwrap(SeatMark.loadArtwork(in: bundle), name)
+            XCTAssertEqual(icon.representations.first?.pixelsWide, 128, name)
+        }
+    }
+
+    func testTicketArtworkMatchesWelcomeThumbnail() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        // Compare rendered pixels so PNG metadata and encoder versions don't affect the result.
+        func pixels(_ path: String, size: Int) throws -> [UInt8] {
+            let data = try Data(contentsOf: root.appendingPathComponent(path))
+            let image = try XCTUnwrap(NSBitmapImageRep(data: data)?.cgImage)
+            XCTAssertEqual(image.width, size)
+            XCTAssertEqual(image.height, size)
+            let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8,
+                bytesPerRow: 128, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 32, height: 32))
+            let rendered = try XCTUnwrap(context.makeImage()?.dataProvider?.data)
+            return Array(rendered as Data)
+        }
+        let master = try pixels("icon/Seat.png", size: 1024)
+        let thumbnail = try pixels("Sources/SeatApp/Resources/SeatMark.png", size: 128)
+        let difference = zip(master, thumbnail).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        XCTAssertLessThan(difference, master.count * 6)
+        XCTAssertEqual(master[3], 0, "Dock margins must be transparent")
+        XCTAssertGreaterThan(master[(12 * 32 + 8) * 4 + 1], 175, "Light ticket stock")
+        XCTAssertGreaterThan(master[(16 * 32 + 14) * 4], 180, "Red play cutout")
+        XCTAssertLessThan(master[(16 * 32 + 14) * 4 + 1], 80)
+    }
+
     func testLargeAndCompactSurfacesKeepDifferentContrastBudgets() {
         let active = policy()
         XCTAssertLessThan(active.tintOpacity(for: .navigation), active.tintOpacity(for: .toolbar))

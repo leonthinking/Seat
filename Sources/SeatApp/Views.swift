@@ -30,19 +30,23 @@ extension View {
 }
 
 struct SeatMark: View {
-    private static let artwork: NSImage? = {
-        let asset = Bundle.main.url(forResource: "Seat", withExtension: "icns")
-            ?? Bundle.main.url(forResource: "Seat_SeatApp", withExtension: "bundle")?
-                .appendingPathComponent("SeatMark.png")
-        return asset.flatMap(NSImage.init(contentsOf:))
-    }()
+    private static let artwork = loadArtwork(in: .main)
+
+    static func loadArtwork(in bundle: Bundle) -> NSImage? {
+        if let url = bundle.url(forResource: "Seat", withExtension: "icns"),
+           let icon = NSImage(contentsOf: url) { return icon }
+        let thumbnail = bundle.url(forResource: "Seat_SeatApp", withExtension: "bundle")
+            .flatMap(Bundle.init(url:))?
+            .url(forResource: "SeatMark", withExtension: "png")
+        return thumbnail.flatMap(NSImage.init(contentsOf:))
+    }
 
     var body: some View {
         Group {
             if let artwork = Self.artwork {
                 Image(nsImage: artwork).resizable().interpolation(.high)
             } else {
-                Image(systemName: "chair.lounge.fill").resizable()
+                Image(systemName: "ticket.fill").resizable()
             }
         }
         .scaledToFit()
