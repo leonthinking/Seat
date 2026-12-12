@@ -4,12 +4,60 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("public_source", ROOT / "scripts/export-public-source.py")
 public_source = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(public_source)
+mac_spec = importlib.util.spec_from_file_location("mac_regression", ROOT / "scripts/mac-regression.py")
+mac_regression = importlib.util.module_from_spec(mac_spec)
+mac_spec.loader.exec_module(mac_regression)
+
+
+class PhysicalMacRegressionTests(unittest.TestCase):
+    def test_retest_invalidates_previous_pass_and_cannot_overwrite_newer_failure(self):
+        with mock.patch.object(mac_regression, "post_status", return_value="12") as post, \
+                mock.patch.object(mac_regression, "run_suite", side_effect=ValueError) as run, \
+                mock.patch.object(mac_regression, "statuses_for") as statuses:
+            statuses.return_value = [{"context": mac_regression.CONTEXT, "creator": {"login": "owner"}, "id": 12}]
+            with self.assertRaises(ValueError):
+                mac_regression.record_run("owner/Seat", "a" * 40)
+            self.assertEqual([c.args[2] for c in post.call_args_list], ["pending", "failure"])
+            statuses.return_value[0]["id"] = 13
+            with self.assertRaises(ValueError):
+                mac_regression.record_run("owner/Seat", "a" * 40)
+            self.assertEqual(post.call_args.args[2], "pending")
+            run.side_effect = None
+            run.return_value = "b" * 64
+            with self.assertRaises(SystemExit):
+                mac_regression.record_run("owner/Seat", "a" * 40)
+            self.assertEqual(post.call_args.args[2], "pending")
+            statuses.return_value[0]["id"] = 12
+            mac_regression.record_run("owner/Seat", "a" * 40)
+            self.assertEqual(post.call_args.args[2], "success")
+
+    def test_only_latest_owner_result_with_log_digest_can_pass(self):
+        passed = {"state": "success", "context": mac_regression.CONTEXT, "creator": {"login": "owner"},
+                  "description": "Full regression passed; log SHA-256 " + "a" * 64}
+        self.assertTrue(mac_regression.verified_status([passed], "owner"))
+        self.assertFalse(mac_regression.verified_status([], "owner"))
+        self.assertFalse(mac_regression.verified_status([passed], "someone-else"))
+        self.assertFalse(mac_regression.verified_status([dict(passed, context="other")], "owner"))
+        for update in ({"state": "failure"}, {"state": "pending"}, {"description": ""}):
+            self.assertFalse(mac_regression.verified_status([dict(passed, **update), passed], "owner"))
+
+    def test_incomplete_or_skipped_regressions_cannot_pass(self):
+        swift = b"Executed 866 tests, with 0 failures (0 unexpected)\n"
+        python = b"Ran 12 tests in 1s\nOK\n"
+        playback = b"Test Case '-[SeatPlaybackTests.MediaAdjustmentTests testDisplayRatioFollowsDecodedPixelAspectRotationAndReplacedMedia]' passed\n"
+        complete = playback + swift + python * 2
+        mac_regression.validate_log(complete)
+        for log in (swift + python * 2, playback + swift + python, playback + python * 2,
+                    complete + b"1 test skipped", complete + b"OK (skipped=1)"):
+            with self.assertRaises(ValueError):
+                mac_regression.validate_log(log)
 
 
 class PublicSourceTests(unittest.TestCase):
@@ -81,7 +129,7 @@ class PublicSourceTests(unittest.TestCase):
                 self.assertFalse(name.startswith(("docs/native-verification/", "docs/prototype-previews/")))
         for required in ("README.md", "LICENSE", "Package.swift", "scripts/build-app.sh",
                          "icon/Seat.png", "Sources/SeatApp/Resources/SeatMark.png",
-                         "scripts/test.sh", ".github/workflows/release.yml", "scripts/package-release.sh",
+                         "scripts/test.sh", "scripts/mac-regression.py", ".github/workflows/release.yml", "scripts/package-release.sh",
                          "scripts/verify-installed-app.swift", "scripts/test-release-decoder.py",
                          "tests/fixtures/hevc-ac3.mkv", "docs/decoder-sources.md",
                          "scripts/decoder-sources.py", "scripts/decoder-sources.lock.json", "scripts/prepare-decoder.py"):

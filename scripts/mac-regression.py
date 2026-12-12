@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Run the complete public checkout on a physical Mac, or verify its GitHub status."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+CONTEXT = "Seat / physical Mac regression"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True, cwd=ROOT).strip()
+
+
+def report(repository, commit):
+    if platform.system() != "Darwin":
+        raise SystemExit("Run the regression on a Mac with accelerated OpenGL.")
+    if output("git", "rev-parse", "HEAD") != commit or output("git", "status", "--porcelain"):
+        raise SystemExit("Run from a clean checkout of the reviewed public commit.")
+    if output("git", "remote", "get-url", "origin") not in {
+        f"https://github.com/{repository}.git", f"git@github.com:{repository}.git"
+    }:
+        raise SystemExit("The checkout must belong to the target repository.")
+    if output("gh", "api", "user", "--jq", ".login") != repository.split("/")[0]:
+        raise SystemExit("Only the repository owner can attest to the full run.")
+    if output("gh", "api", f"repos/{repository}/commits/{commit}", "--jq", ".sha") != commit:
+        raise SystemExit("Unknown remote commit.")
+    record_run(repository, commit)
+
+
+def post_status(repository, commit, state, description):
+    return output("gh", "api", "--method", "POST", f"repos/{repository}/statuses/{commit}",
+                  "-f", f"state={state}", "-f", f"context={CONTEXT}",
+                  "-f", f"description={description}", "--jq", ".id")
+
+
+def record_run(repository, commit):
+    pending = post_status(repository, commit, "pending", "Running full regression on macOS")
+
+    def current():
+        latest = owner_status(statuses_for(repository, commit), repository.split("/")[0])
+        return latest and str(latest["id"]) == pending
+
+    try:
+        digest = run_suite(commit)
+    except BaseException:
+        if current():
+            post_status(repository, commit, "failure", "Full regression failed or was interrupted")
+        raise
+    if not current():
+        raise SystemExit("Regression superseded. Refusing to overwrite a newer result.")
+    post_status(repository, commit, "success", f"Full regression passed; log SHA-256 {digest}")
+
+
+def run_suite(commit):
+    with tempfile.TemporaryDirectory() as temp:
+        checkout = Path(temp) / "checkout"
+        subprocess.run(["git", "clone", "--no-local", "--no-checkout", str(ROOT), checkout], check=True)
+        subprocess.run(["git", "checkout", "--detach", commit], cwd=checkout, check=True)
+        run = subprocess.run(["./scripts/test.sh"], cwd=checkout, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+        log = run.stdout
+        sys.stdout.buffer.write(log)
+        sys.stdout.buffer.flush()
+        run.check_returncode()
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=checkout):
+            raise SystemExit("Tests modified the checkout.")
+        if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip() != commit:
+            raise SystemExit("Checkout changed during tests.")
+        validate_log(log)
+        return hashlib.sha256(log).hexdigest()
+
+
+def validate_log(log):
+    if not re.search(rb"Executed [1-9]\d* tests?, with 0 failures", log):
+        raise ValueError("Missing XCTest result.")
+    if not re.search(rb"MediaAdjustmentTests testDisplayRatioFollowsDecodedPixelAspectRotationAndReplacedMedia\]' passed", log):
+        raise ValueError("Missing accelerated playback test.")
+    if len(re.findall(rb"^Ran [1-9]\d* tests? in ", log, re.M)) < 2:
+        raise ValueError("Missing Python or integration test results.")
+    if re.search(rb"\b[1-9]\d* (?:tests? )?skipped\b|\bskipped=[1-9]|\.\.\. skipped ", log):
+        raise ValueError("A skipped test cannot be counted as a pass.")
+
+
+def statuses_for(repository, commit):
+    return json.loads(output("gh", "api", f"repos/{repository}/commits/{commit}/statuses?per_page=100"))
+
+
+def owner_status(statuses, owner):
+    # GitHub returns statuses newest first. A later failure supersedes older passes.
+    for status in statuses:
+        if status["context"] == CONTEXT and (status.get("creator") or {}).get("login") == owner:
+            return status
+    return None
+
+
+def verified_status(statuses, owner):
+    status = owner_status(statuses, owner)
+    return bool(status and status["state"] == "success" and re.fullmatch(
+        r"Full regression passed; log SHA-256 [0-9a-f]{64}", status.get("description") or ""))
+
+
+def verify(repository, commit):
+    owner = repository.split("/")[0]
+    for _ in range(80):
+        statuses = statuses_for(repository, commit)
+        if verified_status(statuses, owner):
+            print(f"Verified full regression for {repository}@{commit} by {owner}.")
+            return
+        time.sleep(20)
+    raise SystemExit(f"Missing owner-verified physical Mac regression for {commit}.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["report", "verify"])
+    parser.add_argument("repository")
+    parser.add_argument("commit")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit) or not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repository):
+        parser.error("Expected owner/repository and a full commit SHA.")
+    if args.action == "report":
+        report(args.repository, args.commit)
+    else:
+        verify(args.repository, args.commit)

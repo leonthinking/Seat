@@ -7,6 +7,7 @@ concurrency:
   cancel-in-progress: false
 permissions:
   contents: read
+  statuses: read
 jobs:
   test:
     uses: ./.github/workflows/ci.yml
@@ -71,6 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      statuses: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,6 +82,10 @@ jobs:
         with:
           name: release
           path: assets
+      - name: Recheck physical Mac status before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"
       - name: Verify the remote tag and publish the installer, source and checksums
         env:
           GH_TOKEN: ${{ github.token }}

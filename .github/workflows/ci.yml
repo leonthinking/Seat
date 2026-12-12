@@ -6,6 +6,7 @@ on:
   workflow_call:
 permissions:
   contents: read
+  statuses: read
 jobs:
   system-player:
     strategy:
@@ -22,11 +23,27 @@ jobs:
           SEATSIX_SYSTEM_PLAYER: '1'
         run: swift test --disable-sandbox --filter 'testBuildSelectsMatchingProfileAndEngineForAutomaticPlayback|testAutomaticSystemPlaybackNegotiatesHLSForMKVOnEmbyAndJellyfin|testCompatibilityRejectsMKVEvenWhenPathSaysMP4AndNeverOffersTranscode|SettingsViewTests'
       - run: python3 -m unittest discover -s tests -p 'test_public*.py' -v
-  local-player:
+  hosted-regression:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: brew install mpv ffmpeg
-      - run: ./scripts/test.sh
+      - name: Test server APIs, player logic and packaging on the VM
+        run: |
+          swift test --disable-sandbox --filter 'SeatCoreTests\.|SeatProbeTests\.(FixtureName|LibraryCatalogProbe|PrivateReportWriter|SeriesPlaybackProbe|SubtitleSettingsProbe|TrackProbe|UserStateProbe)Tests|SeatAppTests\.(ApplicationModel|ApplicationStorage|PlaybackController|PlaybackWindowGeometry|PlaybackPreferences|ApplicationPreferences|SeriesPlaybackPreferences|ServerAddressForm|TrackLanguagePolicy)Tests'
+          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s scripts/integration -p 'test_*.py' -v
+  physical-mac:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require full regression on a Mac with accelerated OpenGL
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"

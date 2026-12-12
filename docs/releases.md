@@ -19,6 +19,15 @@ version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' scripts/
 
 ## 发布到 GitHub
 
+在公开仓库将已审查的候选提交推到 `main` 后，由仓库所有者在有硬件加速和图形桌面的 Mac 上运行以下命令。它会在独立目录检出同一提交并执行完整的 `./scripts/test.sh`，成功后将日志的 SHA-256 写入该提交的 GitHub 状态。保留本机日志用于复核。
+
+```sh
+python3 scripts/mac-regression.py report leonthinking/Seat "$(git rev-parse HEAD)" > /tmp/seat-mac-regression.log
+shasum -a 256 /tmp/seat-mac-regression.log
+```
+
+托管 Mac 运行系统播放器、服务接口、应用逻辑和打包测试。主分支和发行标签的 Actions 还会核对同一提交的真机状态。等主分支所有任务通过后，再为该提交创建版本标签。只有标签指向同一个提交时才可复用真机结果。
+
 在公开源码仓库为通过测试的提交推送匹配的 `vX.Y.Z` 标签。GitHub Actions 会在 macOS 上从标签构建；在 Apple Silicon 和 Intel 运行器上分别挂载同一份 DMG，复制应用后推出映像，启动安装的应用验证主窗口，并解码样片。两个架构均通过后，工作流创建草稿，上传安装包、解码源码及两份校验文件，重新下载比对内容，再确认远端标签仍指向实际构建的提交后公开。上传中断时可重新运行工作流，继续同一提交创建的草稿。默认发布流程使用 ad-hoc 签名，下载页面会说明首次打开方式。
 
 从含本机开发资料的旧仓库迁移时，在旧仓库运行 `python3 scripts/export-public-source.py /path/to/new/Seat`。目标目录必须尚未存在。该命令按清单从已提交的快照导出公开文件，并保留可执行权限。在新目录建立独立 Git 历史，以此为公开仓库的起点。常规贡献直接在公开仓库内提交。

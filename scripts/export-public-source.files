@@ -118,6 +118,7 @@ scripts/integration/test_helpers.py
 scripts/integration/test_lifecycle.py
 scripts/integration/test_media_bundle.py
 scripts/integration/tls_fixture.py
+scripts/mac-regression.py
 scripts/package-release.sh
 scripts/prepare-decoder.py
 scripts/publish-app.py
