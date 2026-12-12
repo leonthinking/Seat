@@ -88,7 +88,8 @@ def run_suite(commit):
         cache = ROOT / ".runtime/decoder-download"
         log += execute([sys.executable, "scripts/prepare-decoder.py", sdk, "--cache", cache])
         playback = execute(["swift", "test", "--disable-sandbox", "--scratch-path", Path(temp) / "build-sdk",
-                            "-Xlinker", "-rpath", "-Xlinker", sdk / "lib", "--filter", r"SeatPlaybackTests\."],
+                            "-Xlinker", "-rpath", "-Xlinker", sdk / "lib", "--filter",
+                            r"SeatPlaybackTests\.|testShortFixtureSeekStillMeasuresDecodedAudioAndVideo"],
                            playback_environment(sdk))
         validate_sdk_log(playback)
         log += playback
@@ -109,6 +110,7 @@ def validate_sdk_log(log):
     if b"SEAT_RELEASE_SDK_VERIFIED" not in log.splitlines():
         raise ValueError("Release libmpv was not verified in the test process.")
     for name in (b"testSixtyFPSVideoRendersBeyondThirtyFPSAndFramesChange",
+                 b"testShortFixtureSeekStillMeasuresDecodedAudioAndVideo",
                  b"testMKVHEVC10BitAndAC3ActuallyDecodeAndSeek",
                  b"testOutputMuteSurvivesTrackReplacementReloadAndRapidChanges"):
         if b" " + name + b"]' passed" not in log:

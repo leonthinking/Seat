@@ -5,6 +5,21 @@ import SeatPlayback
 
 @MainActor
 final class PlaybackExperienceProbeTests: XCTestCase {
+    func testShortFixtureSeekStillMeasuresDecodedAudioAndVideo() async throws {
+        XCTAssertEqual(LocalDecoderProbe.sampleSeekTarget(duration: 24), 8)
+        XCTAssertEqual(LocalDecoderProbe.sampleSeekTarget(duration: 9), 0)
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("fixtures/hevc-ac3.mkv")
+        let decoded = try await LocalDecoderProbe.play(url: url, start: 2)
+        defer { decoded.engine.shutdown() }
+        decoded.engine.pause()
+        let sample = try await LocalDecoderProbe.verifySampleSeek(decoded.engine)
+        XCTAssertEqual(sample.position, 6, accuracy: 0.15)
+        XCTAssertGreaterThan(sample.audioAdvance, 0.35)
+        XCTAssertGreaterThan(sample.frame.nonBlackPixelCount, 10)
+        XCTAssertGreaterThan(decoded.engine.snapshot.seconds - sample.position, 1.2)
+    }
+
     func testRemainingDurationBudgetIncludesEveryWarmupAndLongAcceptedSample() {
         let rates = PlaybackExperienceProbe.testedRates
         XCTAssertEqual(PlaybackExperienceProbe.requiredRemainingSeconds(for: rates), 80)

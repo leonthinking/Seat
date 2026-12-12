@@ -134,6 +134,16 @@ final class PlaybackWindowGeometryTests: XCTestCase {
         }
     }
 
+    // AppKit can finish its own window updates after the exit notification.
+    // Wait for the asynchronous restore before checking the exact geometry.
+    private func waitForRestore(_ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !ready(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(ready(), "Window was not restored after exiting full screen")
+    }
+
     func testAspectReceivedInFullScreenAppliesOnExit() async throws {
         let window = playerWindow()
         defer { window.close() }
@@ -151,7 +161,8 @@ final class PlaybackWindowGeometryTests: XCTestCase {
         // A late AppKit frame update without a user gesture must still yield to the video fit.
         window.setFrame(NSRect(x: 75, y: 75, width: 900, height: 600), display: false)
         center.post(name: NSWindow.didMoveNotification, object: window)
-        try await Task.sleep(for: .milliseconds(350))
+        let interim = window.frame
+        try await waitForRestore { window.frame != interim }
         assertOpening(window, on: main, ratio: 9.0 / 16)
     }
 
@@ -215,7 +226,7 @@ final class PlaybackWindowGeometryTests: XCTestCase {
         geometry.fitToVideo(aspectRatio: 1)
         XCTAssertEqual(window.frame, main)
         center.post(name: NSWindow.didExitFullScreenNotification, object: window)
-        try await Task.sleep(for: .milliseconds(350))
+        try await waitForRestore { window.frame == fitted }
         XCTAssertEqual(window.frame, fitted)
         window.setFrame(manual, display: false)
         XCTAssertEqual(window.frame, manual)
@@ -238,7 +249,7 @@ final class PlaybackWindowGeometryTests: XCTestCase {
         geometry.reset(aspectRatio: 9.0 / 16)
         XCTAssertEqual(window.frame, second)
         center.post(name: NSWindow.didExitFullScreenNotification, object: window)
-        try await Task.sleep(for: .milliseconds(350))
+        try await waitForRestore { window.frame != self.second }
         assertOpening(window, on: second, ratio: 9.0 / 16)
     }
 

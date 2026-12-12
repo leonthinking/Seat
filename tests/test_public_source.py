@@ -27,6 +27,7 @@ class PhysicalMacRegressionTests(unittest.TestCase):
 
     def test_sdk_requires_startup_decode_seek_and_mute(self):
         names = (b"testSixtyFPSVideoRendersBeyondThirtyFPSAndFramesChange",
+                 b"testShortFixtureSeekStillMeasuresDecodedAudioAndVideo",
                  b"testMKVHEVC10BitAndAC3ActuallyDecodeAndSeek",
                  b"testOutputMuteSurvivesTrackReplacementReloadAndRapidChanges")
         log = b"".join(b"Test Case '-[SeatPlaybackTests.Suite " + name + b"]' passed\n" for name in names)

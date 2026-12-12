@@ -124,6 +124,24 @@ enum LocalDecoderProbe {
         }
     }
 
+    // AVFoundation can queue the last audio packets several seconds before
+    // video ends. Sample before audio-pts disappears, even on short fixtures.
+    static func sampleSeekTarget(duration: Double?) -> Double {
+        guard let duration, duration.isFinite else { return 8 }
+        return duration >= 14 ? 8 : (duration >= 12 ? 6 : 0)
+    }
+
+    static func verifySampleSeek(_ engine: LocalPlaybackEngine) async throws
+        -> (position: Double, frame: DecodedFrameEvidence, audioAdvance: Double) {
+        let target = sampleSeekTarget(duration: engine.snapshot.duration)
+        try await engine.seek(to: target)
+        let sought = engine.snapshot.seconds
+        guard abs(sought - target) < 0.15 else { throw ProbeFailure(message: "本地样片定位不准确") }
+        engine.play()
+        let frame = try await advancingFrame(engine, baseline: sought)
+        return (sought, frame.frame, frame.audioAdvance)
+    }
+
     static func verifyFiles(arguments: [String]) async {
         guard arguments.count >= 2 else { print("Usage: SeatProbe --local-files REPORT FILE..."); exit(2) }
         var results: [[String: Any]] = []
@@ -136,16 +154,13 @@ enum LocalDecoderProbe {
                 let paused = decoded.engine.snapshot.seconds
                 try await Task.sleep(for: .milliseconds(250))
                 guard abs(decoded.engine.snapshot.seconds - paused) < 0.1 else { throw ProbeFailure(message: "暂停失败") }
-                try await decoded.engine.seek(to: 8)
-                let sought = decoded.engine.snapshot.seconds
-                decoded.engine.play()
-                let frame = try await advancingFrame(decoded.engine, baseline: sought)
+                let frame = try await verifySampleSeek(decoded.engine)
                 let state = decoded.engine.snapshot
                 guard (state.audioSampleRate ?? 0) > 0 else { throw ProbeFailure(message: "音频解码未确认") }
                 results.append(["case": index + 1, "success": true, "width": frame.frame.width, "height": frame.frame.height,
                                 "videoCodec": state.videoCodec ?? "", "audioCodec": state.audioCodec ?? "",
                                 "audioSampleRate": state.audioSampleRate ?? 0, "audioChannels": state.audioChannels ?? 0,
-                                "hardwareDecoder": state.hardwareDecoder ?? "software", "seekSeconds": sought,
+                                "hardwareDecoder": state.hardwareDecoder ?? "software", "seekSeconds": frame.position,
                                 "nonBlackPixelCount": frame.frame.nonBlackPixelCount, "audioAdvanceSeconds": frame.audioAdvance, "audioOutput": state.audioOutput ?? "unknown", "advanceSeconds": decoded.advance])
             } catch { results.append(["case": index + 1, "success": false, "message": "本地样片解码、暂停或跳转未通过"]) }
             engine?.shutdown()
