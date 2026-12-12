@@ -9,9 +9,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLISH = ROOT / "scripts/publish-github-release.sh"
-NAME = "Seat-0.1.0-universal.dmg"
-SOURCE = "Seat-0.1.0-decoder-sources.tar.gz"
-TAG = "v0.1.0"
+NAME = "Seat-0.1.1-universal.dmg"
+SOURCE = "Seat-0.1.1-decoder-sources.tar.gz"
+TAG = "v0.1.1"
 
 # Model draft creation, upload, download, publication, and an interruption.
 GH = r'''
@@ -25,8 +25,10 @@ if args[0] == "api":
         print(state.read_text())
 elif args[:2] == ["release", "create"]:
     assert "--draft" in args and not state.exists()
-    assert args[args.index("--title") + 1] == "Seat 0.1.0"
-    assert "把 Seat 拖入" in Path(args[args.index("--notes-file") + 1]).read_text()
+    assert args[args.index("--title") + 1] == "Seat 0.1.1"
+    notes = Path(args[args.index("--notes-file") + 1]).read_text()
+    assert "把 Seat 拖入" in notes
+    assert "SeatSix 现已更名为 Seat" in notes
     state.write_text("resume")
 elif args[:2] == ["release", "upload"]:
     assert state.read_text() == "resume"
@@ -42,7 +44,7 @@ elif args[:2] == ["release", "download"]:
     if os.environ.get("CORRUPT_DOWNLOAD"):
         (output / os.environ["CORRUPT_DOWNLOAD"]).write_bytes(b"corrupt")
     if os.environ.get("MOVE_TAG"):
-        subprocess.run(["git", "-C", os.environ["REMOTE_FIXTURE"], "tag", "-f", "v0.1.0", "HEAD~1"], check=True)
+        subprocess.run(["git", "-C", os.environ["REMOTE_FIXTURE"], "tag", "-f", "v0.1.1", "HEAD~1"], check=True)
 elif args[:2] == ["release", "edit"]:
     assert "--draft=false" in args and state.read_text() == "resume"
     state.write_text("existing")

@@ -27,7 +27,10 @@ state=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' \
   --jq ".[] | select(.tag_name == \"$tag\") | if .draft and ((.body // \"\") | contains(\"$marker\")) then \"resume\" else \"existing\" end")
 case "$state" in
   '')
-    cat > "$work/notes.md" <<NOTES
+    if [[ "$tag" == v0.1.1 ]]; then
+      printf '%s\n\n' 'SeatSix 现已更名为 Seat，图标保留红色影院座椅，去掉了数字 6。升级时请先退出 SeatSix，安装并打开 Seat，确认原有连接、播放设置和观看进度后即可移除旧版应用。' > "$work/notes.md"
+    fi
+    cat >> "$work/notes.md" <<NOTES
 适用于 macOS 14 及以上版本，支持 Apple Silicon 和 Intel。下载 DMG，把 Seat 拖入“应用程序”，然后添加自己的 Emby 或 Jellyfin 服务器。
 
 DMG 内置 libmpv 和 FFmpeg，可在本机解码 MKV、HEVC 等媒体，无需另外安装播放器或解码器。本工作流生成的安装包采用 ad-hoc 签名，首次打开方式与 SHA-256 校验步骤见仓库 README。

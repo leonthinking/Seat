@@ -2,7 +2,7 @@
 
 The full Seat macOS download includes the universal media libraries from IINA's `iina-1.5.0-release` build. The original `iina-deps-fat.zip` SHA-256 is `d6b3bb920f14780ec9c9df22e323e2bf72a5ca2b198473c67bf37581f0a60b6e`. Its source manifest, build options, architecture settings and patch history are available at the exact build commit. [IINA build recipes](https://github.com/iina/deps-buildscripts/tree/f86d54276547df6d14104583ea604af67433f1e1)
 
-Download **SeatSix-0.1.0-decoder-sources.tar.gz** for the published v0.1.0 beside the DMG on the same GitHub Release. It contains the original source archives, commit snapshots for JPEG XL and libplacebo and their submodules, and the five patch files applied to mpv and Rubber Band. `decoder-sources.lock.json` identifies individual versions, source URLs and SHA-256 checksums. Individual source files retain their copyright notices and license terms. The application's `Contents/Resources/ThirdPartyNotices` folder contains copies of the upstream license documents and attributions.
+Download **Seat-0.1.1-decoder-sources.tar.gz** for v0.1.1 beside the DMG on the same GitHub Release. It contains the original source archives, commit snapshots for JPEG XL and libplacebo and their submodules, and the five patch files applied to mpv and Rubber Band. `decoder-sources.lock.json` identifies individual versions, source URLs and SHA-256 checksums. Individual source files retain their copyright notices and license terms. The application's `Contents/Resources/ThirdPartyNotices` folder contains copies of the upstream license documents and attributions.
 
 Seat uses libmpv and FFmpeg with GPL components enabled. The source to Seat itself, including the app packaging scripts, is provided in the GitHub Release's source code download for the same tag. This software is based in part on the work of the Independent JPEG Group. This product includes software developed by the FreeType Project. [FFmpeg build options](https://github.com/iina/deps-buildscripts/blob/f86d54276547df6d14104583ea604af67433f1e1/buildscripts/build-ffmpeg.sh) · [mpv build options](https://github.com/iina/deps-buildscripts/blob/f86d54276547df6d14104583ea604af67433f1e1/buildscripts/build-mpv.sh)
 
@@ -11,8 +11,8 @@ Seat uses libmpv and FFmpeg with GPL components enabled. The source to Seat itse
 On macOS, use Xcode command line tools, Python 3.12 or later, Meson, Ninja, CMake, NASM, autoconf, automake, GNU libtool and pkg-config. Start in a new directory containing the source asset. The restoration command verifies the downloads and patches, then populates the upstream build's local source cache with the package archives and submodule trees.
 
 ```sh
-version=0.1.0
-tar -xzf "SeatSix-${version}-decoder-sources.tar.gz"
+version=0.1.1
+tar -xzf "Seat-${version}-decoder-sources.tar.gz"
 git clone https://github.com/iina/deps-buildscripts.git recipes
 git -C recipes checkout --detach f86d54276547df6d14104583ea604af67433f1e1
 python3 decoder-sources/decoder-sources.py --restore-to recipes/sources

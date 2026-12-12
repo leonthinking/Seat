@@ -1,1 +1,1 @@
-Seat 0.1 — native macOS media server client
+Seat 0.1.1 — native macOS media server client

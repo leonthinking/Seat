@@ -8,11 +8,11 @@ Seat 是一款开源的原生 macOS 播放器，可以连接自己的 Emby 或 J
 2. 打开 DMG，把应用拖到 **Applications（应用程序）**，推出磁盘映像后，从“应用程序”打开。
 3. 点击“添加服务器”，选择 Emby 或 Jellyfin，输入服务器地址与账户，登录后勾选要浏览的媒体库。通过局域网连接时，请允许 macOS 的本地网络访问请求。
 
-发布说明列有签名状态。对于标明 **ad-hoc 签名、未经 Apple 公证** 的版本，先将同一 Release 的 DMG 与 `.dmg.sha256` 下载到同一目录，运行以下命令核对文件。若首次打开时 macOS 提示无法验证开发者，确认下载来源后，可在“系统设置 → 隐私与安全性”中对该应用选择“仍要打开”。以下命令以已发布的 v0.1.0 为例。[Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)
+发布说明列有签名状态。对于标明 **ad-hoc 签名、未经 Apple 公证** 的版本，先将同一 Release 的 DMG 与 `.dmg.sha256` 下载到同一目录，运行以下命令核对文件。若首次打开时 macOS 提示无法验证开发者，确认下载来源后，可在“系统设置 → 隐私与安全性”中对该应用选择“仍要打开”。以下命令适用于 v0.1.1。[Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)
 
 ```sh
 cd ~/Downloads
-shasum -a 256 -c SeatSix-0.1.0-universal.dmg.sha256
+shasum -a 256 -c Seat-0.1.1-universal.dmg.sha256
 ```
 
 已安装 SeatSix 并升级到 Seat 时，可在确认 Seat 启动后移除旧应用副本。服务器连接、登录状态和播放设置存放在同一份用户数据中。
