@@ -66,7 +66,7 @@ enum UserStateProbe {
                 request.httpMethod = "GET"
                 request.setValue("application/json", forHTTPHeaderField: "Accept")
                 request.setValue(token, forHTTPHeaderField: "X-Emby-Token")
-                request.setValue("MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"seatsix-private-server-probe\", Version=\"0.1.1\"", forHTTPHeaderField: "X-Emby-Authorization")
+                request.setValue("MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"seatsix-private-server-probe\", Version=\"\(SeatVersion.current)\"", forHTTPHeaderField: "X-Emby-Authorization")
                 let (data, response) = try await session.data(for: request)
                 guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 4 * 1_024 * 1_024,
                       let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],

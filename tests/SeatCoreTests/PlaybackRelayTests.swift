@@ -265,7 +265,7 @@ private final class RelayTLSFixture: @unchecked Sendable {
     }
 
     static func start(makePlayableMedia: Bool = false, insecureHTTP: Bool = false) async throws -> RelayTLSFixture {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("seatsix-relay-\(UUID().uuidString)")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("seat-relay-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var spawnedProcess: Process?
         var keepResources = false

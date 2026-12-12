@@ -1,6 +1,7 @@
 """Safety regressions for the disposable integration environment, no network."""
 import json
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 import unittest
@@ -14,10 +15,26 @@ import setup
 class IntegrationSafetyTests(unittest.TestCase):
     def test_persisted_fixture_names_and_new_names_work_without_a_second_library(self):
         legacy = {"Name": "Theater Test Movies"}
-        current = {"Name": "SeatSix Test Movies"}
+        previous = {"Name": "SeatSix Test Movies"}
+        current = {"Name": "Seat Test Movies"}
         self.assertIs(common.fixture_named([legacy], "Test Movies"), legacy)
-        self.assertIs(common.fixture_named([legacy, current], "Test Movies"), current)
+        self.assertIs(common.fixture_named([legacy, previous], "Test Movies"), previous)
+        self.assertIs(common.fixture_named([legacy, previous, current], "Test Movies"), current)
         self.assertIsNone(common.fixture_named([{"Name": "Private Movies"}], "Test Movies"))
+
+    def test_integration_identity_uses_bundle_version_and_persistent_device_id(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(common, "ROOT", Path(directory)):
+            info = common.ROOT / "scripts" / "Info.plist"
+            info.parent.mkdir()
+            info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "12.34.56"}))
+            with patch.object(common.urllib.request, "build_opener") as opener:
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = b"{}"
+                common.API("jellyfin").request("GET", "/System/Info/Public")
+                headers = dict(opener.return_value.open.call_args.args[0].header_items())
+            for key in ("Authorization", "X-emby-authorization"):
+                self.assertIn('Client="Seat Integration"', headers[key])
+                self.assertIn('Version="12.34.56"', headers[key])
+                self.assertIn('DeviceId="theater-local-integration-v1"', headers[key])
 
     def test_existing_unowned_container_is_rejected(self):
         result = subprocess.CompletedProcess([], 0, json.dumps([{"Config": {"Labels": {}}}]), "")
@@ -142,6 +159,7 @@ class IntegrationSafetyTests(unittest.TestCase):
             user = setup.login_or_initialize(kind, api, info, {"username": "test", "password": "new"})
             self.assertEqual(user["Id"], "new-test-user")
             self.assertEqual(api.request.call_args_list[0].args, ("GET", "/Startup/Configuration"))
+            self.assertEqual(api.request.call_args_list[1].args[2]["ServerName"], f"Seat Test {kind.title()}")
             self.assertIn(("POST", "/Startup/Complete"), [call.args for call in api.request.call_args_list])
 
 

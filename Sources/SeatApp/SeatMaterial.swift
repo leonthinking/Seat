@@ -67,7 +67,7 @@ extension View {
         modifier(PlaybackControlGlass(cornerRadius: cornerRadius, policyOverride: policyOverride))
     }
 
-    func seatSixSurface(role: SeatSurfaceRole, cornerRadius: CGFloat = 12,
+    func seatSurface(role: SeatSurfaceRole, cornerRadius: CGFloat = 12,
                         policyOverride: SeatSurfacePolicy? = nil) -> some View {
         modifier(SeatSurface(role: role, cornerRadius: cornerRadius, policyOverride: policyOverride))
     }

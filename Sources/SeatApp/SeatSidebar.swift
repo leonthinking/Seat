@@ -231,7 +231,7 @@ struct SeatSidebar: View {
         .foregroundStyle(SeatChrome.primaryText)
         .background {
             Color.clear
-                .seatSixSurface(role: .navigation, cornerRadius: 0, policyOverride: surfacePolicy)
+                .seatSurface(role: .navigation, cornerRadius: 0, policyOverride: surfacePolicy)
                 .background(SeatSidebarGeometry(id: "sidebar-surface"))
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
         }

@@ -14,6 +14,12 @@ PACKAGE = ROOT / "scripts/package-release.sh"
 
 
 class PublicReleaseTests(unittest.TestCase):
+    def test_version_and_upgrade_guidance_are_current(self):
+        subprocess.run([sys.executable, ROOT / "scripts/sync-version.py", "--check"], check=True)
+        readme = (ROOT / "README.md").read_text()
+        for required in ("⌘Q", "SeatSix.app", "共用数据", "https://seat-mac.vercel.app/"):
+            self.assertIn(required, readme)
+
     def setUp(self):
         self.env = {k: v for k, v in os.environ.items()
                     if k not in {"SEATSIX_DEVELOPER_ID", "SEATSIX_NOTARY_PROFILE"}}

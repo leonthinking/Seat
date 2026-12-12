@@ -237,7 +237,7 @@ final class ServerLoginFormStateTests: XCTestCase {
     }
 
     private func certificateInspection() throws -> CertificateInspection {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("seatsix-login-form-cert-" + UUID().uuidString)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("seat-login-form-cert-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let config = """

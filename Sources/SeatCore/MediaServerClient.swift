@@ -517,7 +517,7 @@ public struct MediaServerClient: Sendable {
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let safeID = deviceID.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
-        let identification = "MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"\(safeID)\", Version=\"0.1.1\""
+        let identification = "MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"\(safeID)\", Version=\"\(SeatVersion.current)\""
         request.setValue(identification, forHTTPHeaderField: "X-Emby-Authorization")
         if !connection.compatibilityMode {
             let escapedToken = token.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")

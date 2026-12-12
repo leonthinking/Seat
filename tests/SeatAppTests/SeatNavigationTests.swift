@@ -254,7 +254,7 @@ final class SeatNavigationTests: XCTestCase {
         let credentials = NavigationCredentialSpy()
         let model = ApplicationModel(storage: NavigationMemoryStorage(saved), credentials: credentials.access,
             subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
-                .appendingPathComponent("seatsix-navigation-unused-\(UUID().uuidString)")))
+                .appendingPathComponent("seat-navigation-unused-\(UUID().uuidString)")))
         model.libraries = [MediaLibrary(id: "movies", name: "电影"), MediaLibrary(id: "other", name: "其他")]
         model.selectedLibraryID = "movies"
         return (model, credentials)

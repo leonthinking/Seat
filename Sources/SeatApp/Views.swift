@@ -223,7 +223,7 @@ struct SeatRootView: View {
                     context: detailContext, detailID: model.detail?.id, isVisible: navigationAllowed,
                     frame: frame, viewport: presentationBounds)
             }, cancel: { detailPresentation.cancelReturnFocus() }))
-        .focusedSceneValue(\.seatSixNavigationActions, navigationActions)
+        .focusedSceneValue(\.seatNavigationActions, navigationActions)
         .onChange(of: HomeArtworkScope(model: model)) { _, _ in navigation.invalidate(); synchronizeDetail() }
         .onChange(of: libraryKeyboardScope) { _, _ in reconcileLibraryKeyboard() }
         .onChange(of: libraryIDs) { _, _ in reconcileLibraryKeyboard() }
@@ -259,7 +259,7 @@ struct SeatRootView: View {
                 HStack {
                     Label(navigationError, systemImage: "exclamationmark.circle").textSelection(.enabled)
                     Button("关闭") { self.navigationError = nil }.buttonStyle(.plain)
-                }.font(.callout).padding(14).seatSixSurface(role: .popover)
+                }.font(.callout).padding(14).seatSurface(role: .popover)
                     .padding(20).accessibilityIdentifier("navigation-error")
             }
         }
@@ -1657,7 +1657,7 @@ private struct MediaDetailView: View {
             HStack(spacing: 12) {
                 Button { play(fromBeginning: false) } label: {
                     Label(BrowsePresentation.playbackTitle(item), systemImage: "play.fill")
-                }.seatSixGlassButton(prominent: true).buttonBorderShape(.capsule).controlSize(.large)
+                }.seatGlassButton(prominent: true).buttonBorderShape(.capsule).controlSize(.large)
                     .accessibilityIdentifier("detail-primary-play")
                     .background(SeatSidebarGeometry(id: "detail-primary-play"))
                     .shelfRefreshRegion()
@@ -1675,7 +1675,7 @@ private struct MediaDetailView: View {
             if let candidate = model.seriesPlaybackCandidate {
                 Button { model.resumeWatching(candidate) } label: {
                     Label(BrowsePresentation.playbackTitle(candidate), systemImage: "play.fill")
-                }.seatSixGlassButton(prominent: true).buttonBorderShape(.capsule).controlSize(.large)
+                }.seatGlassButton(prominent: true).buttonBorderShape(.capsule).controlSize(.large)
                     .accessibilityIdentifier("detail-primary-play")
                     .background(SeatSidebarGeometry(id: "detail-primary-play"))
                     .shelfRefreshRegion()

@@ -85,7 +85,7 @@ enum LibraryCatalogProbe {
         check("uniqueIdentifiers", Set(ids).count == ids.count && !ids.contains(""))
         check("independentPaginationIdentitySet", Set(ids) == Set(referenceIDs) && ids.count == referenceIDs.count)
         check("emptyQueryIncludesEntireCatalog", Set(LibraryQuery().apply(to: items).map(\.id)) == Set(ids))
-        let negative = "seatsix-no-matching-title-\(UUID().uuidString)"
+        let negative = "seat-no-matching-title-\(UUID().uuidString)"
         check("nonexistentTitleReturnsNoResults", LibraryQuery(text: negative).apply(to: items).isEmpty)
         let beyond = reference.dropFirst(60)
         check("everyTitleBeyondFirstPageIsSearchable", beyond.allSatisfy { item in

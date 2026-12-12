@@ -47,7 +47,7 @@ final class SeatCoreTests: XCTestCase {
             let request = recorder.requests.last!
             XCTAssertEqual(request.url!.path, "/base/Users/AuthenticateByName")
             XCTAssertEqual(request.httpMethod, "POST")
-            let identification = "MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"test-device\", Version=\"0.1.1\""
+            let identification = "MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"test-device\", Version=\"\(SeatVersion.current)\""
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Emby-Authorization"), identification)
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), identification, "Modern Jellyfin requires the standard Authorization header")
             let body = try request.jsonBody()
@@ -89,7 +89,7 @@ final class SeatCoreTests: XCTestCase {
         XCTAssertEqual(query["StartIndex"], "60")
         XCTAssertEqual(recorder.requests[0].value(forHTTPHeaderField: "X-Emby-Token"), "secret")
         XCTAssertEqual(recorder.requests[0].value(forHTTPHeaderField: "Authorization"),
-                       "MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"test\", Version=\"0.1.1\", Token=\"secret\"")
+                       "MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"test\", Version=\"\(SeatVersion.current)\", Token=\"secret\"")
         do { _ = try await client.items(libraryID: "excluded-library"); XCTFail("Scope escape") }
         catch { XCTAssertEqual(error as? MediaServerError, .invalidScope) }
         XCTAssertEqual(recorder.requests.count, 1)

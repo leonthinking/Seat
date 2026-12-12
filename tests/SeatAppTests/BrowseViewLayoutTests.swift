@@ -3682,7 +3682,7 @@ final class BrowseViewLayoutTests: XCTestCase {
         let vault = CredentialAccess(read: { _ in throw BrowseFixtureError.credentialsUnavailable }, save: { _, _ in }, remove: { _ in })
         let model = ApplicationModel(storage: BrowseFixtureStorage(saved), credentials: vault,
                                      subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
-                                        .appendingPathComponent("seatsix-ui-layout-unused-\(UUID().uuidString)", isDirectory: true)))
+                                        .appendingPathComponent("seat-ui-layout-unused-\(UUID().uuidString)", isDirectory: true)))
         model.libraries = try JSONDecoder().decode([MediaLibrary].self, from: Data(#"[{"Id":"movies","Name":"电影 · 合成样本","CollectionType":"movies"},{"Id":"series","Name":"剧集 · 合成样本","CollectionType":"tvshows"}]"#.utf8))
         model.selectedLibraryID = "movies"
         model.items = try (0..<60).map { index in
@@ -3721,7 +3721,7 @@ final class BrowseViewLayoutTests: XCTestCase {
         return ApplicationModel(storage: storage, credentials: credentials,
                                 clientFactory: { MediaServerClient(connection: $0, token: $1, deviceID: $2, session: session) },
                                 subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
-                                    .appendingPathComponent("seatsix-ui-layout-unused-\(UUID().uuidString)", isDirectory: true)))
+                                    .appendingPathComponent("seat-ui-layout-unused-\(UUID().uuidString)", isDirectory: true)))
     }
 
     @MainActor

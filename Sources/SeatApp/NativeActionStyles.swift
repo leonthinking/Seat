@@ -17,7 +17,7 @@ struct NavigationToolbarIcon: View {
 
 extension View {
     @ViewBuilder
-    func seatSixGlassButton(prominent: Bool = false) -> some View {
+    func seatGlassButton(prominent: Bool = false) -> some View {
         if #available(macOS 26, *) {
             if prominent { buttonStyle(.glassProminent) } else { buttonStyle(.glass) }
         } else {

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import http.client
 from pathlib import Path
+import plistlib
 import subprocess
 import urllib.error
 import urllib.parse
@@ -12,7 +13,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / ".runtime"
 CREDENTIALS = RUNTIME / "test-credentials.json"
-# Persistent ownership markers, device IDs and volume names span both app names.
+# Persistent ownership markers, device IDs and volume names span all app names.
 RUNTIME_MARKER = RUNTIME / ".theater-integration.json"
 LABEL = "red.theater.integration.workspace"
 DEVICE_ID = "theater-local-integration-v1"
@@ -22,7 +23,7 @@ SERVERS = {
 }
 
 
-FIXTURE_BRANDS = ("SeatSix", "Theater")
+FIXTURE_BRANDS = ("Seat", "SeatSix", "Theater")
 
 
 def fixture_named(items, suffix):
@@ -90,6 +91,8 @@ class API:
         self.kind = kind
         self.base = f"http://127.0.0.1:{SERVERS[kind]['port']}" + SERVERS[kind]["prefix"]
         self.token = token
+        with (ROOT / "scripts" / "Info.plist").open("rb") as info:
+            self.version = plistlib.load(info)["CFBundleShortVersionString"]
 
     def request(self, method, path, body=None, query=None, raw=False, limit=None):
         url = self.base + path
@@ -102,7 +105,7 @@ class API:
         parsed = urllib.parse.urlsplit(url)
         if parsed.hostname != "127.0.0.1" or parsed.port != SERVERS[self.kind]["port"] or parsed.scheme != "http" or parsed.username is not None or parsed.password is not None:
             raise RuntimeError("Refusing a test media URL outside the owned loopback server")
-        auth = f'MediaBrowser Client="Seat Integration", Device="Synthetic Fixtures", DeviceId="{DEVICE_ID}", Version="0.1.1"'
+        auth = f'MediaBrowser Client="Seat Integration", Device="Synthetic Fixtures", DeviceId="{DEVICE_ID}", Version="{self.version}"'
         if self.token:
             auth += f', Token="{self.token}"'
         headers = {"Accept": "application/json", "Authorization": auth, "X-Emby-Authorization": auth}

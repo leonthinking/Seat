@@ -311,7 +311,7 @@ final class ServerBrowseViewTests: XCTestCase {
         let field = try XCTUnwrap(searchField(in: view))
         XCTAssertTrue(host.window.makeFirstResponder(field))
         let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
-        let unmatched = "UNMATCHED-SEATSIX-MERGE"
+        let unmatched = "UNMATCHED-SEAT-MERGE"
         editor.insertText(unmatched, replacementRange: NSRange(location: NSNotFound, length: 0))
         try await settle(view)
         XCTAssertEqual(model.searchDraft, unmatched)
@@ -408,7 +408,7 @@ final class ServerBrowseViewTests: XCTestCase {
         let model = ApplicationModel(storage: ServerBrowseViewStorage(saved), credentials: credentials,
                                      clientFactory: { MediaServerClient(connection: $0, token: $1, deviceID: $2, session: session) },
                                      subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
-                                        .appendingPathComponent("seatsix-server-browse-unused-\(UUID().uuidString)", isDirectory: true)))
+                                        .appendingPathComponent("seat-server-browse-unused-\(UUID().uuidString)", isDirectory: true)))
         return (model, session, server)
     }
 

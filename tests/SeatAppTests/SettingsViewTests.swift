@@ -349,7 +349,7 @@ final class SettingsViewTests: XCTestCase {
         ApplicationModel(storage: storage,
             credentials: CredentialAccess(read: { _ in throw ApplicationPersistenceError.unavailable }, save: { _, _ in }, remove: { _ in }),
             subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
-                .appendingPathComponent("seatsix-settings-unused-\(UUID().uuidString)", isDirectory: true)))
+                .appendingPathComponent("seat-settings-unused-\(UUID().uuidString)", isDirectory: true)))
     }
 
     private func makeHost<V: View>(_ view: V, size: NSSize) -> (controller: NSHostingController<AnyView>, window: NSWindow) {

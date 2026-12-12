@@ -17,7 +17,7 @@ from pathlib import Path
 from common import API, CREDENTIALS, FIXTURE_BRANDS, LABEL, ROOT, RUNTIME, RUNTIME_MARKER, SERVERS, docker, fixture_named, inspect_owned, inspect_owned_volume, volume_name, write_private, validate_runtime
 
 
-# One sample for each playback path. Both names identify the same fixture role.
+# One sample for each playback path. Older releases used different prefixes for the same roles.
 FIXTURES = {
     "Direct Test": ("mp4", "libx264", ["-preset", "ultrafast", "-crf", "30", "-movflags", "+faststart"]),
     "Compatibility Test": ("mkv", "mpeg4", ["-q:v", "8"]),
@@ -86,14 +86,14 @@ def populate_media(container, selected):
         # file, and extra host files never enter the container or its library.
         docker("exec", container, "sh", "-ec", """
             mkdir -p "$1"
-            for file in "$1/movie.nfo" "$1/.seatsix-transfer" "$1/$2"; do
+            for file in "$1/movie.nfo" "$1/.seat-transfer" "$1/$2"; do
                 test ! -L "$file" || exit 2
                 test ! -e "$file" || test -f "$file" || exit 2
             done
         """, "prepare-fixture", folder, source.name)
         docker("cp", str(source.with_name("movie.nfo")), f"{container}:{folder}/movie.nfo")
-        docker("cp", str(source), f"{container}:{folder}/.seatsix-transfer")
-        docker("exec", container, "mv", f"{folder}/.seatsix-transfer", f"{folder}/{source.name}")
+        docker("cp", str(source), f"{container}:{folder}/.seat-transfer")
+        docker("exec", container, "mv", f"{folder}/.seat-transfer", f"{folder}/{source.name}")
 
 
 def start_container(kind, pull):
@@ -157,7 +157,7 @@ def login_or_initialize(kind, api, info, credential):
     if not isinstance(configuration, dict) or not any(key in configuration for key in ("UICulture", "PreferredMetadataLanguage", "MetadataCountryCode")):
         raise RuntimeError(f"{kind}: startup configuration response did not establish an unfinished wizard; refusing initialization")
 
-    api.request("POST", "/Startup/Configuration", {"ServerName": f"SeatSix Test {kind.title()}", "UICulture": "en-US", "MetadataCountryCode": "US", "PreferredMetadataLanguage": "en"})
+    api.request("POST", "/Startup/Configuration", {"ServerName": f"{FIXTURE_BRANDS[0]} Test {kind.title()}", "UICulture": "en-US", "MetadataCountryCode": "US", "PreferredMetadataLanguage": "en"})
     api.request("GET", "/Startup/User")
     api.request("POST", "/Startup/User", {"Name": credential["username"], "Password": credential["password"]})
     api.request("POST", "/Startup/RemoteAccess", {"EnableRemoteAccess": False, "EnableAutomaticPortMapping": False})
@@ -179,7 +179,7 @@ def initialize(kind, credential):
     user = login_or_initialize(kind, api, info, credential)
     libraries = api.request("GET", "/Library/VirtualFolders")
     if fixture_named(libraries, "Test Movies") is None:
-        api.request("POST", "/Library/VirtualFolders", {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableAutomaticSeriesGrouping": False, "PathInfos": [{"Path": "/media"}], "MetadataSavers": [], "TypeOptions": [{"Type": "Movie", "MetadataFetchers": [], "ImageFetchers": []}]}}, query={"name": "SeatSix Test Movies", "collectionType": "movies", "refreshLibrary": "true"})
+        api.request("POST", "/Library/VirtualFolders", {"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableAutomaticSeriesGrouping": False, "PathInfos": [{"Path": "/media"}], "MetadataSavers": [], "TypeOptions": [{"Type": "Movie", "MetadataFetchers": [], "ImageFetchers": []}]}}, query={"name": f"{FIXTURE_BRANDS[0]} Test Movies", "collectionType": "movies", "refreshLibrary": "true"})
     api.request("POST", "/Library/Refresh")
     deadline = time.monotonic() + 150
     while True:
@@ -222,7 +222,7 @@ def main():
     if CREDENTIALS.exists():
         credentials = json.loads(CREDENTIALS.read_text())
     else:
-        credentials = {kind: {"username": "seatsix-test", "password": secrets.token_urlsafe(24)} for kind in SERVERS}
+        credentials = {kind: {"username": "seat-test", "password": secrets.token_urlsafe(24)} for kind in SERVERS}
         write_private(CREDENTIALS, credentials)
     for kind in SERVERS:
         start_container(kind, not args.no_pull)

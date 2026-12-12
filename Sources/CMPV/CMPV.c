@@ -4,7 +4,7 @@
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
-int seatsix_mpv_available(void) { return 1; }
+int seat_mpv_available(void) { return 1; }
 typedef struct { const char *name; mpv_format format; int valid; double number; int flag; char *string; } cached_property;
 #define PROPERTY_COUNT 26
 #define AUDIO_LEVEL_REPLY UINT64_MAX
@@ -21,20 +21,20 @@ typedef struct {
     enum level_action pending;
 } audio_level;
 
-struct seatsix_mpv { audio_level level; mpv_handle *handle; mpv_render_context *render; void *render_callback_context; seatsix_mpv_callback release_render_callback; uint64_t rendered_frames; int frame_pending; uint64_t command_sequence; uint64_t stop_command; int audio_pts_pending, renderer_mute_read_pending; cached_property properties[PROPERTY_COUNT]; seatsix_mpv_track *tracks; int track_count; seatsix_mpv_chapter *chapters; int chapter_count; track_command_result track_commands[TRACK_COMMAND_SLOTS]; };
-static cached_property *find_property(seatsix_mpv *e, const char *name) {
+struct seat_mpv { audio_level level; mpv_handle *handle; mpv_render_context *render; void *render_callback_context; seat_mpv_callback release_render_callback; uint64_t rendered_frames; int frame_pending; uint64_t command_sequence; uint64_t stop_command; int audio_pts_pending, renderer_mute_read_pending; cached_property properties[PROPERTY_COUNT]; seat_mpv_track *tracks; int track_count; seat_mpv_chapter *chapters; int chapter_count; track_command_result track_commands[TRACK_COMMAND_SLOTS]; };
+static cached_property *find_property(seat_mpv *e, const char *name) {
     for (int i=0;i<PROPERTY_COUNT;i++) if(e->properties[i].name && strcmp(e->properties[i].name,name)==0) return &e->properties[i];
     return NULL;
 }
-seatsix_mpv *seatsix_mpv_create(int *error) {
-    seatsix_mpv *e = calloc(1, sizeof(*e));
+seat_mpv *seat_mpv_create(int *error) {
+    seat_mpv *e = calloc(1, sizeof(*e));
     if (!e) { *error = MPV_ERROR_NOMEM; return NULL; }
     e->handle = mpv_create();
     if (!e->handle) { free(e); *error = MPV_ERROR_NOMEM; return NULL; }
     e->level.applied_gain = 100;
     *error = 0; return e;
 }
-int seatsix_mpv_initialize(seatsix_mpv *e) {
+int seat_mpv_initialize(seat_mpv *e) {
     int result=mpv_initialize(e->handle);
     if(result<0) return result;
     const char *names[PROPERTY_COUNT]={"time-pos","duration","pause","paused-for-cache","seeking","eof-reached","video-params/w","video-params/h","video-format","audio-codec-name","hwdec-current","audio-out-params/samplerate","audio-out-params/channel-count","audio-pts","volume","idle-active","current-ao","aid","sid","sub-text","speed","audio-pitch-correction","cache-speed","ao-mute",
@@ -53,7 +53,7 @@ int seatsix_mpv_initialize(seatsix_mpv *e) {
 // AVFoundation queues already-scaled PCM ahead of playback. Its ao-mute
 // controls this engine’s AVSampleBufferAudioRenderer after that queue. Other
 // output drivers retain their software-volume behavior and device settings.
-static void reconcile_audio_level(seatsix_mpv *e) {
+static void reconcile_audio_level(seat_mpv *e) {
     audio_level *l = &e->level;
     if (!l->enabled || l->pending != LEVEL_IDLE) return;
     cached_property *output = find_property(e, "current-ao");
@@ -86,7 +86,7 @@ static void reconcile_audio_level(seatsix_mpv *e) {
         }
     }
 }
-void seatsix_mpv_set_audio_level(seatsix_mpv *e, double gain, int muted) {
+void seat_mpv_set_audio_level(seat_mpv *e, double gain, int muted) {
     e->level.enabled = 1;
     // Legacy callers express mute as zero. Retain their last audible gain so
     // their buffered samples are immediately available when they unmute.
@@ -94,7 +94,7 @@ void seatsix_mpv_set_audio_level(seatsix_mpv *e, double gain, int muted) {
     e->level.muted = muted;
     reconcile_audio_level(e);
 }
-static void audio_output_changed(seatsix_mpv *e) {
+static void audio_output_changed(seat_mpv *e) {
     e->level.output_generation++;
     e->level.renderer_unavailable = 0;
     // Reapply mute when a track or output creates a new sample renderer.
@@ -102,24 +102,24 @@ static void audio_output_changed(seatsix_mpv *e) {
     reconcile_audio_level(e);
 }
 
-int seatsix_mpv_option(seatsix_mpv *e, const char *n, const char *v) { return mpv_set_option_string(e->handle, n, v); }
-int seatsix_mpv_command(seatsix_mpv *e, const char *a, const char *b, const char *c, const char *d) {
+int seat_mpv_option(seat_mpv *e, const char *n, const char *v) { return mpv_set_option_string(e->handle, n, v); }
+int seat_mpv_command(seat_mpv *e, const char *a, const char *b, const char *c, const char *d) {
     const char *args[] = {a,b,c,d,NULL};
     uint64_t identifier=++e->command_sequence;
     if(strcmp(a,"stop")==0) e->stop_command=identifier;
     return mpv_command_async(e->handle,identifier,args);
 }
-int seatsix_mpv_set_double(seatsix_mpv *e, const char *n, double v) {
+int seat_mpv_set_double(seat_mpv *e, const char *n, double v) {
     int r=mpv_set_property_async(e->handle,0,n,MPV_FORMAT_DOUBLE,&v);
     cached_property *p=find_property(e,n); if(r>=0 && p) { p->number=v; p->valid=1; }
     return r;
 }
-int seatsix_mpv_set_flag(seatsix_mpv *e, const char *n, int v) {
+int seat_mpv_set_flag(seat_mpv *e, const char *n, int v) {
     int r=mpv_set_property_async(e->handle,0,n,MPV_FORMAT_FLAG,&v);
     cached_property *p=find_property(e,n); if(r>=0 && p) { p->flag=v; p->valid=1; }
     return r;
 }
-int seatsix_mpv_double(seatsix_mpv *e, const char *n, double *v) {
+int seat_mpv_double(seat_mpv *e, const char *n, double *v) {
     cached_property *p=find_property(e,n);
     // audio-pts is not continuously observable on all mpv builds. Keep one
     // asynchronous read in flight so rendering never waits on the playback core.
@@ -129,7 +129,7 @@ int seatsix_mpv_double(seatsix_mpv *e, const char *n, double *v) {
     if(!p || !p->valid) return MPV_ERROR_PROPERTY_UNAVAILABLE;
     *v=p->number; return 0;
 }
-int seatsix_mpv_flag(seatsix_mpv *e, const char *n, int *v) {
+int seat_mpv_flag(seat_mpv *e, const char *n, int *v) {
     cached_property *p = find_property(e, n);
     // Not all output drivers notify ao-mute observers. A requested diagnostic
     // read refreshes the cache asynchronously without blocking video rendering.
@@ -141,8 +141,8 @@ int seatsix_mpv_flag(seatsix_mpv *e, const char *n, int *v) {
     *v = p->flag;
     return 0;
 }
-char *seatsix_mpv_string(seatsix_mpv *e, const char *n) { cached_property *p=find_property(e,n); return p && p->valid && p->string ? strdup(p->string) : NULL; }
-void seatsix_mpv_free_string(char *v) { free(v); }
+char *seat_mpv_string(seat_mpv *e, const char *n) { cached_property *p=find_property(e,n); return p && p->valid && p->string ? strdup(p->string) : NULL; }
+void seat_mpv_free_string(char *v) { free(v); }
 static mpv_node *map_value(mpv_node *map, const char *key) {
     if(!map || map->format!=MPV_FORMAT_NODE_MAP) return NULL;
     for(int i=0;i<map->u.list->num;i++) if(strcmp(map->u.list->keys[i],key)==0) return &map->u.list->values[i];
@@ -157,14 +157,14 @@ static int64_t map_int(mpv_node *map, const char *key) {
 static int map_flag(mpv_node *map, const char *key) {
     mpv_node *n=map_value(map,key); return n && n->format==MPV_FORMAT_FLAG ? n->u.flag : 0;
 }
-static void clear_tracks(seatsix_mpv *e) {
+static void clear_tracks(seat_mpv *e) {
     for(int i=0;i<e->track_count;i++) {
         free((void *)e->tracks[i].type); free((void *)e->tracks[i].title);
         free((void *)e->tracks[i].language); free((void *)e->tracks[i].codec);
     }
     free(e->tracks); e->tracks=NULL; e->track_count=0;
 }
-static void cache_tracks(seatsix_mpv *e, mpv_node *node) {
+static void cache_tracks(seat_mpv *e, mpv_node *node) {
     clear_tracks(e);
     if(!node || node->format!=MPV_FORMAT_NODE_ARRAY) return;
     int count=node->u.list->num;
@@ -173,7 +173,7 @@ static void cache_tracks(seatsix_mpv *e, mpv_node *node) {
     if(!e->tracks) return;
     e->track_count=count;
     for(int i=0;i<count;i++) {
-        mpv_node *n=&node->u.list->values[i]; seatsix_mpv_track *t=&e->tracks[i];
+        mpv_node *n=&node->u.list->values[i]; seat_mpv_track *t=&e->tracks[i];
         t->id=map_int(n,"id"); t->type=map_string(n,"type"); t->title=map_string(n,"title");
         t->language=map_string(n,"lang"); t->codec=map_string(n,"codec");
         t->selected=map_flag(n,"selected"); t->is_default=map_flag(n,"default");
@@ -181,13 +181,13 @@ static void cache_tracks(seatsix_mpv *e, mpv_node *node) {
         int64_t channels=map_int(n,"demux-channel-count"); t->channels=channels>0 && channels<=256 ? (int)channels : 0;
     }
 }
-static void clear_chapters(seatsix_mpv *e) {
+static void clear_chapters(seat_mpv *e) {
     for (int i = 0; i < e->chapter_count; ++i) free((void *)e->chapters[i].title);
     free(e->chapters);
     e->chapters = NULL;
     e->chapter_count = 0;
 }
-static void cache_chapters(seatsix_mpv *e, mpv_node *node) {
+static void cache_chapters(seat_mpv *e, mpv_node *node) {
     clear_chapters(e);
     if (!node || node->format != MPV_FORMAT_NODE_ARRAY) return;
     const int count = node->u.list->num;
@@ -198,23 +198,23 @@ static void cache_chapters(seatsix_mpv *e, mpv_node *node) {
         mpv_node *item = &node->u.list->values[i];
         mpv_node *time = map_value(item, "time");
         if (!time || time->format != MPV_FORMAT_DOUBLE) continue;
-        seatsix_mpv_chapter *chapter = &e->chapters[e->chapter_count++];
+        seat_mpv_chapter *chapter = &e->chapters[e->chapter_count++];
         chapter->start = time->u.double_;
         chapter->title = map_string(item, "title");
     }
 }
-int seatsix_mpv_chapter_count(seatsix_mpv *e) { return e->chapter_count; }
-int seatsix_mpv_chapter_at(seatsix_mpv *e, int index, seatsix_mpv_chapter *chapter) {
+int seat_mpv_chapter_count(seat_mpv *e) { return e->chapter_count; }
+int seat_mpv_chapter_at(seat_mpv *e, int index, seat_mpv_chapter *chapter) {
     if (index < 0 || index >= e->chapter_count) return 0;
     *chapter = e->chapters[index];
     return 1;
 }
-int seatsix_mpv_track_count(seatsix_mpv *e) { return e->track_count; }
-int seatsix_mpv_track_at(seatsix_mpv *e, int index, seatsix_mpv_track *track) {
+int seat_mpv_track_count(seat_mpv *e) { return e->track_count; }
+int seat_mpv_track_at(seat_mpv *e, int index, seat_mpv_track *track) {
     if(index<0 || index>=e->track_count) return 0;
     *track=e->tracks[index]; return 1;
 }
-uint64_t seatsix_mpv_track_command(seatsix_mpv *e, const char *a, const char *b, const char *c, const char *d) {
+uint64_t seat_mpv_track_command(seat_mpv *e, const char *a, const char *b, const char *c, const char *d) {
     uint64_t identifier=++e->command_sequence;
     track_command_result *slot=&e->track_commands[identifier%TRACK_COMMAND_SLOTS];
     *slot=(track_command_result){.id=identifier};
@@ -223,29 +223,29 @@ uint64_t seatsix_mpv_track_command(seatsix_mpv *e, const char *a, const char *b,
     if(result<0) { slot->done=1; slot->error=result; }
     return identifier;
 }
-int seatsix_mpv_track_command_result(seatsix_mpv *e, uint64_t identifier, int *error) {
+int seat_mpv_track_command_result(seat_mpv *e, uint64_t identifier, int *error) {
     track_command_result *slot=&e->track_commands[identifier%TRACK_COMMAND_SLOTS];
     if(slot->id!=identifier) { *error=MPV_ERROR_COMMAND; return 1; }
     *error=slot->error; return slot->done;
 }
-void seatsix_mpv_abort_track_command(seatsix_mpv *e, uint64_t identifier) {
+void seat_mpv_abort_track_command(seat_mpv *e, uint64_t identifier) {
     track_command_result *slot=&e->track_commands[identifier%TRACK_COMMAND_SLOTS];
     if(slot->id==identifier && !slot->done) mpv_abort_async_command(e->handle,identifier);
 }
-void seatsix_mpv_abort_track_commands(seatsix_mpv *e) {
+void seat_mpv_abort_track_commands(seat_mpv *e) {
     for(int i=0;i<TRACK_COMMAND_SLOTS;i++) {
         track_command_result *slot=&e->track_commands[i];
         if(slot->id && !slot->done) mpv_abort_async_command(e->handle,slot->id);
     }
 }
-int seatsix_mpv_pending_track_commands(seatsix_mpv *e) {
+int seat_mpv_pending_track_commands(seat_mpv *e) {
     int pending=0;
     for(int i=0;i<TRACK_COMMAND_SLOTS;i++) if(e->track_commands[i].id && !e->track_commands[i].done) pending++;
     return pending;
 }
-seatsix_mpv_event seatsix_mpv_poll(seatsix_mpv *e) {
+seat_mpv_event seat_mpv_poll(seat_mpv *e) {
     mpv_event *v = mpv_wait_event(e->handle,0);
-    seatsix_mpv_event r = {0,0};
+    seat_mpv_event r = {0,0};
     switch(v->event_id) {
         case MPV_EVENT_NONE: return r;
         case MPV_EVENT_GET_PROPERTY_REPLY:
@@ -312,23 +312,23 @@ seatsix_mpv_event seatsix_mpv_poll(seatsix_mpv *e) {
     return r;
 }
 static void *get_proc(void *unused, const char *name) { return dlsym(RTLD_DEFAULT,name); }
-int seatsix_mpv_render_create(seatsix_mpv *e) {
+int seat_mpv_render_create(seat_mpv *e) {
     if(e->render) return 0;
     mpv_opengl_init_params gl={.get_proc_address=get_proc};
     mpv_render_param args[] = {{MPV_RENDER_PARAM_API_TYPE,MPV_RENDER_API_TYPE_OPENGL},{MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,&gl},{MPV_RENDER_PARAM_INVALID,NULL}};
     return mpv_render_context_create(&e->render,e->handle,args);
 }
-void seatsix_mpv_render_set_callback(seatsix_mpv *e, seatsix_mpv_callback callback, void *context, seatsix_mpv_callback release_context) {
+void seat_mpv_render_set_callback(seat_mpv *e, seat_mpv_callback callback, void *context, seat_mpv_callback release_context) {
     e->render_callback_context=context;
     e->release_render_callback=release_context;
     mpv_render_context_set_update_callback(e->render,callback,context);
 }
-uint64_t seatsix_mpv_rendered_frame_count(seatsix_mpv *e) { return e->rendered_frames; }
-int seatsix_mpv_render_update(seatsix_mpv *e) {
+uint64_t seat_mpv_rendered_frame_count(seat_mpv *e) { return e->rendered_frames; }
+int seat_mpv_render_update(seat_mpv *e) {
     if(e->render && (mpv_render_context_update(e->render)&MPV_RENDER_UPDATE_FRAME)) e->frame_pending=1;
     return e->frame_pending;
 }
-int seatsix_mpv_render(seatsix_mpv *e, int fbo, int width, int height, int flip) {
+int seat_mpv_render(seat_mpv *e, int fbo, int width, int height, int flip) {
     if(!e->render) return MPV_ERROR_UNINITIALIZED;
     mpv_opengl_fbo target={.fbo=fbo,.w=width,.h=height,.internal_format=0};
     int block=0;
@@ -337,7 +337,7 @@ int seatsix_mpv_render(seatsix_mpv *e, int fbo, int width, int height, int flip)
     if(result>=0 && e->frame_pending) { e->rendered_frames++; e->frame_pending=0; }
     return result;
 }
-void seatsix_mpv_render_destroy(seatsix_mpv *e) {
+void seat_mpv_render_destroy(seat_mpv *e) {
     if(e && e->render) {
         mpv_render_context_set_update_callback(e->render,NULL,NULL);
         mpv_render_context_free(e->render);
@@ -348,4 +348,4 @@ void seatsix_mpv_render_destroy(seatsix_mpv *e) {
         e->release_render_callback=NULL; e->render_callback_context=NULL;
     }
 }
-void seatsix_mpv_destroy(seatsix_mpv *e) { if(e) { seatsix_mpv_render_destroy(e); mpv_terminate_destroy(e->handle); clear_tracks(e); clear_chapters(e); for(int i=0;i<PROPERTY_COUNT;i++) free(e->properties[i].string); free(e); } }
+void seat_mpv_destroy(seat_mpv *e) { if(e) { seat_mpv_render_destroy(e); mpv_terminate_destroy(e->handle); clear_tracks(e); clear_chapters(e); for(int i=0;i<PROPERTY_COUNT;i++) free(e->properties[i].string); free(e); } }

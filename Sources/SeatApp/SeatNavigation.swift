@@ -76,7 +76,7 @@ private struct SeatNavigationActionsKey: FocusedValueKey {
 }
 
 extension FocusedValues {
-    var seatSixNavigationActions: SeatNavigationActions? {
+    var seatNavigationActions: SeatNavigationActions? {
         get { self[SeatNavigationActionsKey.self] }
         set { self[SeatNavigationActionsKey.self] = newValue }
     }
@@ -84,7 +84,7 @@ extension FocusedValues {
 
 @MainActor
 struct SeatNavigationCommands: Commands {
-    @FocusedValue(\.seatSixNavigationActions) private var actions
+    @FocusedValue(\.seatNavigationActions) private var actions
 
     var body: some Commands {
         CommandGroup(after: .newItem) {

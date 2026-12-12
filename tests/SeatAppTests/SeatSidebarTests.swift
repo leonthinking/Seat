@@ -448,7 +448,7 @@ final class SeatSidebarTests: XCTestCase {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     .padding(.leading, 34)
                     .background(SeatSidebarRowBackground(presentation: presentation))
-                    .seatSixSurface(role: .navigation, cornerRadius: 0, policyOverride: surfacePolicy)
+                    .seatSurface(role: .navigation, cornerRadius: 0, policyOverride: surfacePolicy)
                 let host = makeHost(row, size: NSSize(width: 176, height: 34),
                                     backdrop: try artworkBackdrop(.white))
                 defer { host.close() }
@@ -488,7 +488,7 @@ final class SeatSidebarTests: XCTestCase {
                                                               save: { _, _ in XCTFail("Layout tests must not save credentials") },
                                                               remove: { _ in XCTFail("Layout tests must not remove credentials") }),
                                 subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
-                                    .appendingPathComponent("seatsix-sidebar-unused-\(UUID().uuidString)")))
+                                    .appendingPathComponent("seat-sidebar-unused-\(UUID().uuidString)")))
         model.libraries = (0..<libraryCount).map { index in
             let name = longNames
                 ? (index.isMultiple(of: 2) ? String(repeating: "真实片库的长名称", count: 8) : String(repeating: "LongServerLibraryName", count: 6))

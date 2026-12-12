@@ -136,8 +136,8 @@ private final class MPVResources {
         guard let handle else { return }
         renderNotification?.cancel()
         context.makeCurrentContext()
-        seatsix_mpv_render_destroy(handle)
-        seatsix_mpv_destroy(handle)
+        seat_mpv_render_destroy(handle)
+        seat_mpv_destroy(handle)
         self.handle = nil
         if let subtitleDirectory { try? FileManager.default.removeItem(at: subtitleDirectory) }
         subtitleDirectory = nil
@@ -148,18 +148,18 @@ private final class MPVResources {
 
 @MainActor
 public final class LocalPlaybackEngine {
-    public nonisolated static var isAvailable: Bool { seatsix_mpv_available() != 0 }
+    public nonisolated static var isAvailable: Bool { seat_mpv_available() != 0 }
     public private(set) var snapshot = LocalPlaybackSnapshot()
     public var onChange: (() -> Void)?
     public var videoView: NSView { surface }
     /// Successful renders after an mpv FRAME notification. Explicit screenshots
     /// and view redraws without a new frame do not increase this count.
     public var renderedFrameCount: UInt64 {
-        resources.handle.map { seatsix_mpv_rendered_frame_count($0) } ?? 0
+        resources.handle.map { seat_mpv_rendered_frame_count($0) } ?? 0
     }
     // Internal observability for lifecycle regression tests; never waits on mpv.
     var pendingTrackCommandCount: Int {
-        resources.handle.map { Int(seatsix_mpv_pending_track_commands($0)) } ?? 0
+        resources.handle.map { Int(seat_mpv_pending_track_commands($0)) } ?? 0
     }
     private let resources: MPVResources
     private let surface: MPVVideoView
@@ -181,10 +181,10 @@ public final class LocalPlaybackEngine {
     init(subtitleReader: @escaping @Sendable (URL) throws -> Data) throws {
         self.subtitleReader = subtitleReader
         var error: Int32 = 0
-        guard let handle = seatsix_mpv_create(&error) else { throw LocalPlaybackError.unavailable }
+        guard let handle = seat_mpv_create(&error) else { throw LocalPlaybackError.unavailable }
         let attributes: [NSOpenGLPixelFormatAttribute] = [UInt32(NSOpenGLPFAOpenGLProfile), UInt32(NSOpenGLProfileVersion3_2Core), UInt32(NSOpenGLPFADoubleBuffer), UInt32(NSOpenGLPFAAccelerated), UInt32(NSOpenGLPFAColorSize), 24, UInt32(NSOpenGLPFAAlphaSize), 8, 0]
         guard let format = NSOpenGLPixelFormat(attributes: attributes), let context = NSOpenGLContext(format: format, share: nil) else {
-            seatsix_mpv_destroy(handle); throw LocalPlaybackError.unavailable
+            seat_mpv_destroy(handle); throw LocalPlaybackError.unavailable
         }
         resources = MPVResources(handle: handle, context: context)
         surface = MPVVideoView(frame: NSRect(x: 0, y: 0, width: 960, height: 540), pixelFormat: format)!
@@ -199,6 +199,10 @@ public final class LocalPlaybackEngine {
             ("terminal", "no"), ("msg-level", "all=no"), ("input-default-bindings", "no"),
             ("input-vo-keyboard", "no"), ("osc", "no"), ("osd-level", "0"),
             ("vo", "libmpv"), ("hwdec", "videotoolbox-copy"), ("hwdec-software-fallback", "yes"),
+            // The release SDK otherwise opens CoreAudio first and can stall the
+            // video clock at startup. Keep it available for devices where the
+            // AVFoundation renderer cannot initialize.
+            ("ao", "avfoundation,coreaudio"),
             ("pause", "yes"), ("idle", "yes"), ("keep-open", "yes"),
             ("speed", "1"), ("audio-pitch-correction", "yes"),
             ("hr-seek", "yes"), ("network-timeout", "20"), ("cache", "yes"),
@@ -206,15 +210,15 @@ public final class LocalPlaybackEngine {
             ("demuxer-lavf-o", "protocol_whitelist=[file,http,tcp,crypto]")
         ]
         for (name, value) in options + SubtitlePresentation().mpvOptions {
-            guard seatsix_mpv_option(handle, name, value) >= 0 else { resources.close(); throw LocalPlaybackError.unavailable }
+            guard seat_mpv_option(handle, name, value) >= 0 else { resources.close(); throw LocalPlaybackError.unavailable }
         }
-        guard seatsix_mpv_initialize(handle) >= 0 else { resources.close(); throw LocalPlaybackError.unavailable }
+        guard seat_mpv_initialize(handle) >= 0 else { resources.close(); throw LocalPlaybackError.unavailable }
         context.makeCurrentContext()
-        guard seatsix_mpv_render_create(handle) >= 0 else { resources.close(); throw LocalPlaybackError.unavailable }
+        guard seat_mpv_render_create(handle) >= 0 else { resources.close(); throw LocalPlaybackError.unavailable }
         NSOpenGLContext.clearCurrentContext()
         let notification = RenderNotification { [weak self] in self?.renderUpdate() }
         resources.renderNotification = notification
-        seatsix_mpv_render_set_callback(handle, { context in
+        seat_mpv_render_set_callback(handle, { context in
             guard let context else { return }
             Unmanaged<RenderNotification>.fromOpaque(context).takeUnretainedValue().signal()
         }, Unmanaged.passRetained(notification).toOpaque(), { context in
@@ -262,19 +266,19 @@ public final class LocalPlaybackEngine {
         snapshot.failure = nil
         // sub-add is genuinely asynchronous and bound to this mpv handle. End
         // all old-file commands before a new file can receive tracks from them.
-        seatsix_mpv_abort_track_commands(handle)
-        try await wait(operation: operation) { seatsix_mpv_pending_track_commands(handle) == 0 }
+        seat_mpv_abort_track_commands(handle)
+        try await wait(operation: operation) { seat_mpv_pending_track_commands(handle) == 0 }
         // A replacement can interrupt a formatting batch after some properties
         // changed. Reassert the last fully acknowledged set before loading the
         // new media so partially applied options cannot leak into it.
         if snapshot.loaded {
-            let clear = seatsix_mpv_track_command(handle, "set", "secondary-sid", "no", nil)
+            let clear = seat_mpv_track_command(handle, "set", "secondary-sid", "no", nil)
             try await wait(operation: operation) { try self.trackCommandCompleted(clear) }
         }
         adjustments.removeValue(forKey: .secondarySubtitle)
         try await setSubtitlePresentation(snapshot.subtitlePresentation, operation: operation)
         let stoppedBefore = stopReplies
-        try check(seatsix_mpv_command(handle, "stop", nil, nil, nil))
+        try check(seat_mpv_command(handle, "stop", nil, nil, nil))
         // Wait for the old file to become idle before accepting FILE_LOADED events
         // for the next load. This also makes reusing an engine deterministic.
         try await wait(operation: operation) { self.stopReplies > stoppedBefore && self.flag("idle-active") }
@@ -286,9 +290,9 @@ public final class LocalPlaybackEngine {
         snapshot.playbackRate = playbackRate
         snapshot.buffering = true
         snapshot.seeking = true
-        _ = seatsix_mpv_set_flag(handle, "pause", 1)
+        _ = seat_mpv_set_flag(handle, "pause", 1)
         let location = url.isFileURL ? url.path : url.absoluteString
-        try check(seatsix_mpv_command(handle, "loadfile", location, "replace", nil))
+        try check(seat_mpv_command(handle, "loadfile", location, "replace", nil))
         try await wait(operation: operation) { self.snapshot.loaded }
         try await seek(to: startSeconds)
         try ensureCurrent(operation)
@@ -297,12 +301,12 @@ public final class LocalPlaybackEngine {
         onChange?()
     }
 
-    public func play() { guard let handle = resources.handle, snapshot.loaded, snapshot.failure == nil else { return }; _ = seatsix_mpv_set_flag(handle, "pause", 0); tick() }
-    public func pause() { guard let handle = resources.handle else { return }; _ = seatsix_mpv_set_flag(handle, "pause", 1); tick() }
+    public func play() { guard let handle = resources.handle, snapshot.loaded, snapshot.failure == nil else { return }; _ = seat_mpv_set_flag(handle, "pause", 0); tick() }
+    public func pause() { guard let handle = resources.handle else { return }; _ = seat_mpv_set_flag(handle, "pause", 1); tick() }
     public func setVolume(_ volume: Double, muted: Bool = false) {
         guard let handle = resources.handle, volume.isFinite else { return }
         let gain = min(1, max(0, volume))
-        seatsix_mpv_set_audio_level(handle, gain * 100, muted || gain == 0 ? 1 : 0)
+        seat_mpv_set_audio_level(handle, gain * 100, muted || gain == 0 ? 1 : 0)
     }
 
     // Observations from mpv, distinct from the requested controls.
@@ -311,7 +315,7 @@ public final class LocalPlaybackEngine {
     var rendererMuted: Bool? {
         guard let handle = resources.handle else { return nil }
         var value: Int32 = 0
-        guard seatsix_mpv_flag(handle, "ao-mute", &value) >= 0 else { return nil }
+        guard seat_mpv_flag(handle, "ao-mute", &value) >= 0 else { return nil }
         return value != 0
     }
 
@@ -326,8 +330,8 @@ public final class LocalPlaybackEngine {
         playbackRateOperationInProgress = true
         defer { playbackRateOperationInProgress = false }
         let operation = generation
-        let command = seatsix_mpv_track_command(handle, "set", "speed", String(rate), nil)
-        defer { if resources.handle == handle { seatsix_mpv_abort_track_command(handle, command) } }
+        let command = seat_mpv_track_command(handle, "set", "speed", String(rate), nil)
+        defer { if resources.handle == handle { seat_mpv_abort_track_command(handle, command) } }
         let completion = Task { @MainActor in
             try await self.wait(operation: operation) {
                 try self.trackCommandCompleted(command) && abs(self.snapshot.playbackRate - rate) < 0.0001
@@ -349,7 +353,7 @@ public final class LocalPlaybackEngine {
         defer { if seekGeneration == seekOperation { snapshot.seeking = false } }
         snapshot.seeking = true
         snapshot.ended = false
-        try check(seatsix_mpv_command(handle, "seek", String(target), "absolute+exact", nil))
+        try check(seat_mpv_command(handle, "seek", String(target), "absolute+exact", nil))
         try await wait(operation: operation) {
             guard self.seekGeneration == seekOperation else { throw LocalPlaybackError.superseded }
             let actual = self.number("time-pos", fallback: -.infinity)
@@ -364,9 +368,9 @@ public final class LocalPlaybackEngine {
 
     private func readChapters() -> [LocalPlaybackChapter] {
         guard let handle = resources.handle else { return [] }
-        return (0..<seatsix_mpv_chapter_count(handle)).compactMap { index in
-            var entry = seatsix_mpv_chapter()
-            guard seatsix_mpv_chapter_at(handle, index, &entry) != 0,
+        return (0..<seat_mpv_chapter_count(handle)).compactMap { index in
+            var entry = seat_mpv_chapter()
+            guard seat_mpv_chapter_at(handle, index, &entry) != 0,
                   entry.start.isFinite, entry.start >= 0 else { return nil }
             return LocalPlaybackChapter(id: Int(index), title: entry.title.map(String.init(cString:)), start: entry.start)
         }
@@ -377,7 +381,7 @@ public final class LocalPlaybackEngine {
     public func adjust(_ setting: MediaAdjustment, to value: Double) async throws {
         try Task.checkCancellation()
         guard let handle = resources.handle, snapshot.loaded else { throw LocalPlaybackError.noVideoFrame }
-        guard !loading, !trackOperationInProgress, seatsix_mpv_pending_track_commands(handle) == 0
+        guard !loading, !trackOperationInProgress, seat_mpv_pending_track_commands(handle) == 0
         else { throw LocalPlaybackError.trackOperationInProgress }
         let (property, argument) = try setting.option(value, previous: adjustments)
         if setting == .secondarySubtitle, value != 0,
@@ -387,7 +391,7 @@ public final class LocalPlaybackEngine {
         trackOperationInProgress = true
         defer { trackOperationInProgress = false }
         let operation = generation
-        let command = seatsix_mpv_track_command(handle, "set", property, argument, nil)
+        let command = seat_mpv_track_command(handle, "set", property, argument, nil)
         // Finish tracking an already submitted engine command even if the panel closes.
         let acknowledgement = Task { @MainActor in
             try await self.wait(operation: operation) { try self.trackCommandCompleted(command) }
@@ -414,7 +418,7 @@ public final class LocalPlaybackEngine {
         try Task.checkCancellation()
         guard let handle = resources.handle else { throw LocalPlaybackError.closed }
         guard snapshot.loaded else { throw LocalPlaybackError.noVideoFrame }
-        guard !loading, !trackOperationInProgress, seatsix_mpv_pending_track_commands(handle) == 0 else { throw LocalPlaybackError.trackOperationInProgress }
+        guard !loading, !trackOperationInProgress, seat_mpv_pending_track_commands(handle) == 0 else { throw LocalPlaybackError.trackOperationInProgress }
         trackOperationInProgress = true
         defer { trackOperationInProgress = false }
         let operation = generation
@@ -432,7 +436,7 @@ public final class LocalPlaybackEngine {
         try ensureCurrent(operation)
         guard let handle = resources.handle else { throw LocalPlaybackError.closed }
         let commands = presentation.mpvOptions.map { name, value in
-            seatsix_mpv_track_command(handle, "set", name, value, nil)
+            seat_mpv_track_command(handle, "set", name, value, nil)
         }
         try await wait(operation: operation) {
             var allCompleted = true
@@ -446,14 +450,14 @@ public final class LocalPlaybackEngine {
     private func selectTrack(id: Int?, kind: LocalPlaybackTrack.Kind) async throws {
         guard let handle = resources.handle else { throw LocalPlaybackError.closed }
         guard snapshot.loaded else { throw LocalPlaybackError.noVideoFrame }
-        guard !loading, !trackOperationInProgress, seatsix_mpv_pending_track_commands(handle) == 0 else { throw LocalPlaybackError.trackOperationInProgress }
+        guard !loading, !trackOperationInProgress, seat_mpv_pending_track_commands(handle) == 0 else { throw LocalPlaybackError.trackOperationInProgress }
         let tracks = kind == .audio ? snapshot.audioTracks : snapshot.subtitleTracks
         guard (kind == .subtitle && id == nil) || tracks.contains(where: { $0.id == id }) else { throw LocalPlaybackError.invalidTrack }
         trackOperationInProgress = true
         defer { trackOperationInProgress = false }
         let operation = generation
-        let command = seatsix_mpv_track_command(handle, "set", kind == .audio ? "aid" : "sid", id.map(String.init) ?? "no", nil)
-        defer { if resources.handle == handle { seatsix_mpv_abort_track_command(handle, command) } }
+        let command = seat_mpv_track_command(handle, "set", kind == .audio ? "aid" : "sid", id.map(String.init) ?? "no", nil)
+        defer { if resources.handle == handle { seat_mpv_abort_track_command(handle, command) } }
         try await wait(operation: operation) {
             try self.trackCommandCompleted(command)
                 && (kind == .audio ? self.snapshot.selectedAudioTrackID : self.snapshot.selectedSubtitleTrackID) == id
@@ -467,7 +471,7 @@ public final class LocalPlaybackEngine {
     public func addExternalSubtitle(url: URL, title: String? = nil) async throws -> LocalPlaybackTrack {
         guard let handle = resources.handle else { throw LocalPlaybackError.closed }
         guard snapshot.loaded else { throw LocalPlaybackError.noVideoFrame }
-        guard !loading, !trackOperationInProgress, seatsix_mpv_pending_track_commands(handle) == 0 else { throw LocalPlaybackError.trackOperationInProgress }
+        guard !loading, !trackOperationInProgress, seat_mpv_pending_track_commands(handle) == 0 else { throw LocalPlaybackError.trackOperationInProgress }
         guard externalSubtitleCount < 32 else { throw LocalPlaybackError.subtitleTooLarge }
         trackOperationInProgress = true
         defer { trackOperationInProgress = false }
@@ -498,8 +502,8 @@ public final class LocalPlaybackEngine {
         // mpv 0.41, cancelling sub-add(select) while it synchronously preloads
         // the new track can leave the cancelled demuxer spinning in preload.
         // auto adds without selecting; only a completed add may be selected.
-        let command = seatsix_mpv_track_command(handle, "sub-add", copy.path, "auto", displayTitle)
-        defer { if resources.handle == handle { seatsix_mpv_abort_track_command(handle, command) } }
+        let command = seat_mpv_track_command(handle, "sub-add", copy.path, "auto", displayTitle)
+        defer { if resources.handle == handle { seat_mpv_abort_track_command(handle, command) } }
         try await wait(operation: operation) {
             try self.trackCommandCompleted(command) && self.snapshot.subtitleTracks.contains {
                 !previous.contains($0.id) && $0.isExternal
@@ -507,8 +511,8 @@ public final class LocalPlaybackEngine {
         }
         guard let track = snapshot.subtitleTracks.first(where: { !previous.contains($0.id) && $0.isExternal }) else { throw LocalPlaybackError.invalidTrack }
         try ensureCurrent(operation)
-        let selection = seatsix_mpv_track_command(handle, "set", "sid", String(track.id), nil)
-        defer { if resources.handle == handle { seatsix_mpv_abort_track_command(handle, selection) } }
+        let selection = seat_mpv_track_command(handle, "set", "sid", String(track.id), nil)
+        defer { if resources.handle == handle { seat_mpv_abort_track_command(handle, selection) } }
         try await wait(operation: operation) {
             try self.trackCommandCompleted(selection) && self.snapshot.selectedSubtitleTrackID == track.id
         }
@@ -557,7 +561,7 @@ public final class LocalPlaybackEngine {
     private func trackCommandCompleted(_ identifier: UInt64) throws -> Bool {
         guard let handle = resources.handle else { throw LocalPlaybackError.closed }
         var error: Int32 = 0
-        let complete = seatsix_mpv_track_command_result(handle, identifier, &error) != 0
+        let complete = seat_mpv_track_command_result(handle, identifier, &error) != 0
         if complete { try check(error) }
         return complete
     }
@@ -623,7 +627,7 @@ public final class LocalPlaybackEngine {
         guard glCheckFramebufferStatus(GLenum(GL_FRAMEBUFFER)) == GLenum(GL_FRAMEBUFFER_COMPLETE) else { throw LocalPlaybackError.noVideoFrame }
         glClearColor(0, 0, 0, 1)
         glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
-        try check(seatsix_mpv_render(handle, Int32(framebuffer), Int32(width), Int32(height), 0))
+        try check(seat_mpv_render(handle, Int32(framebuffer), Int32(width), Int32(height), 0))
         glBindFramebuffer(GLenum(GL_FRAMEBUFFER), framebuffer)
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         glReadPixels(0, 0, GLsizei(width), GLsizei(height), GLenum(GL_RGBA), GLenum(GL_UNSIGNED_BYTE), &bytes)
@@ -651,22 +655,22 @@ public final class LocalPlaybackEngine {
     private func number(_ property: String, fallback: Double = 0) -> Double {
         guard let handle = resources.handle else { return fallback }
         var value: Double = 0
-        return seatsix_mpv_double(handle, property, &value) >= 0 && value.isFinite ? value : fallback
+        return seat_mpv_double(handle, property, &value) >= 0 && value.isFinite ? value : fallback
     }
     private func flag(_ property: String) -> Bool {
         guard let handle = resources.handle else { return false }
         var value: Int32 = 0
-        return seatsix_mpv_flag(handle, property, &value) >= 0 && value != 0
+        return seat_mpv_flag(handle, property, &value) >= 0 && value != 0
     }
     private func string(_ property: String) -> String? {
-        guard let handle = resources.handle, let value = seatsix_mpv_string(handle, property) else { return nil }
-        defer { seatsix_mpv_free_string(value) }
+        guard let handle = resources.handle, let value = seat_mpv_string(handle, property) else { return nil }
+        defer { seat_mpv_free_string(value) }
         return String(cString: value)
     }
     private func drainEvents() {
         guard let handle = resources.handle else { return }
         for _ in 0..<100 {
-            let event = seatsix_mpv_poll(handle)
+            let event = seat_mpv_poll(handle)
             switch event.kind {
             case 0: return
             case 1: snapshot.loaded = true
@@ -713,9 +717,9 @@ public final class LocalPlaybackEngine {
         snapshot.audioOutput = string("current-ao")
         snapshot.inputBytesPerSecond = max(0, number("cache-speed"))
         var tracks: [LocalPlaybackTrack] = []
-        for index in 0..<seatsix_mpv_track_count(handle) {
-            var track = seatsix_mpv_track()
-            guard seatsix_mpv_track_at(handle, index, &track) != 0, let type = track.type else { continue }
+        for index in 0..<seat_mpv_track_count(handle) {
+            var track = seat_mpv_track()
+            guard seat_mpv_track_at(handle, index, &track) != 0, let type = track.type else { continue }
             let name = String(cString: type)
             guard name == "audio" || name == "sub", track.id > 0, track.id <= Int.max else { continue }
             tracks.append(LocalPlaybackTrack(id: Int(track.id), kind: name == "audio" ? .audio : .subtitle,
@@ -737,7 +741,7 @@ public final class LocalPlaybackEngine {
         tick()
         guard let handle = resources.handle else { return }
         resources.context.makeCurrentContext()
-        if seatsix_mpv_render_update(handle) != 0 {
+        if seat_mpv_render_update(handle) != 0 {
             if surface.window == nil, snapshot.videoWidth > 0 { _ = try? captureFrameEvidence() }
             else { surface.needsDisplay = true }
         }
@@ -752,7 +756,7 @@ private final class MPVVideoView: NSOpenGLView {
         guard let resources, let handle = resources.handle else { return }
         resources.context.makeCurrentContext()
         let size = convertToBacking(bounds).size
-        _ = seatsix_mpv_render(handle, 0, Int32(max(1, size.width)), Int32(max(1, size.height)), 1)
+        _ = seat_mpv_render(handle, 0, Int32(max(1, size.width)), Int32(max(1, size.height)), 1)
         resources.context.flushBuffer()
         NSOpenGLContext.clearCurrentContext()
     }

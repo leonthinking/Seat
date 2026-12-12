@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -59,23 +60,59 @@ def record_run(repository, commit):
     post_status(repository, commit, "success", f"Full regression passed; log SHA-256 {digest}")
 
 
+def playback_environment(sdk=None):
+    env = os.environ.copy()
+    for name in ("SEATSIX_DECODER_PREFIX", "SEAT_EXPECTED_SDK", "SEATSIX_SYSTEM_PLAYER"):
+        env.pop(name, None)
+    if sdk is not None:
+        env.update(SEATSIX_DECODER_PREFIX=str(sdk), SEAT_EXPECTED_SDK=str(sdk))
+    return env
+
+
 def run_suite(commit):
     with tempfile.TemporaryDirectory() as temp:
         checkout = Path(temp) / "checkout"
         subprocess.run(["git", "clone", "--no-local", "--no-checkout", str(ROOT), checkout], check=True)
         subprocess.run(["git", "checkout", "--detach", commit], cwd=checkout, check=True)
-        run = subprocess.run(["./scripts/test.sh"], cwd=checkout, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT)
-        log = run.stdout
-        sys.stdout.buffer.write(log)
-        sys.stdout.buffer.flush()
-        run.check_returncode()
+        def execute(command, env=None):
+            run = subprocess.run(command, cwd=checkout, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
+            sys.stdout.buffer.write(run.stdout)
+            sys.stdout.buffer.flush()
+            run.check_returncode()
+            return run.stdout
+
+        log = execute(["./scripts/test.sh"], playback_environment())
+        validate_log(log)
+        sdk = Path(temp) / "sdk"
+        cache = ROOT / ".runtime/decoder-download"
+        log += execute([sys.executable, "scripts/prepare-decoder.py", sdk, "--cache", cache])
+        playback = execute(["swift", "test", "--disable-sandbox", "--scratch-path", Path(temp) / "build-sdk",
+                            "-Xlinker", "-rpath", "-Xlinker", sdk / "lib", "--filter", r"SeatPlaybackTests\."],
+                           playback_environment(sdk))
+        validate_sdk_log(playback)
+        log += playback
         if subprocess.check_output(["git", "status", "--porcelain"], cwd=checkout):
             raise SystemExit("Tests modified the checkout.")
         if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip() != commit:
             raise SystemExit("Checkout changed during tests.")
-        validate_log(log)
         return hashlib.sha256(log).hexdigest()
+
+
+def reject_skips(log):
+    if re.search(rb"\b[1-9]\d* (?:tests? )?skipped\b|\bskipped=[1-9]|\.\.\. skipped ", log):
+        raise ValueError("A skipped test cannot be counted as a pass.")
+
+
+def validate_sdk_log(log):
+    reject_skips(log)
+    if b"SEAT_RELEASE_SDK_VERIFIED" not in log.splitlines():
+        raise ValueError("Release libmpv was not verified in the test process.")
+    for name in (b"testSixtyFPSVideoRendersBeyondThirtyFPSAndFramesChange",
+                 b"testMKVHEVC10BitAndAC3ActuallyDecodeAndSeek",
+                 b"testOutputMuteSurvivesTrackReplacementReloadAndRapidChanges"):
+        if b" " + name + b"]' passed" not in log:
+            raise ValueError(f"Missing release SDK regression: {name.decode()}")
 
 
 def validate_log(log):
@@ -85,8 +122,7 @@ def validate_log(log):
         raise ValueError("Missing accelerated playback test.")
     if len(re.findall(rb"^Ran [1-9]\d* tests? in ", log, re.M)) < 2:
         raise ValueError("Missing Python or integration test results.")
-    if re.search(rb"\b[1-9]\d* (?:tests? )?skipped\b|\bskipped=[1-9]|\.\.\. skipped ", log):
-        raise ValueError("A skipped test cannot be counted as a pass.")
+    reject_skips(log)
 
 
 def statuses_for(repository, commit):

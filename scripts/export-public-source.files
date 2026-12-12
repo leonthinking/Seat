@@ -75,6 +75,7 @@ Sources/SeatCore/MediaServerClient.swift
 Sources/SeatCore/Models.swift
 Sources/SeatCore/PlaybackRelay.swift
 Sources/SeatCore/PlaybackReporter.swift
+Sources/SeatCore/SeatVersion.swift
 Sources/SeatCore/SeriesNavigation.swift
 Sources/SeatCore/ServerEndpoint.swift
 Sources/SeatCore/UserStateMutation.swift
@@ -125,6 +126,7 @@ scripts/publish-app.py
 scripts/publish-github-release.sh
 scripts/publish-release.py
 scripts/sign-app.py
+scripts/sync-version.py
 scripts/test-release-decoder.py
 scripts/test.sh
 scripts/verify-installed-app.swift

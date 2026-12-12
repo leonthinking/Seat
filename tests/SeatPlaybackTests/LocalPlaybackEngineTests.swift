@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import MachO
 @testable import SeatPlayback
 
 @MainActor
@@ -81,7 +82,10 @@ final class LocalPlaybackEngineTests: XCTestCase {
         while ContinuousClock.now < audioDeadline {
             if let pts = engine.snapshot.audioPTS, pts > 0,
                abs(pts - engine.snapshot.seconds) < 0.5 {
-                if let baseline = audioBaseline, pts - baseline > 0.35 { audioAdvanced = true; break }
+                if let baseline = audioBaseline, pts - baseline > 0.35, engine.snapshot.seconds > 1.3 {
+                    audioAdvanced = true
+                    break
+                }
                 if audioBaseline == nil || pts < audioBaseline! { audioBaseline = pts }
             }
             try await Task.sleep(for: .milliseconds(50))
@@ -99,7 +103,10 @@ final class LocalPlaybackEngineTests: XCTestCase {
         XCTAssertTrue(engine.snapshot.paused)
         try await engine.seek(to: 11.7)
         engine.play()
-        try await Task.sleep(for: .milliseconds(800))
+        let endDeadline = ContinuousClock.now + .seconds(2)
+        while !(engine.snapshot.ended && engine.snapshot.paused), ContinuousClock.now < endDeadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
         XCTAssertTrue(engine.snapshot.ended)
         XCTAssertTrue(engine.snapshot.paused)
     }
@@ -120,20 +127,38 @@ final class LocalPlaybackEngineTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0)
         let engine = try LocalPlaybackEngine()
         defer { engine.shutdown() }
+        if let sdk = ProcessInfo.processInfo.environment["SEAT_EXPECTED_SDK"] {
+            let expected = URL(fileURLWithPath: sdk).appendingPathComponent("lib/libmpv.2.dylib")
+            let loaded = (0..<_dyld_image_count()).compactMap { index -> URL? in
+                guard let name = _dyld_get_image_name(index) else { return nil }
+                let path = URL(fileURLWithPath: String(cString: name))
+                return path.lastPathComponent == expected.lastPathComponent ? path.resolvingSymlinksInPath() : nil
+            }
+            guard loaded.map(\.path) == [expected.resolvingSymlinksInPath().path] else {
+                return XCTFail("Expected only the pinned libmpv at \(expected.path), got \(loaded)")
+            }
+            print("SEAT_RELEASE_SDK_VERIFIED")
+        }
         engine.setVolume(0)
         try await engine.load(url: fixture, startSeconds: 1)
         let firstFrame = try engine.captureFrameEvidence()
         engine.play()
         try await Task.sleep(for: .milliseconds(250))
-        let start = ContinuousClock.now
-        let before = engine.renderedFrameCount
-        try await Task.sleep(for: .milliseconds(1100))
-        let rendered = engine.renderedFrameCount - before
-        let elapsed = start.duration(to: .now).components
-        let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+        for phase in ["startup", "steady"] {
+            let start = ContinuousClock.now
+            let before = engine.renderedFrameCount
+            let position = engine.snapshot.seconds
+            try await Task.sleep(for: .milliseconds(1100))
+            let rendered = engine.renderedFrameCount - before
+            let elapsed = start.duration(to: .now).components
+            let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            let fps = Double(rendered) / seconds
+            print("60 fps \(phase): \(fps) fps, audio: \(engine.snapshot.audioOutput ?? "none")")
+            XCTAssertGreaterThan(fps, 45, "60 fps \(phase) is falling behind")
+            XCTAssertGreaterThan(engine.snapshot.seconds - position, seconds * 0.8, "Video clock stalled during \(phase)")
+        }
         engine.pause()
         let secondFrame = try engine.captureFrameEvidence()
-        XCTAssertGreaterThan(Double(rendered) / seconds, 45, "60 fps source was throttled by the state polling interval")
         XCTAssertGreaterThan(firstFrame.nonBlackPixelCount, 1000)
         XCTAssertGreaterThan(secondFrame.nonBlackPixelCount, 1000)
         XCTAssertNotEqual(firstFrame.sampleSHA256, secondFrame.sampleSHA256, "Rendered evidence must contain different motion frames")

@@ -5,7 +5,7 @@ enum PrivateReportWriter {
     /// The temporary inode is private before the first byte is written. Atomic replacement
     /// must not inherit permissions from an old, more broadly readable report.
     static func write(_ data: Data, to destination: URL) throws {
-        let temporary = destination.deletingLastPathComponent().appendingPathComponent(".seatsix-report-\(UUID().uuidString)")
+        let temporary = destination.deletingLastPathComponent().appendingPathComponent(".seat-report-\(UUID().uuidString)")
         let descriptor = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
         guard descriptor >= 0 else { throw failure() }
         var isOpen = true

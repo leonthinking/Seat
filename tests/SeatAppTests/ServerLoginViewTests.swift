@@ -168,7 +168,7 @@ final class ServerLoginViewTests: XCTestCase {
         let model = ApplicationModel(storage: ServerLoginViewStorage(),
             credentials: CredentialAccess(read: { _ in throw ApplicationPersistenceError.unavailable }, save: { _, _ in }, remove: { _ in }),
             subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
-                .appendingPathComponent("seatsix-login-unused-\(UUID().uuidString)", isDirectory: true)))
+                .appendingPathComponent("seat-login-unused-\(UUID().uuidString)", isDirectory: true)))
         let view = ServerLoginView(model: model, existing: existing, state: state)
         let controller = NSHostingController(rootView: AnyView(view.transaction { $0.disablesAnimations = true }))
         controller.sizingOptions = []

@@ -37,7 +37,8 @@ struct ProbeFailure: Error, LocalizedError {
 
 // Existing integration volumes may still contain the fixtures created before the rename.
 func preferredFixture<Element>(_ elements: [Element], named suffix: String, name: KeyPath<Element, String>) -> Element? {
-    elements.first { $0[keyPath: name] == "SeatSix " + suffix }
+    elements.first { $0[keyPath: name] == "Seat " + suffix }
+        ?? elements.first { $0[keyPath: name] == "SeatSix " + suffix }
         ?? elements.first { $0[keyPath: name] == "Theater " + suffix }
 }
 

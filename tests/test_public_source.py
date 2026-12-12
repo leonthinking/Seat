@@ -17,6 +17,27 @@ mac_spec.loader.exec_module(mac_regression)
 
 
 class PhysicalMacRegressionTests(unittest.TestCase):
+    def test_local_and_release_runs_ignore_inherited_player_overrides(self):
+        keys = ("SEATSIX_SYSTEM_PLAYER", "SEATSIX_DECODER_PREFIX", "SEAT_EXPECTED_SDK")
+        with mock.patch.dict("os.environ", dict.fromkeys(keys, "1")):
+            self.assertFalse(set(keys).intersection(mac_regression.playback_environment()))
+            release = mac_regression.playback_environment(Path("/tmp/sdk"))
+            self.assertNotIn(keys[0], release)
+            self.assertEqual([release[k] for k in keys[1:]], ["/tmp/sdk", "/tmp/sdk"])
+
+    def test_sdk_requires_startup_decode_seek_and_mute(self):
+        names = (b"testSixtyFPSVideoRendersBeyondThirtyFPSAndFramesChange",
+                 b"testMKVHEVC10BitAndAC3ActuallyDecodeAndSeek",
+                 b"testOutputMuteSurvivesTrackReplacementReloadAndRapidChanges")
+        log = b"".join(b"Test Case '-[SeatPlaybackTests.Suite " + name + b"]' passed\n" for name in names)
+        with self.assertRaisesRegex(ValueError, "libmpv"):
+            mac_regression.validate_sdk_log(log)
+        log += b"SEAT_RELEASE_SDK_VERIFIED\n"
+        mac_regression.validate_sdk_log(log)
+        for partial in [log.replace(name, b"other") for name in names] + [log + b"1 skipped"]:
+            with self.assertRaises(ValueError):
+                mac_regression.validate_sdk_log(partial)
+
     def test_retest_invalidates_previous_pass_and_cannot_overwrite_newer_failure(self):
         with mock.patch.object(mac_regression, "post_status", return_value="12") as post, \
                 mock.patch.object(mac_regression, "run_suite", side_effect=ValueError) as run, \

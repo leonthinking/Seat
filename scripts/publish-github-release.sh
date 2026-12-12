@@ -29,6 +29,8 @@ case "$state" in
   '')
     if [[ "$tag" == v0.1.1 ]]; then
       printf '%s\n\n' 'SeatSix 现已更名为 Seat，图标保留红色影院座椅，去掉了数字 6。升级时请先退出 SeatSix，安装并打开 Seat，确认原有连接、播放设置和观看进度后即可移除旧版应用。' > "$work/notes.md"
+    elif [[ "$tag" == v0.1.2 ]]; then
+      printf '%s\n\n' '优化部分 Mac 的播放起步和音画同步，新增正式解码库的真机回归。' '从 SeatSix 升级时，请先按 ⌘Q 完全退出旧版。安装 Seat 并确认原有连接、播放设置和进度后，仅移除 SeatSix.app，保留共享数据。' > "$work/notes.md"
     fi
     cat >> "$work/notes.md" <<NOTES
 适用于 macOS 14 及以上版本，支持 Apple Silicon 和 Intel。下载 DMG，把 Seat 拖入“应用程序”，然后添加自己的 Emby 或 Jellyfin 服务器。

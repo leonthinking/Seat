@@ -15,11 +15,11 @@ version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' scripts/
 )
 ```
 
-从 DMG 把 Seat 拖到“应用程序”，推出映像，然后打开安装的副本。从 SeatSix 升级时，确认新应用已正常启动，再移除旧应用副本。运行 `python3 scripts/test-release-decoder.py /Applications/Seat.app` 可用合成的 10 位 HEVC/AC-3 样片验证本机架构的包内解码、音频推进和定位。发布前也应在原生窗口验证首次启动、添加服务器和播放。版本号取自 `scripts/Info.plist` 中的 `CFBundleShortVersionString`。发布新版本时同时递增 `CFBundleVersion`。
+从 SeatSix 升级时先按 ⌘Q 完全退出旧版。再从 DMG 把 Seat 拖到“应用程序”，推出映像，然后打开安装的副本。从 SeatSix 升级时，确认新应用已正常启动，再移除旧应用副本。运行 `python3 scripts/test-release-decoder.py /Applications/Seat.app` 可用合成的 10 位 HEVC/AC-3 样片验证本机架构的包内解码、音频推进和定位。发布前也应在原生窗口验证首次启动、添加服务器和播放。版本号取自 `scripts/Info.plist` 中的 `CFBundleShortVersionString`。发布新版本时同时递增 `CFBundleVersion`，再执行 `python3 scripts/sync-version.py` 同步客户端和探针版本。
 
 ## 发布到 GitHub
 
-在公开仓库将已审查的候选提交推到 `main` 后，由仓库所有者在有硬件加速和图形桌面的 Mac 上运行以下命令。它会在独立目录检出同一提交并执行完整的 `./scripts/test.sh`，成功后将日志的 SHA-256 写入该提交的 GitHub 状态。保留本机日志用于复核。
+在公开仓库将已审查的候选提交推到 `main` 后，由仓库所有者在有硬件加速和图形桌面的 Mac 上运行以下命令。它会在独立目录检出同一提交并执行完整的 `./scripts/test.sh`，再用已校验的发行 SDK 单独构建并运行播放回归，检查实际加载的 libmpv、起播与稳定帧率、定位和换轨静音。两轮通过后将日志的 SHA-256 写入该提交的 GitHub 状态。保留本机日志用于复核。
 
 ```sh
 python3 scripts/mac-regression.py report leonthinking/Seat "$(git rev-parse HEAD)" > /tmp/seat-mac-regression.log

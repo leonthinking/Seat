@@ -14,7 +14,7 @@ from .transport import AuditClient, AuditError
 
 
 FIELDS = "Overview,Genres,GenreItems,People,Studios,Chapters,MediaSources,MediaStreams,ProviderIds,DateCreated,SortName,Tags"
-NO_MATCH = "seatsix_capability_audit_no_match_7fbc2d918a"
+NO_MATCH = "seat_capability_audit_no_match_7fbc2d918a"
 DETAIL_FIELDS = ("Overview", "Genres", "GenreItems", "People", "Studios", "Chapters", "MediaSources", "MediaStreams", "ProviderIds", "Tags", "ImageTags", "BackdropImageTags", "ProductionYear", "CommunityRating", "OfficialRating", "RunTimeTicks")
 
 

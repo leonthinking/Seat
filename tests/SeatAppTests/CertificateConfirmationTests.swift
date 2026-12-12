@@ -26,7 +26,7 @@ final class CertificateConfirmationTests: XCTestCase {
     override class func setUp() {
         super.setUp()
         do {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("seatsix-certificate-ui-tests-" + UUID().uuidString)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("seat-certificate-ui-tests-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             fixtureDirectory = folder
             let config = """

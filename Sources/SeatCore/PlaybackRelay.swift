@@ -176,7 +176,7 @@ enum PlaybackRelayManifest {
 }
 
 private final class PlaybackRelayServer: @unchecked Sendable {
-    let queue = DispatchQueue(label: "com.seatsix.playback-relay")
+    let queue = DispatchQueue(label: "com.seat.playback-relay")
     let sourceURL: URL
     let serverURL: URL
     let policy: CertificateTrustPolicy

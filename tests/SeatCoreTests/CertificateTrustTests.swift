@@ -199,7 +199,7 @@ private final class TestCertificate {
     var pemURL: URL { directory.appendingPathComponent("cert.pem") }
     var keyURL: URL { directory.appendingPathComponent("key.pem") }
     init(commonName: String, usage: String?, keyBits: Int = 2048, hash: String = "sha256", extraExtension: String? = nil, corruptSignature: Bool = false) throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("seatsix-cert-test-" + UUID().uuidString)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("seat-cert-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let certificate = directory.appendingPathComponent("cert.pem")
         let key = directory.appendingPathComponent("key.pem")

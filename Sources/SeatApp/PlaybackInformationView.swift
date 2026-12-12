@@ -13,7 +13,7 @@ struct PlaybackInfoButton: View {
                 .font(.system(size: 14, weight: .semibold))
                 .frame(width: 18, height: 18)
         }
-        .seatSixGlassButton()
+        .seatGlassButton()
         .buttonBorderShape(.circle)
         .controlSize(.regular)
         .frame(width: 32, height: 28)

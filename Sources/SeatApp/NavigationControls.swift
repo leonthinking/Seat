@@ -93,7 +93,7 @@ struct DetailEntryButton<Label: View>: View {
         case .card:
             button.buttonStyle(SeatPressButtonStyle())
         case .action:
-            button.seatSixGlassButton()
+            button.seatGlassButton()
                 .buttonBorderShape(.capsule)
         }
     }
