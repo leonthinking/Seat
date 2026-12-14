@@ -68,7 +68,7 @@ struct HomeArtworkSnapshot: Equatable {
         let appearance = DetailArtworkAppearance.readableField(from: blurredBackground, maximumDimension: 64, liftShadows: true)
         let samples = appearance.colorField.flatMap { ArtworkColorSamples(image: $0, maximumDimension: 12) }
         let sidebar = appearance.colorField.map {
-            HomeSidebarField(image: $0, tone: appearance.tone, sample: samples?.averageColor ?? HomeShelfArtwork.neutralColor)
+            HomeSidebarField(image: $0, tone: appearance.tone, samples: samples)
         }
         return Self(imageID: imageID, accessRevision: accessRevision, requestKey: requestKey,
                     image: backdrop, blurredBackground: blurredBackground,
@@ -126,7 +126,7 @@ struct HomeShelfArtwork {
     var incoming: HomeArtworkSnapshot?
     var progress: Double = 1
     var movesSidebar = false
-    var sidebarBounds: Anchor<CGRect>?
+    var contentBounds: Anchor<CGRect>?
 
     /// Opposite themes need a discrete ink change. Compare black and white
     /// against the local blend, since a half-blue, half-white field still
@@ -153,10 +153,29 @@ private extension SeatChromeRGB {
     }
 }
 
+/// The divider reveals a slice of a window-sized backdrop. Dragging it
+/// changes the clip, never the scale or the horizontal origin of the picture.
+struct HomeSidebarViewport {
+    let windowSize: CGSize
+    let width: CGFloat
+
+    func scaledSize(for image: CGSize) -> CGSize {
+        let scale = max(windowSize.width / image.width, windowSize.height / image.height)
+        return CGSize(width: image.width * scale, height: image.height * scale)
+    }
+}
+
 struct HomeSidebarField: Equatable {
     let image: NSImage
     let tone: DetailArtworkTone
-    let sample: SeatChromeRGB
+    let samples: ArtworkColorSamples?
+
+    func sample(in viewport: HomeSidebarViewport) -> SeatChromeRGB {
+        let size = viewport.scaledSize(for: image.size)
+        guard let samples, size.width > 0, size.height > 0 else { return HomeShelfArtwork.neutralColor }
+        return samples.leadingColor(widthFraction: viewport.width / size.width,
+                                    heightFraction: viewport.windowSize.height / size.height)
+    }
 }
 
 /// A missing banner falls back to the last accepted window image in the
@@ -164,19 +183,27 @@ struct HomeSidebarField: Equatable {
 struct HomeSidebarBlend {
     let origin: HomeSidebarField
     let destination: HomeSidebarField?
+    let viewport: HomeSidebarViewport
+    private let inkSamples: (start: SeatChromeRGB, end: SeatChromeRGB)?
     var progress: Double
 
-    init(retained: HomeSidebarField, artwork: HomeShelfArtwork) {
+    init(retained: HomeSidebarField, artwork: HomeShelfArtwork, viewport: HomeSidebarViewport) {
         let target = artwork.movesSidebar ? artwork.incoming?.sidebarField : nil
         origin = target == nil ? retained : artwork.outgoing?.sidebarField ?? retained
         destination = target
+        self.viewport = viewport
         progress = target == nil ? 1 : artwork.progress
+        if let target, origin.tone != target.tone {
+            inkSamples = (origin.sample(in: viewport), target.sample(in: viewport))
+        } else {
+            inkSamples = nil
+        }
     }
 
     var tone: DetailArtworkTone {
-        guard let destination, origin.tone != destination.tone, progress > 0 else { return origin.tone }
+        guard let destination, let inkSamples, progress > 0 else { return origin.tone }
         if progress >= 1 { return destination.tone }
-        return origin.sample.prefersDarkInk(blendingTo: destination.sample, progress: progress) ? .light : .dark
+        return inkSamples.start.prefersDarkInk(blendingTo: inkSamples.end, progress: progress) ? .light : .dark
     }
 }
 
@@ -189,12 +216,19 @@ struct HomeSidebarWash: View, Animatable {
         set { blend.progress = newValue }
     }
 
+    private func slice(of field: HomeSidebarField) -> some View {
+        let size = blend.viewport.scaledSize(for: field.image.size)
+        return Image(nsImage: field.image).resizable().interpolation(.high)
+            .frame(width: size.width, height: size.height)
+            .frame(width: blend.viewport.width, height: blend.viewport.windowSize.height, alignment: .leading)
+            .clipped()
+    }
+
     var body: some View {
-        Image(nsImage: blend.origin.image).resizable().interpolation(.high)
+        slice(of: blend.origin)
             .overlay {
                 if let destination = blend.destination {
-                    Image(nsImage: destination.image).resizable().interpolation(.high)
-                        .opacity(blend.progress)
+                    slice(of: destination).opacity(blend.progress)
                 }
             }
             .onChange(of: blend.destination == nil ? nil : blend.tone, initial: true) { _, tone in
@@ -214,7 +248,7 @@ struct HomeShelfArtworkKey: PreferenceKey {
         value.incoming = next.incoming ?? value.incoming
         value.progress = min(value.progress, next.progress)
         value.movesSidebar = value.movesSidebar || next.movesSidebar
-        value.sidebarBounds = next.sidebarBounds ?? value.sidebarBounds
+        value.contentBounds = next.contentBounds ?? value.contentBounds
     }
 }
 
@@ -308,7 +342,7 @@ enum HomeAtmosphereArtwork {
 }
 
 /// Low-resolution sRGB samples retain broad bands of colour without depicting faces or text.
-struct ArtworkColorSamples {
+struct ArtworkColorSamples: Equatable {
     private let width: Int
     private let height: Int
     let pixels: [SeatChromeRGB]
@@ -318,11 +352,23 @@ struct ArtworkColorSamples {
     // first row. Sample once per loaded image, never during interpolation.
     var headingColor: SeatChromeRGB { pixels[(height * 2 / 3) * width + width / 10] }
 
-    var averageColor: SeatChromeRGB {
-        let count = Double(pixels.count)
-        return SeatChromeRGB(red: pixels.reduce(0) { $0 + $1.red } / count,
-                             green: pixels.reduce(0) { $0 + $1.green } / count,
-                             blue: pixels.reduce(0) { $0 + $1.blue } / count)
+    // The sidebar is left-aligned and vertically centred. Weight partial
+    // cells in the thumbnail so the ink threshold tracks the visible slice.
+    func leadingColor(widthFraction: CGFloat, heightFraction: CGFloat) -> SeatChromeRGB {
+        let w = CGFloat(width) * widthFraction, h = CGFloat(height) * heightFraction
+        let crop = CGRect(x: 0, y: (CGFloat(height) - h) / 2, width: w, height: h)
+        var red = 0.0, green = 0.0, blue = 0.0, count = 0.0
+        for (index, pixel) in pixels.enumerated() {
+            let part = CGRect(x: index % width, y: index / width, width: 1, height: 1).intersection(crop)
+            guard !part.isEmpty else { continue }
+            let weight = Double(part.width * part.height)
+            red += pixel.red * weight
+            green += pixel.green * weight
+            blue += pixel.blue * weight
+            count += weight
+        }
+        guard count > 0 else { return HomeShelfArtwork.neutralColor }
+        return SeatChromeRGB(red: red / count, green: green / count, blue: blue / count)
     }
     private static let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 

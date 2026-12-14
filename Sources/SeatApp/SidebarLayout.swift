@@ -62,11 +62,11 @@ struct SeatSidebarSplit<Detail: View>: View {
             }
             .ignoresSafeArea(.container, edges: .top)
             .frame(minWidth: 0, maxWidth: SidebarLayout.maxWidth)
-            .anchorPreference(key: HomeShelfArtworkKey.self, value: .bounds) { HomeShelfArtwork(sidebarBounds: $0) }
             detail()
                 .ignoresSafeArea(.container, edges: .top)
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .anchorPreference(key: SidebarEdgeAnchor.self, value: .bounds) { $0 }
+                .transformAnchorPreference(key: HomeShelfArtworkKey.self, value: .bounds) { $0.contentBounds = $1 }
                 .background {
                     NativeSidebarDivider(preferred: model.applicationPreferences.sidebarWidth,
                         available: availableWidth, collapsed: model.applicationPreferences.sidebarCollapsed,

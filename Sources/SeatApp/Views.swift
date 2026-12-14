@@ -113,14 +113,15 @@ struct SeatRootView: View {
         return followsHomeArtwork ? (movingSidebarTone ?? retained.tone) : retained.tone
     }
 
-    private func sidebarBlend(retained: HomeSidebarField, artwork: HomeShelfArtwork) -> HomeSidebarBlend {
-        guard followsHomeArtwork, artwork.movesSidebar else {
-            return HomeSidebarBlend(retained: retained, artwork: HomeShelfArtwork())
-        }
-        let pair = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
+    private func sidebarBlend(retained: HomeSidebarField, artwork: HomeShelfArtwork,
+                              viewport: HomeSidebarViewport) -> HomeSidebarBlend {
+        var pair = HomeShelfArtwork()
+        if followsHomeArtwork, artwork.movesSidebar {
+            pair = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
                                     incoming: validHomeArtwork(artwork.incoming),
                                     progress: artwork.progress, movesSidebar: true)
-        return HomeSidebarBlend(retained: retained, artwork: pair)
+        }
+        return HomeSidebarBlend(retained: retained, artwork: pair, viewport: viewport)
     }
     private var toolbarOverBrowseArtwork: Bool {
         model.detail == nil && (homeAtmosphereIsVisible || windowPalette != nil)
@@ -213,18 +214,6 @@ struct SeatRootView: View {
             .modifier(ToolbarRefreshCover(model: model, usesWindowPalette: windowPalette != nil))
             .background(SeatSidebarGeometry(id: "content"))
         }
-        .backgroundPreferenceValue(HomeShelfArtworkKey.self) { artwork in
-            // Only recommendations replace the muted navigation surface.
-            // The retained palette survives hiding the carousel or navigating
-            // away, while a newly opened detail still owns the whole window.
-            if let retained = recommendationField, let anchor = artwork.sidebarBounds {
-                let pane = geometry[anchor]
-                HomeSidebarWash(blend: sidebarBlend(retained: retained, artwork: artwork),
-                                inkChanged: { movingSidebarTone = $0 })
-                    .frame(width: pane.width, height: pane.height)
-                    .position(x: pane.midX, y: pane.midY)
-            }
-        }
         .overlayPreferenceValue(SidebarEdgeAnchor.self) { sidebar in
             GeometryReader { window in
                 let paneWidth = sidebar.map { max(0, window[$0].minX) } ?? 0
@@ -315,9 +304,23 @@ struct SeatRootView: View {
         .onPreferenceChange(HomeArtworkPreferenceKey.self) { artwork in
             if let artwork { model.acceptHomeWindowPalette(artwork) }
         }
-        .background {
+        .backgroundPreferenceValue(HomeShelfArtworkKey.self) { artwork in
             ZStack {
                 HomeAtmosphereBackground(blurredBackground: windowPalette?.field)
+                // The native split item can start below the title bar. Use
+                // only its divider position and paint in window coordinates,
+                // under the traffic lights as well as the navigation rows.
+                if let retained = recommendationField, let anchor = artwork.contentBounds {
+                    GeometryReader { window in
+                        let width = min(window.size.width, max(0, window[anchor].minX))
+                        if width > 0 {
+                            let viewport = HomeSidebarViewport(windowSize: window.size, width: width)
+                            HomeSidebarWash(blend: sidebarBlend(retained: retained, artwork: artwork, viewport: viewport),
+                                            inkChanged: { movingSidebarTone = $0 })
+                        }
+                    }
+                    .allowsHitTesting(false).accessibilityHidden(true)
+                }
                 if model.page == "home" && model.detail == nil && model.connection != nil &&
                     !homeHasHero && !hasBrowsePoster && !reduceTransparency && contrast != .increased {
                     LinearGradient(colors: [Color(red: 0.15, green: 0.21, blue: 0.27),

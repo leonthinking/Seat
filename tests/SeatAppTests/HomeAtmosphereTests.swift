@@ -163,9 +163,10 @@ final class HomeAtmosphereTests: XCTestCase {
         // dark C, the shelf blends from neutral but the sidebar starts white.
         let gray = try snapshot("gray", .darkGray)
         let retained = try XCTUnwrap(white.sidebarField)
+        let viewport = HomeSidebarViewport(windowSize: CGSize(width: 1220, height: 820), width: 192)
         let slide = HomeShelfArtwork(incoming: gray, progress: 0.5, movesSidebar: true)
         XCTAssertEqual(slide.dominant?.homeAppearance.tone, .dark)
-        var sidebar = HomeSidebarBlend(retained: retained, artwork: slide)
+        var sidebar = HomeSidebarBlend(retained: retained, artwork: slide, viewport: viewport)
         XCTAssertEqual(sidebar.origin, retained)
         XCTAssertEqual(sidebar.destination, gray.sidebarField)
         XCTAssertEqual(sidebar.tone, .light, "Dark ink stays readable over the retained white blend")
@@ -176,10 +177,39 @@ final class HomeAtmosphereTests: XCTestCase {
         // loaded but offscreen image must likewise leave A untouched.
         for ignored in [HomeShelfArtwork(outgoing: blue, progress: 0.3, movesSidebar: true),
                         HomeShelfArtwork(incoming: gray, movesSidebar: false)] {
-            let unchanged = HomeSidebarBlend(retained: retained, artwork: ignored)
+            let unchanged = HomeSidebarBlend(retained: retained, artwork: ignored, viewport: viewport)
             XCTAssertEqual(unchanged.origin, retained)
             XCTAssertNil(unchanged.destination)
             XCTAssertEqual(unchanged.tone, .light)
+        }
+    }
+
+    func testSidebarInkTracksTheVisibleLeadingSliceAcrossAspectRatios() throws {
+        let scope = scope(), revision = UUID()
+        func snapshot(_ id: String, left: NSColor, right: NSColor) throws -> HomeArtworkSnapshot {
+            let art = try image(width: 320, height: 180, left: left, right: right)
+            return try XCTUnwrap(HomeArtworkSnapshot.make(scope: scope, itemID: id, requestKey: id,
+                loadedKey: id, image: art, accessRevision: revision))
+        }
+        // These two posters have the same full-frame average. Only the left
+        // region is still light enough for black ink 55% into a fade to black.
+        let left = try snapshot("bright-left", left: .white, right: .black)
+        let right = try snapshot("bright-right", left: .black, right: .white)
+        let dark = try snapshot("black", left: .black, right: .black)
+        for size in [CGSize(width: 1607, height: 978), CGSize(width: 1920, height: 650),
+                     CGSize(width: 1060, height: 2410)] {
+            for width: CGFloat in [192, 320] {
+                let viewport = HomeSidebarViewport(windowSize: size, width: width)
+                let scaled = viewport.scaledSize(for: left.image.size)
+                XCTAssertEqual(scaled.width / scaled.height, 16.0 / 9, accuracy: 0.001)
+                XCTAssertEqual(min(scaled.width / size.width, scaled.height / size.height), 1, accuracy: 0.001)
+                for (source, expected) in [(left, DetailArtworkTone.light), (right, .dark)] {
+                    let field = try XCTUnwrap(source.sidebarField)
+                    let slide = HomeShelfArtwork(outgoing: source, incoming: dark, progress: 0.55, movesSidebar: true)
+                    let blend = HomeSidebarBlend(retained: field, artwork: slide, viewport: viewport)
+                    XCTAssertEqual(blend.tone, expected, "Window \(size), sidebar \(width), poster \(source.itemID)")
+                }
+            }
         }
     }
 

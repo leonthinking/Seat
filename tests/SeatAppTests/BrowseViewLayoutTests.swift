@@ -411,6 +411,62 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeSidebarUsesLeadingArtworkUnderNativeTitlebar() async throws {
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        fixture.server.configureArtwork(try twoToneDetailArtwork(portrait: false))
+        let model = fixture.model
+        var frames: [String: CGRect] = [:]
+        let initialSize = NSSize(width: 1607, height: 978)
+        let host = makeHost(model: model, size: initialSize,
+                            windowStyle: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                            sidebarReport: { frames = $0 })
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.setContentSize(initialSize)
+        let view = host.controller.view
+        model.refresh()
+        try await waitUntil("Wait for the visible recommendation and its window palette") {
+            model.windowPalette?.source == .recommendation && model.homeContentReady
+        }
+        for (width, collapsed) in [(192, false), (192, true), (320, false)] {
+            var preferences = model.applicationPreferences
+            preferences.autoRotateHomeRecommendations = false
+            preferences.sidebarWidth = Double(width)
+            preferences.sidebarCollapsed = collapsed
+            XCTAssertTrue(model.updateApplicationPreferences(preferences))
+            try await settleNavigationChange(view)
+            let size = view.bounds.size
+            let paneWidth = try XCTUnwrap(frames["sidebar-pane"]).width
+            XCTAssertEqual(paneWidth, collapsed ? 0 : CGFloat(width), accuracy: 1)
+            let hero = try XCTUnwrap(heroInput(in: view))
+            let picture = hero.convert(hero.bounds, to: view)
+            XCTAssertEqual(picture.minX, paneWidth, accuracy: 1)
+            XCTAssertEqual(picture.maxX, size.width, accuracy: 1)
+            assertDetailHasBothHues(try detailEdgeColors(view, pane: picture, y: picture.midY))
+            guard !collapsed else { continue }
+            let titlebar = host.window.frame.height - host.window.contentLayoutRect.maxY
+            XCTAssertGreaterThan(titlebar, 16, "A borderless window would not exercise the titlebar inset")
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let x = paneWidth - 6
+            func sample(_ y: CGFloat) throws -> NSColor {
+                try renderedColor(bitmap, at: CGPoint(x: x, y: y), viewSize: size)
+            }
+            // Check the top and bottom of the titlebar outside the native controls.
+            let above = try sample(titlebar - 2)
+            let below = try sample(titlebar + 2)
+            assertSameColor(above, below, "No isolated titlebar strip at sidebar width \(width)")
+            // The right-hand pink half belongs to the picture, never the sidebar.
+            for y in [CGFloat(6), titlebar + 2, picture.midY, size.height - 10] {
+                let tint = try sample(y)
+                XCTAssertGreaterThan(tint.blueComponent - tint.redComponent, 0.13,
+                                     "Expected the left blue field at x=\(x), y=\(y), got \(tint)")
+            }
+            try savePreviewIfRequested(view, name: "sidebar-leading-\(width)")
+        }
+    }
+
+    @MainActor
     func testImmersiveHomeArtworkFillsTopAndPreservesSubjectAcrossWindowSizes() async throws {
         _ = NSApplication.shared
         for size in [NSSize(width: 930, height: 650), NSSize(width: 1440, height: 1000)] {
