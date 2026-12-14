@@ -49,6 +49,8 @@ struct HomeArtworkSnapshot: Equatable {
     let image: NSImage
     let blurredBackground: NSImage
     let homeAppearance: DetailArtworkAppearance
+    let headingColor: SeatChromeRGB
+    let sidebarField: HomeSidebarField?
     var selectionID: UUID?
     var scope: HomeArtworkScope { imageID.scope }
     var itemID: String { imageID.itemID }
@@ -63,9 +65,15 @@ struct HomeArtworkSnapshot: Equatable {
         // The request also lists fallback images which may never have been
         // displayed. Identify the picture by the bounded thumbnail we sampled.
         let imageID = ImageID(scope: scope, itemID: itemID, size: backdrop.size, pixels: SHA256.hash(data: pixels as Data))
+        let appearance = DetailArtworkAppearance.readableField(from: blurredBackground, maximumDimension: 64, liftShadows: true)
+        let samples = appearance.colorField.flatMap { ArtworkColorSamples(image: $0, maximumDimension: 12) }
+        let sidebar = appearance.colorField.map {
+            HomeSidebarField(image: $0, tone: appearance.tone, sample: samples?.averageColor ?? HomeShelfArtwork.neutralColor)
+        }
         return Self(imageID: imageID, accessRevision: accessRevision, requestKey: requestKey,
                     image: backdrop, blurredBackground: blurredBackground,
-                    homeAppearance: .readableField(from: blurredBackground, maximumDimension: 64, liftShadows: true))
+                    homeAppearance: appearance, headingColor: samples?.headingColor ?? HomeShelfArtwork.neutralColor,
+                    sidebarField: sidebar)
     }
 
     func matches(scope current: HomeArtworkScope?) -> Bool { scope == current }
@@ -85,7 +93,6 @@ struct HomeArtworkSnapshot: Equatable {
 struct HomeArtworkWash: View {
     let appearance: DetailArtworkAppearance
     let heroSize: CGSize
-    var animatesChanges = false
 
     var body: some View {
         let canvas = appearance.isLight ? Color(white: 0.94) : Color(red: 0.10, green: 0.11, blue: 0.14)
@@ -105,13 +112,135 @@ struct HomeArtworkWash: View {
                             .init(color: .clear, location: 1)
                         ], startPoint: .top, endPoint: .bottom)
                     }
-                    .id(ObjectIdentifier(field))
-                    .transition(.opacity)
             }
         }
-        .animation(animatesChanges ? .easeInOut(duration: 0.38) : nil,
-                   value: appearance.colorField.map(ObjectIdentifier.init))
         .clipped().allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+/// The two visible slides supply their own prepared fields, independently
+/// of the settled selection published to the window. Either can be missing.
+struct HomeShelfArtwork {
+    static let neutralColor = SeatChromeRGB(red: 0.065, green: 0.075, blue: 0.09)
+    var outgoing: HomeArtworkSnapshot?
+    var incoming: HomeArtworkSnapshot?
+    var progress: Double = 1
+    var movesSidebar = false
+    var sidebarBounds: Anchor<CGRect>?
+
+    /// Opposite themes need a discrete ink change. Compare black and white
+    /// against the local blend, since a half-blue, half-white field still
+    /// calls for dark ink, whereas half-black, half-beige can need white.
+    var dominant: HomeArtworkSnapshot? {
+        if progress <= 0 { return outgoing }
+        if progress >= 1 { return incoming }
+        let targetIsLight = incoming?.homeAppearance.isLight == true
+        guard (outgoing?.homeAppearance.isLight == true) != targetIsLight else {
+            return progress < 0.5 ? outgoing : incoming
+        }
+        let a = outgoing?.headingColor ?? Self.neutralColor
+        let b = incoming?.headingColor ?? Self.neutralColor
+        let darkInk = a.prefersDarkInk(blendingTo: b, progress: progress)
+        return darkInk == targetIsLight ? incoming : outgoing
+    }
+}
+
+private extension SeatChromeRGB {
+    func prefersDarkInk(blendingTo target: Self, progress: Double) -> Bool {
+        func blend(_ x: Double, _ y: Double) -> Double { x + (y - x) * progress }
+        let color = Self(red: blend(red, target.red), green: blend(green, target.green), blue: blend(blue, target.blue))
+        return color.relativeLuminance >= sqrt(0.05 * 1.05) - 0.05
+    }
+}
+
+struct HomeSidebarField: Equatable {
+    let image: NSImage
+    let tone: DetailArtworkTone
+    let sample: SeatChromeRGB
+}
+
+/// A missing banner falls back to the last accepted window image in the
+/// sidebar, even though it has a neutral background on the shelf itself.
+struct HomeSidebarBlend {
+    let origin: HomeSidebarField
+    let destination: HomeSidebarField?
+    var progress: Double
+
+    init(retained: HomeSidebarField, artwork: HomeShelfArtwork) {
+        let target = artwork.movesSidebar ? artwork.incoming?.sidebarField : nil
+        origin = target == nil ? retained : artwork.outgoing?.sidebarField ?? retained
+        destination = target
+        progress = target == nil ? 1 : artwork.progress
+    }
+
+    var tone: DetailArtworkTone {
+        guard let destination, origin.tone != destination.tone, progress > 0 else { return origin.tone }
+        if progress >= 1 { return destination.tone }
+        return origin.sample.prefersDarkInk(blendingTo: destination.sample, progress: progress) ? .light : .dark
+    }
+}
+
+struct HomeSidebarWash: View, Animatable {
+    var blend: HomeSidebarBlend
+    let inkChanged: (DetailArtworkTone?) -> Void
+
+    var animatableData: Double {
+        get { blend.progress }
+        set { blend.progress = newValue }
+    }
+
+    var body: some View {
+        Image(nsImage: blend.origin.image).resizable().interpolation(.high)
+            .overlay {
+                if let destination = blend.destination {
+                    Image(nsImage: destination.image).resizable().interpolation(.high)
+                        .opacity(blend.progress)
+                }
+            }
+            .onChange(of: blend.destination == nil ? nil : blend.tone, initial: true) { _, tone in
+                withTransaction(Transaction(animation: nil)) { inkChanged(tone) }
+            }
+            .onDisappear { inkChanged(nil) }
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+struct HomeShelfArtworkKey: PreferenceKey {
+    static let defaultValue = HomeShelfArtwork()
+
+    static func reduce(value: inout HomeShelfArtwork, nextValue: () -> HomeShelfArtwork) {
+        let next = nextValue()
+        value.outgoing = next.outgoing ?? value.outgoing
+        value.incoming = next.incoming ?? value.incoming
+        value.progress = min(value.progress, next.progress)
+        value.movesSidebar = value.movesSidebar || next.movesSidebar
+        value.sidebarBounds = next.sidebarBounds ?? value.sidebarBounds
+    }
+}
+
+/// Only this background interpolates per frame. Shelf controls stay mounted
+/// and switch ink once, when the incoming picture becomes dominant.
+struct HomeShelfWash: View, Animatable {
+    let heroSize: CGSize
+    var artwork: HomeShelfArtwork
+    let inkChanged: (HomeArtworkSnapshot?) -> Void
+
+    var animatableData: Double {
+        get { artwork.progress }
+        set { artwork.progress = newValue }
+    }
+
+    var body: some View {
+        HomeArtworkWash(appearance: artwork.outgoing?.homeAppearance ?? .neutral, heroSize: heroSize)
+            .overlay {
+                HomeArtworkWash(appearance: artwork.incoming?.homeAppearance ?? .neutral, heroSize: heroSize)
+                    // Fade the prepared surface once, including its canvas.
+                    .compositingGroup()
+                    .opacity(artwork.progress)
+            }
+            .onChange(of: artwork.dominant, initial: true) { _, image in
+                withTransaction(Transaction(animation: nil)) { inkChanged(image) }
+            }
     }
 }
 
@@ -184,6 +313,17 @@ struct ArtworkColorSamples {
     private let height: Int
     let pixels: [SeatChromeRGB]
     let hasVisiblePixels: Bool
+
+    // Approximate the leading heading on the field stretched through the
+    // first row. Sample once per loaded image, never during interpolation.
+    var headingColor: SeatChromeRGB { pixels[(height * 2 / 3) * width + width / 10] }
+
+    var averageColor: SeatChromeRGB {
+        let count = Double(pixels.count)
+        return SeatChromeRGB(red: pixels.reduce(0) { $0 + $1.red } / count,
+                             green: pixels.reduce(0) { $0 + $1.green } / count,
+                             blue: pixels.reduce(0) { $0 + $1.blue } / count)
+    }
     private static let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
     init?(image: NSImage, maximumDimension: Int) {

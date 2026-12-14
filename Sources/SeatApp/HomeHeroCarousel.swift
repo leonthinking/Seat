@@ -70,6 +70,8 @@ struct HomeCarouselPosition {
 
 struct HomeHeroCarousel: View {
     static let copyBottomInset: CGFloat = 28
+    /// Share the gap with the shelf, stopping before its stationary heading.
+    static let shelfGap: CGFloat = 28
 
     static func height(for width: CGFloat) -> CGFloat {
         min(780, max(440, width * 9 / 16))
@@ -81,7 +83,6 @@ struct HomeHeroCarousel: View {
     let isVisible: Bool
     var toolbarInteracting = false
     var toolbarBottom = SeatSidebarMetrics.titlebarHeight
-    var artworkChanged: (HomeArtworkSnapshot?) -> Void = { _ in }
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -138,16 +139,26 @@ struct HomeHeroCarousel: View {
                                     value: geometry.frame(in: .named("home-scroll-viewport")).maxY > 0)
                     }
                 }
-                .clipped()
-                // Freeze the shelves while slides move, even if either image
-                // arrives late. Remount to publish the settled image (including
-                // nil for missing art). Only the window tint requires visibility.
-                .backgroundPreferenceValue(HomeArtworkPreferenceKey.self) { artwork in
-                    if !motion.isTransitioning {
-                        Color.clear.allowsHitTesting(false).accessibilityHidden(true)
-                            .onChange(of: artwork, initial: true) { _, value in artworkChanged(value) }
+                // Feather the complete moving pair into the stationary field.
+                // A single continuous mask straddles the old horizontal seam.
+                .padding(.bottom, Self.shelfGap)
+                .mask {
+                    GeometryReader { bounds in
+                        let span = Self.copyBottomInset + Self.shelfGap
+                        LinearGradient(stops: [
+                            .init(color: .white, location: 0),
+                            .init(color: .white.opacity(0.85), location: 0.25),
+                            .init(color: .white.opacity(0.15), location: 0.75),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: UnitPoint(x: 0.5, y: 1 - span / max(1, bounds.size.height)), endPoint: .bottom)
                     }
                 }
+                .padding(.bottom, -Self.shelfGap)
+                .transformPreference(HomeShelfArtworkKey.self) { artwork in
+                    artwork.movesSidebar = motion.isTransitioning && isVisible && intersectsViewport
+                        && !reduceMotion && !model.isToolbarRefreshing
+                }
+                // The window only receives a settled, visible recommendation.
                 .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
                     guard isVisible, intersectsViewport, !motion.isTransitioning,
                           artwork?.itemID == currentID else { artwork = nil; return }
@@ -175,7 +186,7 @@ struct HomeHeroCarousel: View {
                 .onChange(of: scope) { _, _ in settleMotion() }
                 .onChange(of: isVisible) { _, visible in if !visible { settleMotion() } }
                 .onChange(of: reduceMotion) { _, reduced in if reduced { settleMotion() } }
-                .onDisappear { settleMotion(); artworkChanged(nil) }
+                .onDisappear { settleMotion() }
                 .onChange(of: model.applicationPreferences.autoRotateHomeRecommendations) { _, enabled in
                     position.automaticRotationPreferenceChanged(to: enabled)
                 }
@@ -222,6 +233,10 @@ struct HomeHeroCarousel: View {
                     ? .neutral : (artwork?.homeAppearance ?? .neutral)
                 heroCopy(item, size: size, appearance: appearance)
                     .shelfRefreshRegionsVisible(isCurrent)
+                    .preference(key: HomeShelfArtworkKey.self, value: HomeShelfArtwork(
+                        outgoing: item.id == motion.outgoingID ? artwork : nil,
+                        incoming: isCurrent ? artwork : nil,
+                        progress: motion.progress))
             }
             .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
                 if !isCurrent { artwork = nil }
@@ -265,7 +280,7 @@ struct HomeHeroCarousel: View {
             GeometryReader { copy in
                 let top = size.height - Self.copyBottomInset - copy.size.height
                 HomeArtworkWash(appearance: appearance, heroSize: size)
-                    .frame(width: size.width, height: size.height)
+                    .frame(width: size.width, height: size.height + Self.shelfGap)
                     .mask {
                         HomeHeroFocusMask(copyTop: top, copyRight: inset + copy.size.width)
                     }
@@ -333,12 +348,13 @@ private struct HomeHeroFocusMask: View {
     var body: some View {
         GeometryReader { geometry in
             let height = max(1, geometry.size.height)
+            let photoHeight = max(1, height - HomeHeroCarousel.shelfGap)
             let width = max(1, geometry.size.width)
             ZStack {
                 LinearGradient(stops: [
-                    .init(color: .clear, location: 0.52),
-                    .init(color: .white.opacity(0.16), location: 0.72),
-                    .init(color: .white, location: 0.99)
+                    .init(color: .clear, location: 0.52 * photoHeight / height),
+                    .init(color: .white.opacity(0.16), location: 0.72 * photoHeight / height),
+                    .init(color: .white, location: (photoHeight - HomeHeroCarousel.copyBottomInset) / height)
                 ], startPoint: .top, endPoint: .bottom)
                 LinearGradient(stops: [
                     .init(color: .clear, location: max(0, copyTop - 180) / height),

@@ -159,12 +159,15 @@ struct SeatPressButtonStyle: ButtonStyle {
 struct SeatSidebarToggle: View {
     let collapsed: Bool
     let toggle: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     private var title: String { collapsed ? "显示侧边栏" : "隐藏侧边栏" }
 
     var body: some View {
         Button(action: toggle) {
-            NavigationToolbarIcon(symbol: "sidebar.leading")
+            // A light sidebar can sit inside an otherwise dark toolbar.
+            // Resolve the glyph locally instead of inheriting its primary ink.
+            NavigationToolbarIcon(symbol: "sidebar.leading", ink: colorScheme == .light ? .black : .white)
         }
         .navigationIconButton()
         .accessibilityLabel(title)

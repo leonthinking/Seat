@@ -315,7 +315,8 @@ final class ApplicationModel: ObservableObject {
         lastHomeArtwork = (snapshot.imageID, snapshot.selectionID)
         supersededPendingBanner = nil
         let palette = WindowArtworkPalette(scope: snapshot.scope, accessRevision: snapshot.accessRevision,
-            itemID: snapshot.itemID, field: snapshot.blurredBackground, source: .recommendation)
+            itemID: snapshot.itemID, field: snapshot.blurredBackground, source: .recommendation,
+            recommendationField: snapshot.sidebarField)
         guard retainedWindowPalette != palette else { return }
         paletteLibraryIDs = [snapshot.scope.libraryID]
         retainedWindowPalette = palette

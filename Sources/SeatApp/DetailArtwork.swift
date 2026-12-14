@@ -86,6 +86,9 @@ struct WindowArtworkPalette: Equatable {
     let itemID: String
     let field: NSImage
     var source: Source = .detail
+    // A recommendation keeps its legible full-height sidebar field when
+    // the banner is hidden, a search starts, or a detail is still loading.
+    var recommendationField: HomeSidebarField?
 
     @MainActor func belongsToOpenDetail(in model: ApplicationModel) -> Bool {
         model.page != "servers" && model.detail?.id == itemID && accessRevision == model.windowArtworkRevision &&

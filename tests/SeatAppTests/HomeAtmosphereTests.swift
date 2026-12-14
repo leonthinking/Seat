@@ -133,6 +133,56 @@ final class HomeAtmosphereTests: XCTestCase {
         }
     }
 
+    func testHomeShelfChoosesInkForTheBlendedHeadingInEitherDirection() throws {
+        let scope = scope(), revision = UUID()
+        func snapshot(_ id: String, _ color: NSColor) throws -> HomeArtworkSnapshot {
+            let art = try image(width: 64, height: 36, left: color, right: color)
+            return try XCTUnwrap(HomeArtworkSnapshot.make(scope: scope, itemID: id, requestKey: id,
+                loadedKey: id, image: art, accessRevision: revision))
+        }
+        let white = try snapshot("white", .white)
+        let blue = try snapshot("blue", .blue)
+        let black = try snapshot("black", .black)
+        XCTAssertTrue(white.homeAppearance.isLight)
+        XCTAssertFalse(blue.homeAppearance.isLight)
+
+        // At 50% white and blue the field is still bright enough for black
+        // ink, independent of which poster is arriving. Missing art is dark.
+        for dark in [blue, nil] {
+            for progress in [0.0, 0.5, 0.75, 1.0] {
+                let expected = progress <= 0.5 ? white : dark
+                XCTAssertEqual(HomeShelfArtwork(outgoing: white, incoming: dark, progress: progress).dominant, expected)
+                XCTAssertEqual(HomeShelfArtwork(outgoing: dark, incoming: white, progress: 1 - progress).dominant, expected)
+            }
+        }
+        XCTAssertEqual(HomeShelfArtwork(outgoing: black, incoming: blue, progress: 0.25).dominant, black)
+        XCTAssertEqual(HomeShelfArtwork(outgoing: black, incoming: blue, progress: 0.75).dominant, blue)
+        XCTAssertNil(HomeShelfArtwork(progress: 0.5).dominant)
+
+        // White A was the last accepted image. With missing B and incoming
+        // dark C, the shelf blends from neutral but the sidebar starts white.
+        let gray = try snapshot("gray", .darkGray)
+        let retained = try XCTUnwrap(white.sidebarField)
+        let slide = HomeShelfArtwork(incoming: gray, progress: 0.5, movesSidebar: true)
+        XCTAssertEqual(slide.dominant?.homeAppearance.tone, .dark)
+        var sidebar = HomeSidebarBlend(retained: retained, artwork: slide)
+        XCTAssertEqual(sidebar.origin, retained)
+        XCTAssertEqual(sidebar.destination, gray.sidebarField)
+        XCTAssertEqual(sidebar.tone, .light, "Dark ink stays readable over the retained white blend")
+        sidebar.progress = 1
+        XCTAssertEqual(sidebar.tone, .dark)
+
+        // Rapid A → B → missing C must not inherit uncommitted B. A newly
+        // loaded but offscreen image must likewise leave A untouched.
+        for ignored in [HomeShelfArtwork(outgoing: blue, progress: 0.3, movesSidebar: true),
+                        HomeShelfArtwork(incoming: gray, movesSidebar: false)] {
+            let unchanged = HomeSidebarBlend(retained: retained, artwork: ignored)
+            XCTAssertEqual(unchanged.origin, retained)
+            XCTAssertNil(unchanged.destination)
+            XCTAssertEqual(unchanged.tone, .light)
+        }
+    }
+
     private func scope(connectionID: UUID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!,
                        serverID: String = "server", userID: String = "user",
                        baseURL: String = "https://example.invalid", libraryID: String = "movies",

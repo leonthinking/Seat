@@ -63,6 +63,7 @@ struct SeatRootView: View {
     @StateObject private var navigation = SeatNavigation()
     @StateObject private var detailPresentation = DetailPresentation()
     @State private var homeArtwork: HomeArtworkSnapshot?
+    @State private var movingSidebarTone: DetailArtworkTone?
     @State private var lightDetailTitleID: String?
     @State private var scrolledDetailID: String?
     @StateObject private var libraryKeyboard = LibraryKeyboardNavigation()
@@ -102,6 +103,25 @@ struct SeatRootView: View {
     private var windowPalette: WindowArtworkPalette? {
         !reduceTransparency && contrast != .increased ? model.windowPalette : nil
     }
+    private var recommendationField: HomeSidebarField? {
+        guard let palette = windowPalette, palette.source == .recommendation else { return nil }
+        return palette.recommendationField
+    }
+    private var followsHomeArtwork: Bool { homeAtmosphereIsVisible && !model.isToolbarRefreshing && !reduceMotion }
+    private var sidebarTone: DetailArtworkTone {
+        guard let retained = recommendationField else { return .neutral }
+        return followsHomeArtwork ? (movingSidebarTone ?? retained.tone) : retained.tone
+    }
+
+    private func sidebarBlend(retained: HomeSidebarField, artwork: HomeShelfArtwork) -> HomeSidebarBlend {
+        guard followsHomeArtwork, artwork.movesSidebar else {
+            return HomeSidebarBlend(retained: retained, artwork: HomeShelfArtwork())
+        }
+        let pair = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
+                                    incoming: validHomeArtwork(artwork.incoming),
+                                    progress: artwork.progress, movesSidebar: true)
+        return HomeSidebarBlend(retained: retained, artwork: pair)
+    }
     private var toolbarOverBrowseArtwork: Bool {
         model.detail == nil && (homeAtmosphereIsVisible || windowPalette != nil)
     }
@@ -134,7 +154,7 @@ struct SeatRootView: View {
         // window's accessibility settings to both panes before that boundary.
         SeatSidebarSplit(model: model, availableWidth: geometry.size.width,
             appearance: .init(reduceTransparency: reduceTransparency, increasedContrast: contrast == .increased,
-                              reduceMotion: reduceMotion),
+                              reduceMotion: reduceMotion, tone: sidebarTone),
             onError: { navigationError = $0 }) {
             VStack(spacing: 0) {
                 if let error = model.errorMessage { errorBanner(error).padding(.top, SeatSidebarMetrics.titlebarHeight) }
@@ -192,6 +212,18 @@ struct SeatRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .modifier(ToolbarRefreshCover(model: model, usesWindowPalette: windowPalette != nil))
             .background(SeatSidebarGeometry(id: "content"))
+        }
+        .backgroundPreferenceValue(HomeShelfArtworkKey.self) { artwork in
+            // Only recommendations replace the muted navigation surface.
+            // The retained palette survives hiding the carousel or navigating
+            // away, while a newly opened detail still owns the whole window.
+            if let retained = recommendationField, let anchor = artwork.sidebarBounds {
+                let pane = geometry[anchor]
+                HomeSidebarWash(blend: sidebarBlend(retained: retained, artwork: artwork),
+                                inkChanged: { movingSidebarTone = $0 })
+                    .frame(width: pane.width, height: pane.height)
+                    .position(x: pane.midX, y: pane.midY)
+            }
         }
         .overlayPreferenceValue(SidebarEdgeAnchor.self) { sidebar in
             GeometryReader { window in
@@ -436,7 +468,8 @@ struct SeatRootView: View {
             HStack(spacing: 8) {
                 leading {
                     SeatSidebarToggle(collapsed: sidebarCollapsed, toggle: toggleSidebar)
-                        .environment(\.colorScheme, onLightDetailArtwork && paneWidth < leadingInset + 18 ? .light : .dark)
+                        .environment(\.colorScheme, (paneWidth < leadingInset + 18 ? onLightDetailArtwork : sidebarTone == .light)
+                                     ? .light : .dark)
                         .background { if toolbarOverBrowseArtwork { toolbarControlShadow.opacity(leading.sourceReveal) } }
                         .focused($toolbarFocused)
                     if model.connection != nil, !showsSearchToolbar {
@@ -673,15 +706,15 @@ struct SeatRootView: View {
 
     // This appearance belongs only to the mounted home. In particular it
     // doesn't replace a newer detail palette in the titlebar or the sidebar.
-    private var homeAppearance: DetailArtworkAppearance {
+    private func validHomeArtwork(_ homeArtwork: HomeArtworkSnapshot?) -> HomeArtworkSnapshot? {
         guard !reduceTransparency, contrast != .increased, model.canBrowseCurrentMedia,
               model.applicationPreferences.showHomeRecommendations, let homeArtwork,
               homeArtwork.accessRevision == model.windowArtworkRevision,
               homeArtwork.matches(scope: HomeArtworkScope(model: model)),
               let item = model.homeRecommendations.first(where: { $0.id == homeArtwork.itemID }),
               homeArtwork.requestKey == MediaPoster.requestKey(model: model, item: item, role: .landscape,
-                    requestWidth: 1600, libraryID: model.selectedLibraryID) else { return .neutral }
-        return homeArtwork.homeAppearance
+                    requestWidth: 1600, libraryID: model.selectedLibraryID) else { return nil }
+        return homeArtwork
     }
 
     // A retained window tint can be almost white. Protect the whole scrolling
@@ -703,11 +736,11 @@ struct SeatRootView: View {
 
     private var homeContent: some View {
       GeometryReader { geometry in
-        let appearance = homeAppearance
+        let appearance = validHomeArtwork(homeArtwork)?.homeAppearance ?? .neutral
         let caption = homeCaption(appearance)
         let contentInset: CGFloat = geometry.size.width < 760 ? 24 : 40
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: HomeHeroCarousel.shelfGap) {
                 if homeHasHero {
                     Group {
                         if model.homeRecommendations.isEmpty {
@@ -718,8 +751,7 @@ struct SeatRootView: View {
                                              libraryName: model.selectedLibrary?.name ?? "当前媒体库",
                                              isVisible: model.page == "home" && model.detail == nil,
                                              toolbarInteracting: model.isToolbarRefreshing || toolbarFocused || leadingHovered || trailingHovered,
-                                             toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight,
-                                             artworkChanged: { homeArtwork = $0 })
+                                             toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight)
                         }
                     }.padding(.horizontal, -contentInset).padding(.top, -24)
                 } else {
@@ -800,25 +832,23 @@ struct SeatRootView: View {
             }
             .environment(\.colorScheme, appearance.isLight ? .light : .dark)
             .padding(.horizontal, contentInset).padding(.vertical, 24)
-            .background(alignment: .top) {
+            .backgroundPreferenceValue(HomeShelfArtworkKey.self, alignment: .top) { artwork in
                 // Even a missing or pending banner ends on the neutral canvas.
                 // Do not expose the previous film's window tint below that edge.
                 if homeHasHero {
                     let size = CGSize(width: geometry.size.width, height: HomeHeroCarousel.height(for: geometry.size.width))
-                    HomeArtworkWash(appearance: appearance, heroSize: size, animatesChanges: !reduceMotion)
+                    let fields = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
+                                                  incoming: validHomeArtwork(artwork.incoming), progress: artwork.progress)
+                    HomeShelfWash(heroSize: size, artwork: fields, inkChanged: { homeArtwork = $0 })
+                        .onDisappear { homeArtwork = nil }
                         // Only the wash fills unusually tall windows. Proposing
                         // a minimum document height stretches loading placeholders.
                         .frame(minHeight: geometry.size.height, alignment: .top)
-                        // Never blend between accounts or across access changes.
-                        // When ink switches, change the canvas in the same frame.
-                        .id(appearance.isLight)
-                        .id(homeArtwork?.scope)
-                        .id(homeArtwork?.accessRevision)
                         // The hero paints this same field under its measured
                         // title. Leave the shared window header unobscured.
-                        .padding(.top, -size.height)
+                        .padding(.top, HomeHeroCarousel.copyBottomInset - size.height)
                         .clipped()
-                        .padding(.top, size.height)
+                        .padding(.top, size.height - HomeHeroCarousel.copyBottomInset)
                 }
             }
             .background {

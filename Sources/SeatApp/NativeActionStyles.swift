@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NavigationToolbarIcon: View {
     let symbol: String
+    var ink: Color = .primary
 
     var body: some View {
         // Older bordered buttons supply their own bezel insets. Glass encloses the whole label.
@@ -9,7 +10,7 @@ struct NavigationToolbarIcon: View {
         return Image(systemName: symbol)
             .symbolRenderingMode(.monochrome)
             .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(Color.primary)
+            .foregroundStyle(ink)
             .frame(width: size, height: size)
             .contentShape(Circle())
     }

@@ -287,7 +287,14 @@ final class BrowseViewLayoutTests: XCTestCase {
             try await settle(host.controller.view)
             let neutral = try sampleBackgroundColor(host.controller.view)
             model.refresh()
-            try await waitUntil("Loaded hero must supply the shared background") { reportedArtwork != nil }
+            // The first sidebar draw can occur after the artwork was reported.
+            try await waitUntil("The reported artwork must reach the sidebar") {
+                guard reportedArtwork != nil, let tint = try? self.sampleBackgroundColor(host.controller.view)
+                else { return false }
+                if color == .red { return tint.redComponent > tint.blueComponent + 0.03 }
+                if color == .blue { return tint.blueComponent > tint.redComponent + 0.03 }
+                return tint.redComponent > 0.68
+            }
             try await settle(host.controller.view)
             XCTAssertTrue(reportedArtwork?.matches(scope: HomeArtworkScope(model: model)) == true)
             func probe(in view: NSView) -> HomeCarouselScrollInput.Probe? {
@@ -319,17 +326,19 @@ final class BrowseViewLayoutTests: XCTestCase {
             }
             let expanded = try snapshot()
             let selectedConnection = try XCTUnwrap(model.connection)
-            for key in ["media-header", "navigation-library", "navigation-home",
+            let darkInk = try XCTUnwrap(reportedArtwork).homeAppearance.isLight
+            for key in ["media-header", "navigation-library", "navigation-home", "navigation-settings",
                         "server-\(selectedConnection.id.uuidString)", "source-header"] {
                 let row = try XCTUnwrap(sidebarFrames[key])
                 let text = CGRect(x: row.minX + 40, y: row.midY - 9, width: min(72, row.width - 60), height: 18)
-                XCTAssertGreaterThan(try renderedContrast(expanded, in: text, viewSize: size), 4.5,
+                XCTAssertGreaterThan(try renderedContrast(expanded, in: text, viewSize: size, darkGlyphs: darkInk), 4.5,
                                      "\(key) title must stay legible over \(color) artwork")
             }
             for key in ["sidebar-toggle", "toolbar-search"] {
                 let control = try XCTUnwrap(sidebarFrames[key])
                 let region = control.insetBy(dx: 9, dy: 8)
-                XCTAssertGreaterThan(try renderedContrast(expanded, in: region, viewSize: size), 4.5,
+                XCTAssertGreaterThan(try renderedContrast(expanded, in: region, viewSize: size,
+                                                          darkGlyphs: key == "sidebar-toggle" && darkInk), 4.5,
                                      "\(key) must stay legible over \(color) artwork")
             }
             var collapsed = model.applicationPreferences
@@ -359,6 +368,45 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertEqual(fixture.server.heroArtworkRequestsByItem, preloadedRequests,
                            "Hiding the carousel or changing routes must not refetch preloaded images")
             XCTAssertEqual(fixture.server.unexpectedPaths, [])
+        }
+    }
+
+    @MainActor
+    func testHomeSidebarExtendsRecommendationColorThroughTheFooter() async throws {
+        for light in [true, false] {
+            let fixture = makeAPIFixture()
+            defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+            let color = light ? NSColor(srgbRed: 0.45, green: 0.92, blue: 0.65, alpha: 1)
+                              : NSColor(srgbRed: 0.63, green: 0.29, blue: 0.09, alpha: 1)
+            fixture.server.configureArtwork(try solidArtwork(color))
+            var frames: [String: CGRect] = [:]
+            let size = NSSize(width: 1220, height: 820)
+            let host = makeHost(model: fixture.model, size: size, sidebarReport: { frames = $0 })
+            defer { host.window.contentViewController = nil; host.window.close() }
+            let view = host.controller.view
+            fixture.model.refresh()
+            try await waitUntil("The home recommendation supplies the sidebar palette") {
+                guard fixture.model.windowPalette?.source == .recommendation, fixture.model.homeContentReady,
+                      let tint = try? self.sampleBackgroundColor(view) else { return false }
+                return light ? tint.greenComponent > 0.68 : tint.redComponent - tint.blueComponent > 0.10
+            }
+            try await settle(view)
+            let pane = try XCTUnwrap(frames["sidebar-pane"])
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            // Stay within the outer margin, away from icons and selected rows.
+            for y in [0.15, 0.5, 0.9] {
+                let point = CGPoint(x: pane.maxX - 5, y: pane.minY + pane.height * y)
+                let tint = try renderedColor(bitmap, at: point, viewSize: size)
+                if light {
+                    XCTAssertGreaterThan(tint.greenComponent, 0.68, "Light poster at \(y)")
+                    XCTAssertGreaterThan(tint.greenComponent - tint.redComponent, 0.10, "Mint at \(y)")
+                } else {
+                    XCTAssertLessThan(tint.greenComponent, 0.40, "Dark poster at \(y)")
+                    XCTAssertGreaterThan(tint.redComponent - tint.blueComponent, 0.10, "Warm brown at \(y)")
+                }
+            }
+            try savePreviewIfRequested(view, name: light ? "sidebar-mint" : "sidebar-brown")
         }
     }
 
@@ -488,10 +536,19 @@ final class BrowseViewLayoutTests: XCTestCase {
         defer { host.window.contentViewController = nil; host.window.close() }
         let view = host.controller.view
         model.refresh()
-        try await waitUntil("White home is visible") { model.homeContentReady && model.windowPalette?.itemID == "white" }
+        // A published palette can precede the AppKit split view's next draw.
+        // Establish the actual colours before suspending the next request.
+        try await waitUntil("White home is visible in both the header and sidebar") {
+            guard model.homeContentReady, model.windowPalette?.itemID == "white",
+                  let header = try? self.sampleBackgroundColor(view, x: 740, yFraction: 0.008),
+                  let sidebar = try? self.sampleBackgroundColor(view, yFraction: 0.9) else { return false }
+            return header.redComponent > 0.6 && sidebar.redComponent > 0.68
+        }
         try await settle(view)
         let header = try sampleBackgroundColor(view, x: 740, yFraction: 0.008)
+        let sidebar = try sampleBackgroundColor(view, yFraction: 0.9)
         XCTAssertGreaterThan(header.redComponent, 0.6)
+        XCTAssertGreaterThan(sidebar.redComponent, 0.68)
         serve("missing")
         model.refreshFromToolbar()
         try await waitUntil("New hero is visible but its image request is suspended") {
@@ -514,6 +571,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertEqual(upper.greenComponent, lower.greenComponent, accuracy: 0.06, stage)
             XCTAssertEqual(upper.blueComponent, lower.blueComponent, accuracy: 0.06, stage)
             assertSameColor(try sampleBackgroundColor(view, x: 740, yFraction: 0.008), header, stage)
+            assertSameColor(try sampleBackgroundColor(view, yFraction: 0.9), sidebar, stage)
             try savePreviewIfRequested(view, name: "home-retained-header-" + stage)
         }
     }
@@ -638,6 +696,16 @@ final class BrowseViewLayoutTests: XCTestCase {
 
     @MainActor
     func testHomeShelfChangesOnlyWhenTheNextRecommendationHasArrived() async throws {
+        try await checkHomeShelfTransitions(includingMissingArt: true)
+    }
+
+    @MainActor
+    func testHomeShelfWashTracksBothDirectionsWithoutASecondFade() async throws {
+        try await checkHomeShelfTransitions(includingMissingArt: false)
+    }
+
+    @MainActor
+    private func checkHomeShelfTransitions(includingMissingArt: Bool) async throws {
         let app = NSApplication.shared
         let ax = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
         let prior = app.accessibilityAttributeValue(ax) as? Bool ?? false
@@ -661,33 +729,48 @@ final class BrowseViewLayoutTests: XCTestCase {
         try await waitUntil("Select all three recommendations before loading their images") {
             model.homeRecommendations.count == 3 && model.catalogComplete
         }
-        // The model shuffles recommendations. Set the first two colours in
-        // displayed order and leave the third artwork missing.
+        // The model shuffles recommendations. Assign colours in display order.
+        // Blue and dark red use the same foreground, white uses the opposite.
         let ids = model.homeRecommendations.map(\.id)
         guard ids.count == 3 else { return }
         fixture.server.configureArtwork(try solidArtwork(.white), itemID: ids[0], delay: 0)
         fixture.server.configureArtwork(try solidArtwork(.blue), itemID: ids[1], delay: 0)
+        if !includingMissingArt {
+            let darkRed = NSColor(srgbRed: 0.58, green: 0, blue: 0, alpha: 1)
+            fixture.server.configureArtwork(try solidArtwork(darkRed), itemID: ids[2], delay: 0)
+        }
+        var regions: [ShelfRefreshRegion] = []
         var windowImage: String?
         let size = NSSize(width: 930, height: 650)
         let host = makeHost(model: model, size: size, artworkReport: { windowImage = $0?.itemID },
-                            animateCarousel: true)
+                            shelfReport: { regions = $0 }, animateCarousel: true)
         defer { host.window.contentViewController = nil; host.window.close() }
         let view = host.controller.view
         host.window.orderFront(nil)
-        try await waitUntil("The current and adjacent artwork should have loaded, including the 404") {
+        try await waitUntil("The current and adjacent artwork requests should have finished") {
             fixture.server.completedHeroArtworkIDs == Set(ids) && windowImage == ids[0]
         }
         try await settleNavigationChange(view)
         let hero = try XCTUnwrap(heroInput(in: view))
         let frame = hero.convert(hero.bounds, to: view)
+        func headingFrame() throws -> CGRect {
+            let backdrop = try XCTUnwrap(regions.first { $0.isBackdrop }).frame
+            return try XCTUnwrap(regions.filter { !$0.isBackdrop && $0.frame.minY > backdrop.maxY }
+                .min(by: { $0.frame.minY < $1.frame.minY })).frame
+                .offsetBy(dx: frame.minX - backdrop.minX, dy: frame.minY - backdrop.minY)
+        }
+        let heading = try headingFrame()
         func shelf() throws -> NSColor {
-            try sampleBackgroundColor(view, x: frame.midX, yFraction: (frame.maxY + 8) / size.height)
+            try sampleBackgroundColor(view, x: frame.midX, yFraction: heading.midY / size.height)
         }
         XCTAssertGreaterThan(try shelf().redComponent, 0.68)
-        for index in 1...2 {
+        // White → blue → missing, or white → red → blue → red → white.
+        var index = 0
+        for step in includingMissingArt ? [1, 1] : [-1, -1, 1, 1] {
+            index = (index + step + ids.count) % ids.count
             func nextAction() -> NSAccessibilityCustomAction? {
                 nodes(in: view).flatMap { ($0 as AnyObject).accessibilityCustomActions?() ?? [] }
-                    .first { $0.name == "下一部推荐" }
+                    .first { $0.name == (step > 0 ? "下一部推荐" : "上一部推荐") }
             }
             try await waitUntil("The settled carousel must re-enable its AX actions at \(index)") { nextAction() != nil }
             let next = try XCTUnwrap(nextAction(), "Index \(index)")
@@ -702,15 +785,84 @@ final class BrowseViewLayoutTests: XCTestCase {
             // The window image preference turns nil as soon as the slide starts.
             // No fixed sleep or release-build animation duration is required.
             try await waitUntil("The old banner must relinquish the window during travel") { windowImage == nil }
-            assertSameColor(try shelf(), before, "The incoming shelf cannot appear before the picture arrives")
-            try await waitUntil("Settling on blue updates the shelf and settling on 404 clears it") {
-                guard let color = try? shelf() else { return false }
-                if index == 1 {
-                    return windowImage == ids[1] && color.blueComponent > color.redComponent + 0.15
-                }
-                return windowImage == nil && max(color.redComponent, color.blueComponent) < 0.22
+            // Render only a narrow strip so a Retina window can sample several
+            // frames while both works are visible. Both sides of the seam must
+            // come from one frame, even if the machine is under load.
+            let strip = CGRect(x: frame.minX, y: frame.maxY - 30, width: frame.width, height: 66)
+            var splitFrame: NSBitmapImageRep?
+            try await waitUntil("Both works must be visible together at \(index)") {
+                if splitFrame != nil { return true }
+                guard windowImage == nil, let bitmap = view.bitmapImageRepForCachingDisplay(in: strip) else { return false }
+                view.cacheDisplay(in: strip, to: bitmap)
+                // Locate the split slightly inside the two edge samples, away
+                // from a partially blended pixel on the moving vertical edge.
+                let inset = bitmap.pixelsWide / 10
+                let y = bitmap.pixelsHigh / 12
+                guard let left = bitmap.colorAt(x: inset, y: y)?.usingColorSpace(.sRGB),
+                      let right = bitmap.colorAt(x: bitmap.pixelsWide - inset, y: y)?.usingColorSpace(.sRGB),
+                      abs(left.redComponent - right.redComponent) > 0.4 || abs(left.blueComponent - right.blueComponent) > 0.4
+                else { return false }
+                splitFrame = bitmap
+                return true
             }
-            try await settleNavigationChange(view)
+            let bitmap = try XCTUnwrap(splitFrame)
+            XCTAssertEqual(try headingFrame(), heading, "Slide the wash without moving the continuing row")
+            try assertContinuousHomeWash(bitmap, size: strip.size, direction: step, before: before)
+            if includingMissingArt && index == 2 {
+                try await waitUntil("Settling on 404 clears the shelf") {
+                    guard let color = try? shelf() else { return false }
+                    return windowImage == nil && max(color.redComponent, color.blueComponent) < 0.22
+                }
+            } else {
+                try await waitUntil("Publish the new window image when settled") { windowImage == ids[index] }
+                let arrival = try shelf()
+                switch index {
+                case 0: XCTAssertGreaterThan(min(arrival.redComponent, arrival.blueComponent), 0.68)
+                case 1: XCTAssertGreaterThan(arrival.blueComponent, arrival.redComponent + 0.15)
+                default: XCTAssertGreaterThan(arrival.redComponent, arrival.blueComponent + 0.15)
+                }
+                try await settleNavigationChange(view)
+                assertSameColor(try shelf(), arrival, "The shelf cannot start a second fade after the slide")
+            }
+        }
+    }
+
+    private func assertContinuousHomeWash(_ bitmap: NSBitmapImageRep, size: CGSize, direction: Int,
+                                          before: NSColor) throws {
+        let pixels = try sRGBPixels(bitmap)
+        let scale = CGFloat(bitmap.pixelsHigh) / size.height
+        let columns = [16, Int(size.width) - 16]
+        func pixel(_ x: Int, _ y: Int) -> Int {
+            let row = Int(CGFloat(30 + y) * scale)
+            return (row * bitmap.pixelsWide + Int(CGFloat(x) * scale)) * 4
+        }
+        let left = pixel(columns[0], 34), right = pixel(columns[1], 34)
+        for channel in 0..<3 {
+            XCTAssertEqual(Int(pixels[left + channel]), Int(pixels[right + channel]), accuracy: 2,
+                           "The two solid posters must blend into one shelf by the heading")
+        }
+        // Follow both outer margins from the bottom of the copy to the shelf
+        // heading. No label, scroll bar or card intersects either column.
+        for x in columns {
+            let start = try renderedColor(bitmap, at: CGPoint(x: x, y: 2), viewSize: size)
+            if (x == columns[0]) == (direction > 0) {
+                assertSameColor(start, before, "The outgoing side retains its own wash")
+            }
+            var strongestChange = 0
+            for channel in 0..<3 {
+                let samples = (-28...34).map { Int(pixels[pixel(x, $0) + channel]) }
+                // A full 255-level change across the gap must be spread over
+                // both sides of the edge, never squeezed into a narrow band.
+                let jumps = zip(samples, samples.dropFirst()).map { abs($0 - $1) }
+                XCTAssertLessThanOrEqual(jumps.max() ?? 0, 10, "Abrupt 1 pt change at x=\(x), channel \(channel)")
+                let span = abs(samples[0] - samples[62])
+                strongestChange = max(strongestChange, span)
+                if span > 64 {
+                    XCTAssertGreaterThan(abs(samples[28] - samples[0]), span / 4, "Blend above the edge")
+                    XCTAssertGreaterThan(abs(samples[28] - samples[62]), span / 4, "Blend below the edge")
+                }
+            }
+            XCTAssertGreaterThan(strongestChange, 4, "The shelf must already be between the two poster colours")
         }
     }
 
@@ -1695,6 +1847,66 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeSidebarIgnoresOffscreenRecommendationUntilScrolledIntoView() async throws {
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        fixture.server.configureResume(count: 4, delay: 0)
+        func serve(_ id: String, _ color: NSColor) throws {
+            fixture.server.configureArtwork(try solidArtwork(color), itemID: id, delay: 0)
+            let item = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: false)
+            BrowseLayoutURLProtocol.handler = { request in
+                if request.url?.path == "/Users/fixture-user/Items" {
+                    return .init(body: ["Items": [item], "TotalRecordCount": 1])
+                }
+                return fixture.server.reply(to: request)
+            }
+        }
+        try serve("visible-white", .white)
+        var banner: HomeArtworkSnapshot?
+        let host = makeHost(model: model, size: CGSize(width: 930, height: 580), artworkReport: { banner = $0 })
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        model.refresh()
+        try await waitUntil("White is visible and accepted") {
+            guard model.homeContentReady, model.windowPalette?.itemID == "visible-white",
+                  let color = try? self.sampleBackgroundColor(view) else { return false }
+            return color.redComponent > 0.68
+        }
+        let white = try sampleBackgroundColor(view)
+        let hero = try XCTUnwrap(heroInput(in: view))
+        let scroll = try XCTUnwrap(hero.enclosingScrollView)
+        func scrollTo(_ y: CGFloat) {
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scroll)
+        }
+        scrollTo(hero.bounds.height + 16)
+        try await waitUntil("The recommendation is above the viewport") { banner == nil }
+        try serve("offscreen-blue", .blue)
+        model.refreshFromToolbar()
+        try await waitUntil("The replacement downloaded while the carousel was offscreen") {
+            !model.isToolbarRefreshing && fixture.server.completedHeroArtworkIDs.contains("offscreen-blue")
+        }
+        try await settleNavigationChange(view)
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, hero.bounds.height)
+        XCTAssertNil(banner)
+        XCTAssertEqual(model.windowPalette?.itemID, "visible-white")
+        assertSameColor(try sampleBackgroundColor(view), white, "An offscreen image cannot repaint the sidebar")
+        model.navigate(to: "searchServer")
+        try await settleNavigationChange(view)
+        assertSameColor(try sampleBackgroundColor(view), white, "Search retains the last visible image")
+        model.navigateBack()
+        try await settleNavigationChange(view)
+        scrollTo(0)
+        try await waitUntil("The visible blue banner can now recolour the sidebar") {
+            guard banner?.itemID == "offscreen-blue", model.windowPalette?.itemID == banner?.itemID,
+                  let color = try? self.sampleBackgroundColor(view) else { return false }
+            return color.blueComponent > color.redComponent + 0.15
+        }
+    }
+
+    @MainActor
     func testRefreshingHomeWaitsForTheRecommendationToBecomeVisibleBeforeTakingItsColor() async throws {
         let fixture = makeAPIFixture()
         defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
@@ -1718,7 +1930,11 @@ final class BrowseViewLayoutTests: XCTestCase {
         defer { host.window.contentViewController = nil; host.window.close() }
         let view = host.controller.view
         model.refresh()
-        try await waitUntil("The red banner is visible") { model.homeContentReady && model.windowPalette?.itemID == "before-refresh" }
+        try await waitUntil("The red banner is visible") {
+            guard model.homeContentReady, model.windowPalette?.itemID == "before-refresh",
+                  let tint = try? self.sampleBackgroundColor(view) else { return false }
+            return tint.redComponent > tint.blueComponent + 0.03
+        }
         let redColor = try sampleBackgroundColor(view)
         model.navigate(to: "searchServer")
         try await settleNavigationChange(view)
@@ -2013,7 +2229,10 @@ final class BrowseViewLayoutTests: XCTestCase {
         assertSameColor(try sampleBackgroundColor(view), neutral, "The pending banner must not reveal the previous red")
         pending.resume()
         released = true
-        try await waitUntil("The new home recommendation supplies its artwork") { banner?.itemID == newID }
+        try await waitUntil("The new home recommendation supplies its artwork") {
+            guard banner?.itemID == newID, let tint = try? self.sampleBackgroundColor(view) else { return false }
+            return tint.blueComponent > tint.redComponent + 0.03
+        }
         try await settle(view)
         let blue = try sampleBackgroundColor(view)
         XCTAssertGreaterThan(blue.blueComponent - blue.redComponent, 0.03, "The reopened sidebar follows its new blue banner")

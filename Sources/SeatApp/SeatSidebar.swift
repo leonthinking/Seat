@@ -56,11 +56,19 @@ struct SeatSidebarAppearancePolicy: Equatable {
     let isOpaque: Bool
     let emphasizesBoundary: Bool
     let allowsAnimation: Bool
+    let tone: DetailArtworkTone
 
-    init(reduceTransparency: Bool, increasedContrast: Bool, reduceMotion: Bool) {
+    init(reduceTransparency: Bool, increasedContrast: Bool, reduceMotion: Bool, tone: DetailArtworkTone = .neutral) {
         isOpaque = reduceTransparency || increasedContrast
         emphasizesBoundary = increasedContrast
         allowsAnimation = !reduceMotion
+        self.tone = isOpaque ? .neutral : tone
+    }
+
+    var ink: Color { tone == .light ? .black : .white }
+    var secondaryInk: Color { tone == .neutral ? SeatChrome.secondaryText : ink.opacity(0.93) }
+    var accent: Color {
+        tone == .light ? Color(red: 0.035, green: 0.16, blue: 0.14) : SeatChrome.accent
     }
 }
 
@@ -71,6 +79,7 @@ enum SeatSidebarRowRole: Equatable {
 }
 
 struct SeatSidebarRowPresentation: Equatable {
+    let policy: SeatSidebarAppearancePolicy
     let fillOpacity: Double
     let boundaryOpacity: Double
     let focusOpacity: Double
@@ -80,11 +89,12 @@ struct SeatSidebarRowPresentation: Equatable {
 
     init(role: SeatSidebarRowRole, selected: Bool, hovered: Bool, pressed: Bool,
          focused: Bool, isActive: Bool, policy: SeatSidebarAppearancePolicy) {
+        self.policy = policy
         let base: Double = selected ? (role == .destination ? 0.14 : 0.044) : 0
         // Leave room for actual antialiased glyphs, not just ideal white text,
         // when a selected row is pressed over the brightest allowed field.
         let interaction: Double = pressed ? 0.07 : (hovered ? 0.045 : 0)
-        fillOpacity = (base + interaction) * (isActive ? 1 : 0.72)
+        fillOpacity = (base + interaction) * (isActive ? 1 : 0.72) * (policy.tone == .neutral ? 1 : 0.45)
         boundaryOpacity = policy.emphasizesBoundary && (selected || hovered || pressed) ? 0.58 : 0
         // Focus is an outline, independent of hover/press/selection fill. It
         // remains visible on an already selected destination.
@@ -101,14 +111,14 @@ struct SeatSidebarRowBackground: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(Color.white.opacity(presentation.fillOpacity))
+            .fill(presentation.policy.ink.opacity(presentation.fillOpacity))
             .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(Color.white.opacity(presentation.boundaryOpacity), lineWidth: 1)
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(SeatChrome.accent.opacity(presentation.focusOpacity), lineWidth: 2)
+                    .strokeBorder(presentation.policy.accent.opacity(presentation.focusOpacity), lineWidth: 2)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -228,12 +238,20 @@ struct SeatSidebar: View {
         .padding(.horizontal, SeatSidebarMetrics.horizontalInset)
         .frame(width: width)
         .frame(maxHeight: .infinity, alignment: .top)
-        .foregroundStyle(SeatChrome.primaryText)
+        .foregroundStyle(appearancePolicy.ink.opacity(0.96))
         .background {
-            Color.clear
-                .seatSurface(role: .navigation, cornerRadius: 0, policyOverride: surfacePolicy)
-                .background(SeatSidebarGeometry(id: "sidebar-surface"))
-                .ignoresSafeArea(.container, edges: [.top, .bottom])
+            Group {
+                if appearancePolicy.tone == .neutral {
+                    Color.clear.seatSurface(role: .navigation, cornerRadius: 0, policyOverride: surfacePolicy)
+                } else {
+                    // The shared recommendation field paints behind the split.
+                    Color.clear.overlay(alignment: .trailing) {
+                        Rectangle().fill(appearancePolicy.ink.opacity(0.14)).frame(width: 1)
+                    }
+                }
+            }
+            .background(SeatSidebarGeometry(id: "sidebar-surface"))
+            .ignoresSafeArea(.container, edges: [.top, .bottom])
         }
         .background(SeatSidebarGeometry(id: "sidebar"))
         .accessibilityElement(children: .contain)
@@ -271,7 +289,7 @@ struct SeatSidebar: View {
                                     RoundedRectangle(cornerRadius: 3).frame(width: SeatSidebarMetrics.iconWidth, height: 14)
                                     Capsule().frame(width: 62, height: 8)
                                 }
-                                .foregroundStyle(SeatChrome.secondaryText.opacity(0.24))
+                                .foregroundStyle(appearancePolicy.secondaryInk.opacity(0.24))
                                 .padding(.horizontal, 11)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .frame(height: SeatSidebarMetrics.rowHeight)
@@ -327,7 +345,7 @@ struct SeatSidebar: View {
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(SeatChrome.tertiaryText)
+                    .foregroundStyle(appearancePolicy.tone == .neutral ? SeatChrome.tertiaryText : appearancePolicy.secondaryInk)
                     .rotationEffect(.degrees(expanded ? 90 : 0))
             }
             .padding(.horizontal, 11)
@@ -413,8 +431,8 @@ struct SeatSidebar: View {
                     .font(.system(size: 15, weight: .regular))
                     .frame(width: SeatSidebarMetrics.iconWidth)
                     .foregroundStyle(selected && role == .destination
-                                     ? SeatChrome.accent.opacity(presentation.accentOpacity)
-                                     : SeatChrome.secondaryText)
+                                     ? appearancePolicy.accent.opacity(presentation.accentOpacity)
+                                     : appearancePolicy.secondaryInk)
                     .accessibilityHidden(true)
             } else {
                 Color.clear.frame(width: SeatSidebarMetrics.iconWidth, height: 1)
@@ -422,7 +440,7 @@ struct SeatSidebar: View {
             }
             Text(title)
                 .font(.system(size: 13, weight: selected && role == .destination ? .medium : .regular))
-                .foregroundStyle(Color.white.opacity(presentation.textOpacity))
+                .foregroundStyle(appearancePolicy.ink.opacity(presentation.textOpacity))
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 0)
@@ -432,7 +450,7 @@ struct SeatSidebar: View {
         .frame(height: SeatSidebarMetrics.rowHeight)
         .overlay(alignment: .leading) {
             if selected, let selectionID {
-                Capsule().fill(SeatChrome.accent.opacity(presentation.accentOpacity))
+                Capsule().fill(appearancePolicy.accent.opacity(presentation.accentOpacity))
                     .frame(width: role == .connection ? 3 : 2, height: role == .connection ? 16 : 14)
                     .background(SeatSidebarGeometry(id: selectionID))
                     .padding(.leading, 2)

@@ -62,6 +62,7 @@ struct SeatSidebarSplit<Detail: View>: View {
             }
             .ignoresSafeArea(.container, edges: .top)
             .frame(minWidth: 0, maxWidth: SidebarLayout.maxWidth)
+            .anchorPreference(key: HomeShelfArtworkKey.self, value: .bounds) { HomeShelfArtwork(sidebarBounds: $0) }
             detail()
                 .ignoresSafeArea(.container, edges: .top)
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
