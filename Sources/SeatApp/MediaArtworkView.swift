@@ -215,8 +215,10 @@ struct MediaPosterContent: View {
                 } else if showsPlaceholder {
                     VStack(spacing: 12) {
                         Image(systemName: "film").font(.system(size: 30, weight: .ultraLight))
+                            .foregroundStyle(Color.white.opacity(0.5))
                         Text(role == .landscape ? "暂无横版海报" : "暂无海报").font(.system(size: 10))
-                    }.foregroundStyle(Color.white.opacity(role == .landscape ? 0.5 : 0.22))
+                            .foregroundStyle(SeatChrome.tertiaryText)
+                    }
                 }
             }
         }

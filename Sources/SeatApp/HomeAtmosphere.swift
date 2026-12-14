@@ -6,7 +6,7 @@ import SeatCore
 
 /// Artwork may only tint the home that supplied it. The revision also invalidates
 /// a previously accepted image when credentials or certificate trust are revoked.
-struct HomeArtworkScope: Equatable {
+struct HomeArtworkScope: Hashable {
     let connectionID: UUID
     let serverID: String
     let userID: String
@@ -48,6 +48,7 @@ struct HomeArtworkSnapshot: Equatable {
     let requestKey: String
     let image: NSImage
     let blurredBackground: NSImage
+    let homeAppearance: DetailArtworkAppearance
     var selectionID: UUID?
     var scope: HomeArtworkScope { imageID.scope }
     var itemID: String { imageID.itemID }
@@ -63,7 +64,8 @@ struct HomeArtworkSnapshot: Equatable {
         // displayed. Identify the picture by the bounded thumbnail we sampled.
         let imageID = ImageID(scope: scope, itemID: itemID, size: backdrop.size, pixels: SHA256.hash(data: pixels as Data))
         return Self(imageID: imageID, accessRevision: accessRevision, requestKey: requestKey,
-                    image: backdrop, blurredBackground: blurredBackground)
+                    image: backdrop, blurredBackground: blurredBackground,
+                    homeAppearance: .readableField(from: blurredBackground, maximumDimension: 64, liftShadows: true))
     }
 
     func matches(scope current: HomeArtworkScope?) -> Bool { scope == current }
@@ -74,6 +76,42 @@ struct HomeArtworkSnapshot: Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.scope == rhs.scope && lhs.accessRevision == rhs.accessRevision && lhs.itemID == rhs.itemID &&
             lhs.requestKey == rhs.requestKey && lhs.image === rhs.image && lhs.selectionID == rhs.selectionID
+    }
+}
+
+/// The hero and the shelves use the same coordinate system. Preserve the
+/// horizontal crop of the sharp image and spread its lower colours down
+/// through the first row, then ease into a matching light or dark canvas.
+struct HomeArtworkWash: View {
+    let appearance: DetailArtworkAppearance
+    let heroSize: CGSize
+    var animatesChanges = false
+
+    var body: some View {
+        let canvas = appearance.isLight ? Color(white: 0.94) : Color(red: 0.10, green: 0.11, blue: 0.14)
+        (appearance.hasArtwork ? canvas : SeatStyle.background).overlay(alignment: .top) {
+            if let field = appearance.colorField {
+                let width = max(heroSize.width, heroSize.height * field.size.width / field.size.height)
+                let height = max(heroSize.height, heroSize.width * field.size.height / field.size.width)
+                let reach: CGFloat = 390
+                let extent = heroSize.height + reach
+                Image(nsImage: field).resizable().interpolation(.high)
+                    .frame(width: width, height: height + reach)
+                    .frame(width: heroSize.width, height: extent)
+                    .clipped()
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .white, location: (heroSize.height + 96) / extent),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
+                    .id(ObjectIdentifier(field))
+                    .transition(.opacity)
+            }
+        }
+        .animation(animatesChanges ? .easeInOut(duration: 0.38) : nil,
+                   value: appearance.colorField.map(ObjectIdentifier.init))
+        .clipped().allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 

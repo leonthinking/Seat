@@ -180,19 +180,6 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertGreaterThan(movie.userData.playbackPositionTicks, 0)
         let hero = try XCTUnwrap(heroInput(in: host.controller.view))
         let screenFrame = host.window.convertToScreen(hero.convert(hero.bounds, to: nil))
-        // SwiftUI's AX objects implement the AppKit selectors without always
-        // declaring conformance to NSAccessibilityProtocol in hosted windows.
-        func nodes(in view: NSObject) -> [NSObject] {
-            let children = view.responds(to: NSSelectorFromString("accessibilityChildren"))
-                ? view.value(forKey: "accessibilityChildren") as? [NSObject] ?? [] : []
-            return [view] + children.flatMap(nodes)
-        }
-        func name(_ element: NSObject) -> String {
-            for key in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"] where element.responds(to: NSSelectorFromString(key)) {
-                if let value = element.value(forKey: key) as? String, !value.isEmpty { return value }
-            }
-            return ""
-        }
         let homeNodes = nodes(in: host.controller.view)
         let onCover = homeNodes.filter { element in
             guard let frame = (element as AnyObject).accessibilityFrame?(), !frame.isEmpty else { return false }
@@ -447,6 +434,13 @@ final class BrowseViewLayoutTests: XCTestCase {
                                                         yFraction: (frame.minY + frame.height * 0.52) / size.height)
             XCTAssertGreaterThan(min(clearPicture.redComponent, clearPicture.greenComponent, clearPicture.blueComponent), 0.9,
                                  "The recommendation keeps its own clear white image below the shared header")
+            func checkWhiteShelf() throws {
+                let shelf = try sampleBackgroundColor(host.controller.view, x: frame.midX,
+                                                      yFraction: (frame.maxY + 32) / size.height)
+                XCTAssertGreaterThan(min(shelf.redComponent, shelf.greenComponent, shelf.blueComponent), 0.68,
+                                     "The shelves follow the visible recommendation, independently of the retained header")
+            }
+            try checkWhiteShelf()
             var preferences = fixture.model.applicationPreferences
             preferences.showHomeRecommendations = false
             XCTAssertTrue(fixture.model.updateApplicationPreferences(preferences))
@@ -459,17 +453,382 @@ final class BrowseViewLayoutTests: XCTestCase {
             }
             assertSameColor(try sampleBackgroundColor(host.controller.view), filmColor,
                             "Republishing the same recommendation retains the newer film color")
+            try await settle(host.controller.view)
+            try checkWhiteShelf()
             XCTAssertEqual(fixture.server.unexpectedPaths, [])
         }
     }
 
     @MainActor
+    func testHomeMissingArtworkPreservesHeaderButClearsShelves() async throws {
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        let pending = DispatchQueue(label: "hold-missing-home-artwork")
+        pending.suspend()
+        var released = false
+        defer { if !released { pending.resume() } }
+        func serve(_ id: String) {
+            let item = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: false)
+            BrowseLayoutURLProtocol.handler = { request in
+                if request.url?.path == "/Users/fixture-user/Items" {
+                    return .init(body: ["Items": [item], "TotalRecordCount": 1])
+                }
+                var reply = fixture.server.reply(to: request)
+                if request.url?.path.hasPrefix("/Items/missing/Images/") == true {
+                    reply.deliveryQueue = pending
+                }
+                return reply
+            }
+        }
+        fixture.server.configureArtwork(try solidArtwork(.white), itemID: "white", delay: 0)
+        serve("white")
+        let size = NSSize(width: 930, height: 1000)
+        let host = makeHost(model: model, size: size)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        model.refresh()
+        try await waitUntil("White home is visible") { model.homeContentReady && model.windowPalette?.itemID == "white" }
+        try await settle(view)
+        let header = try sampleBackgroundColor(view, x: 740, yFraction: 0.008)
+        XCTAssertGreaterThan(header.redComponent, 0.6)
+        serve("missing")
+        model.refreshFromToolbar()
+        try await waitUntil("New hero is visible but its image request is suspended") {
+            !model.isToolbarRefreshing && model.homeRecommendations.first?.id == "missing"
+                && fixture.server.heroArtworkRequestsByItem["missing"] == 1
+        }
+        for stage in ["pending", "404"] {
+            if stage == "404" {
+                pending.resume()
+                released = true
+                try await waitUntil("Missing image returns 404") { fixture.server.completedHeroArtworkIDs.contains("missing") }
+            }
+            try await settle(view)
+            let hero = try XCTUnwrap(heroInput(in: view))
+            let frame = hero.convert(hero.bounds, to: view)
+            let upper = try sampleBackgroundColor(view, x: frame.midX, yFraction: (frame.maxY - 3) / size.height)
+            let lower = try sampleBackgroundColor(view, x: frame.midX, yFraction: (frame.maxY + 3) / size.height)
+            XCTAssertLessThan(lower.redComponent, 0.25, stage)
+            XCTAssertEqual(upper.redComponent, lower.redComponent, accuracy: 0.06, stage)
+            XCTAssertEqual(upper.greenComponent, lower.greenComponent, accuracy: 0.06, stage)
+            XCTAssertEqual(upper.blueComponent, lower.blueComponent, accuracy: 0.06, stage)
+            assertSameColor(try sampleBackgroundColor(view, x: 740, yFraction: 0.008), header, stage)
+            try savePreviewIfRequested(view, name: "home-retained-header-" + stage)
+        }
+    }
+
+    @MainActor
+    func testErrorBannerRemainsLegibleOverRetainedBrightArtwork() async throws {
+        let app = NSApplication.shared
+        let ax = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let prior = app.accessibilityAttributeValue(ax) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: ax)
+        defer { app.accessibilitySetValue(prior, forAttribute: ax) }
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        fixture.server.configureArtwork(try solidArtwork(.white))
+        let model = fixture.model
+        let size = NSSize(width: 930, height: 740)
+        let host = makeHost(model: model, size: size)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        host.window.orderFront(nil)
+        model.refresh()
+        try await waitUntil("A white recommendation has tinted the window") {
+            model.homeContentReady && model.windowPalette != nil
+        }
+        // A transient network failure leaves the existing library accessible.
+        let message = "网络暂时不可用，请稍后重试。"
+        model.errorMessage = message
+        try await settleNavigationChange(view)
+        XCTAssertNotNil(model.windowPalette)
+        try savePreviewIfRequested(view, name: "home-bright-error")
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let controls = nodes(in: view)
+        for label in [message, "重新登录", "重试", "关闭提示"] {
+            let regions = controls.compactMap { node -> CGRect? in
+                guard name(node) == label || (node as AnyObject).accessibilityHelp?() == label,
+                      let screen = (node as AnyObject).accessibilityFrame?() else { return nil }
+                return view.convert(host.window.convertFromScreen(screen), from: nil)
+            }
+            let region = try XCTUnwrap(regions.first {
+                view.bounds.contains($0) && !$0.isEmpty && $0.minY >= SeatSidebarMetrics.titlebarHeight && $0.maxY < 130
+            }, label)
+            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: region, viewSize: size),
+                                        label == "关闭提示" ? 3 : 4.5, label)
+        }
+    }
+
+    @MainActor
+    func testMissingArtworkLabelsMeetContrastInBothOrientations() async throws {
+        let item = try XCTUnwrap(makeFixture().items.first)
+        for role in [MediaArtworkRole.poster, .landscape] {
+            let size = role == .poster ? NSSize(width: 152, height: 216) : NSSize(width: 254, height: 143)
+            let content = MediaPosterContent(image: nil, pending: false, item: item, role: role)
+                .preferredColorScheme(.dark)
+            let controller = NSHostingController(rootView: content)
+            controller.sizingOptions = []
+            let frame = NSRect(origin: .zero, size: size)
+            let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentViewController = controller
+            defer { window.contentViewController = nil; window.close() }
+            let view = controller.view
+            view.frame = frame
+            try await settle(view)
+            try savePreviewIfRequested(view, name: "missing-\(role.rawValue)")
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            // Sample only the caption below the film symbol, never the symbol itself.
+            let caption = NSRect(x: frame.midX - 34, y: frame.midY + 14, width: 68, height: 16)
+            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: caption, viewSize: size),
+                                        4.5, role == .poster ? "暂无海报" : "暂无横版海报")
+        }
+    }
+
+    @MainActor
+    func testHiddenHomeRecommendationsProtectLibraryActions() async throws {
+        let app = NSApplication.shared
+        let ax = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let prior = app.accessibilityAttributeValue(ax) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: ax)
+        defer { app.accessibilitySetValue(prior, forAttribute: ax) }
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        fixture.server.configureArtwork(try solidArtwork(.white))
+        let model = fixture.model
+        let size = NSSize(width: 930, height: 1080)
+        let host = makeHost(model: model, size: size)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        host.window.orderFront(nil)
+        model.refresh()
+        try await waitUntil("Load white recommendations") { model.homeContentReady && model.windowPalette != nil }
+        var preferences = model.applicationPreferences
+        preferences.showHomeRecommendations = false
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        try await settleNavigationChange(view)
+        XCTAssertNil(heroInput(in: view))
+        XCTAssertNotNil(model.windowPalette)
+        try savePreviewIfRequested(view, name: "home-hidden-white")
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        for label in ["浏览片库", "查看全部"] {
+            // The sidebar also has a Browse Library button. Filter in the
+            // host view's coordinates before choosing the header action.
+            let actions = nodes(in: view).compactMap { element -> CGRect? in
+                guard (element as AnyObject).accessibilityRole?() == .button, name(element) == label,
+                      let screen = (element as AnyObject).accessibilityFrame?() else { return nil }
+                return view.convert(host.window.convertFromScreen(screen), from: nil)
+            }
+            let visible = try XCTUnwrap(actions.first {
+                view.bounds.contains($0) && $0.minX > view.bounds.midX && !$0.isEmpty
+            }, label)
+            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: visible, viewSize: size), 4.5, label)
+            // Same height, immediately left of the action. A per-label black
+            // plate gives good text contrast but leaves a visible seam here.
+            let gutter = NSRect(x: visible.minX - 16, y: visible.minY, width: 6, height: visible.height)
+            let inside = try renderedLuminances(bitmap, in: visible, viewSize: size)
+            let outside = try renderedLuminances(bitmap, in: gutter, viewSize: size)
+            XCTAssertEqual(inside[inside.count / 2], outside[outside.count / 2], accuracy: 0.025, label)
+        }
+    }
+
+    @MainActor
+    func testHomeShelfChangesOnlyWhenTheNextRecommendationHasArrived() async throws {
+        let app = NSApplication.shared
+        let ax = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let prior = app.accessibilityAttributeValue(ax) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: ax)
+        defer { app.accessibilitySetValue(prior, forAttribute: ax) }
+
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        var preferences = model.applicationPreferences
+        preferences.autoRotateHomeRecommendations = false
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        let items = ["a", "b", "c"].map { detailArtworkMovie(id: $0, hasBackdrop: true, hasPoster: false) }
+        BrowseLayoutURLProtocol.handler = { request in
+            if request.url?.path == "/Users/fixture-user/Items" {
+                return .init(body: ["Items": items, "TotalRecordCount": items.count])
+            }
+            return fixture.server.reply(to: request)
+        }
+        model.refresh()
+        try await waitUntil("Select all three recommendations before loading their images") {
+            model.homeRecommendations.count == 3 && model.catalogComplete
+        }
+        // The model shuffles recommendations. Set the first two colours in
+        // displayed order and leave the third artwork missing.
+        let ids = model.homeRecommendations.map(\.id)
+        guard ids.count == 3 else { return }
+        fixture.server.configureArtwork(try solidArtwork(.white), itemID: ids[0], delay: 0)
+        fixture.server.configureArtwork(try solidArtwork(.blue), itemID: ids[1], delay: 0)
+        var windowImage: String?
+        let size = NSSize(width: 930, height: 650)
+        let host = makeHost(model: model, size: size, artworkReport: { windowImage = $0?.itemID },
+                            animateCarousel: true)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        host.window.orderFront(nil)
+        try await waitUntil("The current and adjacent artwork should have loaded, including the 404") {
+            fixture.server.completedHeroArtworkIDs == Set(ids) && windowImage == ids[0]
+        }
+        try await settleNavigationChange(view)
+        let hero = try XCTUnwrap(heroInput(in: view))
+        let frame = hero.convert(hero.bounds, to: view)
+        func shelf() throws -> NSColor {
+            try sampleBackgroundColor(view, x: frame.midX, yFraction: (frame.maxY + 8) / size.height)
+        }
+        XCTAssertGreaterThan(try shelf().redComponent, 0.68)
+        for index in 1...2 {
+            func nextAction() -> NSAccessibilityCustomAction? {
+                nodes(in: view).flatMap { ($0 as AnyObject).accessibilityCustomActions?() ?? [] }
+                    .first { $0.name == "下一部推荐" }
+            }
+            try await waitUntil("The settled carousel must re-enable its AX actions at \(index)") { nextAction() != nil }
+            let next = try XCTUnwrap(nextAction(), "Index \(index)")
+            let before = try shelf()
+            if let handler = next.handler {
+                XCTAssertTrue(handler())
+            } else {
+                let target = try XCTUnwrap(next.target)
+                let selector = try XCTUnwrap(next.selector)
+                XCTAssertTrue(app.sendAction(selector, to: target, from: next))
+            }
+            // The window image preference turns nil as soon as the slide starts.
+            // No fixed sleep or release-build animation duration is required.
+            try await waitUntil("The old banner must relinquish the window during travel") { windowImage == nil }
+            assertSameColor(try shelf(), before, "The incoming shelf cannot appear before the picture arrives")
+            try await waitUntil("Settling on blue updates the shelf and settling on 404 clears it") {
+                guard let color = try? shelf() else { return false }
+                if index == 1 {
+                    return windowImage == ids[1] && color.blueComponent > color.redComponent + 0.15
+                }
+                return windowImage == nil && max(color.redComponent, color.blueComponent) < 0.22
+            }
+            try await settleNavigationChange(view)
+        }
+    }
+
+    @MainActor
+    func testHomeArtworkExtendsIntoContinuingWithAdaptiveContrast() async throws {
+        for light in [true, false] {
+            let fixture = makeAPIFixture()
+            defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+            fixture.server.configureResume(count: 4, delay: 0)
+            fixture.server.configureArtwork(try solidArtwork(light ? .white : .black))
+            var regions: [ShelfRefreshRegion] = []
+            var artwork: HomeArtworkSnapshot?
+            let size = NSSize(width: 930, height: 740)
+            let host = makeHost(model: fixture.model, size: size, artworkReport: { artwork = $0 },
+                                shelfReport: { regions = $0 })
+            defer { host.window.contentViewController = nil; host.window.close() }
+            let view = host.controller.view
+            fixture.model.refresh()
+            try await waitUntil("Load the hero and continuing row") { artwork != nil && fixture.model.homeContentReady }
+            try await settle(view)
+            try savePreviewIfRequested(view, name: light ? "home-light" : "home-dark")
+            let hero = try XCTUnwrap(heroInput(in: view))
+            let frame = hero.convert(hero.bounds, to: view)
+            let backdrop = try XCTUnwrap(regions.first { $0.isBackdrop }).frame
+            let heading = try XCTUnwrap(regions.filter { !$0.isBackdrop && $0.frame.minY > backdrop.maxY }
+                .min(by: { $0.frame.minY < $1.frame.minY })).frame
+                .offsetBy(dx: frame.minX - backdrop.minX, dy: frame.minY - backdrop.minY)
+            XCTAssertGreaterThan(heading.width, 60)
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let fill = try renderedColor(bitmap, at: CGPoint(x: frame.midX, y: heading.midY), viewSize: size)
+            if light {
+                XCTAssertGreaterThan(min(fill.redComponent, fill.greenComponent, fill.blueComponent), 0.68,
+                                     "White artwork must leave a light shelf, including outside the heading")
+            } else {
+                XCTAssertLessThan(max(fill.redComponent, fill.greenComponent, fill.blueComponent), 0.4)
+            }
+            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: heading, viewSize: size, darkGlyphs: light), 4.5)
+        }
+    }
+
+    @MainActor
+    func testHomeBlurRetainsSpatialColorAcrossTheHeroSeam() async throws {
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        fixture.server.configureResume(count: 6, delay: 0)
+        fixture.server.configureArtwork(try twoToneDetailArtwork(portrait: false))
+        var artwork: HomeArtworkSnapshot?
+        let size = NSSize(width: 1607, height: 978)
+        let host = makeHost(model: fixture.model, size: size, artworkReport: { artwork = $0 })
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        fixture.model.refresh()
+        try await waitUntil("Load two-colour hero") { artwork != nil && fixture.model.homeContentReady }
+        try await settle(view)
+        try savePreviewIfRequested(view, name: "home-two-tone")
+        let hero = try XCTUnwrap(heroInput(in: view))
+        let frame = hero.convert(hero.bounds, to: view)
+        let before = try detailEdgeColors(view, pane: frame, y: frame.maxY - 3)
+        let after = try detailEdgeColors(view, pane: frame, y: frame.maxY + 3)
+        for pair in [before, after, try detailEdgeColors(view, pane: frame, y: frame.maxY + 94)] {
+            assertDetailHasBothHues(pair)
+        }
+        for (upper, lower) in [(before.0, after.0), (before.1, after.1)] {
+            XCTAssertEqual(upper.redComponent, lower.redComponent, accuracy: 0.06)
+            XCTAssertEqual(upper.greenComponent, lower.greenComponent, accuracy: 0.06)
+            XCTAssertEqual(upper.blueComponent, lower.blueComponent, accuracy: 0.06)
+        }
+    }
+
+    @MainActor
     func testBrightHeroLongCopyRemainsLegibleAtCompactWidths() async throws {
-        _ = NSApplication.shared
-        for width in [CGFloat(666), 930, 1000] {
-            let fixture = makeAPIFixture(longMovieCopy: true)
+        try await checkHeroLongCopy(widths: [666, 930, 1000], image: solidArtwork(.white),
+                                    darkGlyphs: true, previewName: "bright-long-copy")
+    }
+
+    @MainActor
+    func testHomeLongCopyStaysReadableOverOppositeTonePatches() async throws {
+        // Place the opposite tone behind the end of the two-line synopsis. It
+        // covers less than 12% of the artwork, leaving the overall theme intact.
+        for light in [true, false] {
+            let image = try solidArtwork(light ? .white : .black, oppositePatch: light ? .black : .white)
+            try await checkHeroLongCopy(widths: [930], image: image, darkGlyphs: light,
+                                        previewName: light ? "dark-patch" : "light-patch")
+        }
+    }
+
+    @MainActor
+    func testHomeArtworkUsesNeutralShelvesWhenTransparencyIsRestricted() async throws {
+        for policy in [(true, false), (false, true)] {
+            let fixture = makeAPIFixture()
             defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
             fixture.server.configureArtwork(try solidArtwork(.white))
+            let size = NSSize(width: 930, height: 740)
+            let host = makeHost(model: fixture.model, size: size, accessibility: policy)
+            defer { host.window.contentViewController = nil; host.window.close() }
+            let view = host.controller.view
+            fixture.model.refresh()
+            try await waitUntil("Load the actual foreground with opaque shelf settings") {
+                guard let item = fixture.model.homeRecommendations.first else { return false }
+                return fixture.server.completedHeroArtworkIDs.contains(item.id) && fixture.model.homeContentReady
+            }
+            try await settle(view)
+            let hero = try XCTUnwrap(heroInput(in: view))
+            let frame = hero.convert(hero.bounds, to: view)
+            let shelf = try sampleBackgroundColor(view, x: frame.midX, yFraction: (frame.maxY + 32) / size.height)
+            XCTAssertLessThan(max(shelf.redComponent, shelf.greenComponent, shelf.blueComponent), 0.25)
+            XCTAssertNil(fixture.model.windowPalette)
+        }
+    }
+
+    @MainActor
+    private func checkHeroLongCopy(widths: [CGFloat], image: Data, darkGlyphs: Bool, previewName: String) async throws {
+        _ = NSApplication.shared
+        for width in widths {
+            let fixture = makeAPIFixture(longMovieCopy: true)
+            defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+            fixture.server.configureArtwork(image)
             fixture.model.refresh()
             try await waitUntil("Long-copy fixture must have recommendations") { fixture.model.catalogComplete && !fixture.model.loading }
             var artwork: HomeArtworkSnapshot?
@@ -495,9 +854,9 @@ final class BrowseViewLayoutTests: XCTestCase {
             window.contentViewController = controller
             controller.view.frame = NSRect(origin: .zero, size: size)
             defer { window.contentViewController = nil; window.close() }
-            try await waitUntil("White artwork must be loaded before measuring copy contrast") { artwork != nil }
+            try await waitUntil("Artwork must be loaded before measuring copy contrast") { artwork != nil }
             try await settle(controller.view)
-            try savePreviewIfRequested(controller.view, name: "bright-long-copy-\(Int(width))")
+            try savePreviewIfRequested(controller.view, name: "\(previewName)-\(Int(width))")
             let bitmap = try XCTUnwrap(controller.view.bitmapImageRepForCachingDisplay(in: controller.view.bounds))
             controller.view.cacheDisplay(in: controller.view.bounds, to: bitmap)
             let hero = try XCTUnwrap(heroInput(in: controller.view))
@@ -519,10 +878,10 @@ final class BrowseViewLayoutTests: XCTestCase {
                 ("synopsis right edge", NSRect(x: overview.maxX - 112, y: overview.minY, width: 100, height: 18), 4.5)
             ]
             for (name, region, minimum) in regions {
-                XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: region, viewSize: size), minimum,
-                                            "\(name) must remain legible on white artwork at width \(width)")
+                XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: region, viewSize: size, darkGlyphs: darkGlyphs), minimum,
+                                            "\(name) must remain legible on \(previewName) at width \(width)")
             }
-            assertVerticalScrollDocumentsFit(controller.view, route: "long-copy bright hero")
+            assertVerticalScrollDocumentsFit(controller.view, route: previewName)
             XCTAssertEqual(fixture.server.unexpectedPaths, [])
         }
     }
@@ -1855,13 +2214,17 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func solidArtwork(_ color: NSColor) throws -> Data {
+    private func solidArtwork(_ color: NSColor, oppositePatch: NSColor? = nil) throws -> Data {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 320, pixelsHigh: 180,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
         color.setFill(); NSRect(x: 0, y: 0, width: 320, height: 180).fill()
+        if let oppositePatch {
+            oppositePatch.setFill()
+            NSRect(x: 135, y: 0, width: 115, height: 58).fill()
+        }
         NSGraphicsContext.restoreGraphicsState()
         return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     }
@@ -2620,6 +2983,7 @@ final class BrowseViewLayoutTests: XCTestCase {
 
             try await settle(view)
             let cold = try snapshot() // First render, before the window's onAppear starts a request.
+            try savePreviewIfRequested(view, name: "home-first-frame")
             let coldRegions = regions
             let coldHero = try XCTUnwrap(coldRegions.first { $0.isBackdrop })
             let lastHeroLine = try XCTUnwrap(coldRegions.filter { !$0.isBackdrop && coldHero.frame.contains($0.frame) }
@@ -2640,6 +3004,11 @@ final class BrowseViewLayoutTests: XCTestCase {
             try await settle(view)
             let content = try XCTUnwrap(frames["content"])
             let hero = try XCTUnwrap(regions.first { $0.isBackdrop })
+            try savePreviewIfRequested(view, name: "home-first-frame-loaded")
+            // The tall viewport can grow the ambience but must not stretch the
+            // 16:9 banner or its placeholder to the leftover document height.
+            XCTAssertEqual(coldHero.frame.height, content.width * 9 / 16, accuracy: 1)
+            XCTAssertEqual(hero.frame.height, coldHero.frame.height, accuracy: 1)
             let resume = try XCTUnwrap(regions.first { $0.cornerRadius == 10 && abs($0.frame.width - 254) < 1 })
             let tile = try XCTUnwrap(regions.first { $0.cornerRadius == 12 && $0.frame.height < 90 })
             let poster = try XCTUnwrap(regions.first { $0.cornerRadius == 9 && $0.frame.height > 100 })
@@ -3736,13 +4105,15 @@ final class BrowseViewLayoutTests: XCTestCase {
                           coordinateAnchor: ((NSView) -> Void)? = nil,
                           layoutReport: ((CGRect) -> Void)? = nil,
                           sourceReport: (([String: CGRect]) -> Void)? = nil,
-                          accessibility: (reducedTransparency: Bool, increasedContrast: Bool)? = nil) -> (controller: NSHostingController<AnyView>, window: NSWindow) {
+                          accessibility: (reducedTransparency: Bool, increasedContrast: Bool)? = nil,
+                          animateCarousel: Bool = false) -> (controller: NSHostingController<AnyView>, window: NSWindow) {
         var content = AnyView(SeatRootView(model: model, scrollMemory: memory,
                                          navigation: navigation, detailPresentation: detailPresentation))
         if let accessibility {
             content = AnyView(content.environment(\._accessibilityReduceTransparency, accessibility.reducedTransparency)
                 .environment(\._colorSchemeContrast, accessibility.increasedContrast ? .increased : .standard))
         }
+        if animateCarousel { content = AnyView(content.environment(\._accessibilityReduceMotion, false)) }
         let root = AnyView(content
             .preferredColorScheme(.dark).tint(SeatStyle.accent)
             .onPreferenceChange(HomeArtworkPreferenceKey.self) { artworkReport?($0) }
@@ -3759,7 +4130,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                 guard let root = measured["test-root"] else { sidebarReport?([:]); return }
                 sidebarReport?(measured.mapValues { $0.offsetBy(dx: -root.minX, dy: -root.minY) })
             }
-            .transaction { $0.disablesAnimations = true })
+            .transaction { $0.disablesAnimations = !animateCarousel })
         let controller = NSHostingController(rootView: root)
         controller.sizingOptions = []
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: windowStyle, backing: .buffered, defer: false)
@@ -3874,6 +4245,22 @@ final class BrowseViewLayoutTests: XCTestCase {
         return items
     }
 
+    // SwiftUI's AX objects implement the AppKit selectors without always
+    // declaring conformance to NSAccessibilityProtocol in hosted windows.
+    @MainActor
+    private func nodes(in view: NSObject) -> [NSObject] {
+        let children = view.responds(to: NSSelectorFromString("accessibilityChildren"))
+            ? view.value(forKey: "accessibilityChildren") as? [NSObject] ?? [] : []
+        return [view] + children.flatMap(nodes)
+    }
+    @MainActor
+    private func name(_ element: NSObject) -> String {
+        for key in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"] where element.responds(to: NSSelectorFromString(key)) {
+            if let value = element.value(forKey: key) as? String, !value.isEmpty { return value }
+        }
+        return ""
+    }
+
     @MainActor
     private func accessibilityIdentifiers(in view: NSView) -> Set<String> {
         var visited: Set<ObjectIdentifier> = []
@@ -3909,6 +4296,14 @@ final class BrowseViewLayoutTests: XCTestCase {
 
     private func renderedContrast(_ bitmap: NSBitmapImageRep, in region: NSRect, viewSize: NSSize,
                                   darkGlyphs: Bool = false) throws -> Double {
+        let luminances = try renderedLuminances(bitmap, in: region, viewSize: viewSize)
+        // Compare the median fill with the bright or dark core of the glyphs.
+        let ink = luminances[Int(Double(luminances.count - 1) * (darkGlyphs ? 0.02 : 0.98))]
+        let fill = luminances[luminances.count / 2]
+        return darkGlyphs ? (fill + 0.05) / (ink + 0.05) : (ink + 0.05) / (fill + 0.05)
+    }
+
+    private func renderedLuminances(_ bitmap: NSBitmapImageRep, in region: NSRect, viewSize: NSSize) throws -> [Double] {
         let scaleX = Double(bitmap.pixelsWide) / viewSize.width
         let scaleY = Double(bitmap.pixelsHigh) / viewSize.height
         var luminances: [Double] = []
@@ -3924,11 +4319,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                                   + 0.0722 * linear(Double(pixels[offset + 2]) / 255))
             }
         }
-        luminances.sort()
-        // Compare the median fill with the bright or dark core of the glyphs.
-        let ink = luminances[Int(Double(luminances.count - 1) * (darkGlyphs ? 0.02 : 0.98))]
-        let fill = luminances[luminances.count / 2]
-        return darkGlyphs ? (fill + 0.05) / (ink + 0.05) : (ink + 0.05) / (fill + 0.05)
+        return luminances.sorted()
     }
 
     private func renderedColor(_ bitmap: NSBitmapImageRep, at point: CGPoint, viewSize: NSSize) throws -> NSColor {

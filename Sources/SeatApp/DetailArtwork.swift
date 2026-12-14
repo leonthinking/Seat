@@ -10,14 +10,30 @@ struct DetailArtworkAppearance: Equatable {
     static let neutral = Self(colorField: nil, isLight: false)
 
     static func make(from image: NSImage?) -> Self {
-        guard let image, let thumbnail = HomeAtmosphereArtwork.thumbnail(from: image),
-              let samples = ArtworkColorSamples(image: thumbnail, maximumDimension: 8),
+        guard let image, let thumbnail = HomeAtmosphereArtwork.thumbnail(from: image) else { return .neutral }
+        var appearance = readableField(from: thumbnail, maximumDimension: 8)
+        if appearance.hasArtwork {
+            appearance.blurredBackground = HomeAtmosphereArtwork.blurredBackground(from: thumbnail)
+        }
+        return appearance
+    }
+
+    /// Both detail and home use the same contrast guarantees. Home supplies
+    /// the already blurred hero so its broad colour gradients survive here.
+    static func readableField(from image: NSImage, maximumDimension: Int, liftShadows: Bool = false) -> Self {
+        guard let samples = ArtworkColorSamples(image: image, maximumDimension: maximumDimension),
               samples.hasVisiblePixels else { return .neutral }
         let luminance = samples.pixels.reduce(0) { $0 + $1.relativeLuminance } / Double(samples.pixels.count)
         let isLight = luminance >= 0.19
-        guard let field = samples.image(mapping: isLight ? lightBackground : darkBackground) else { return .neutral }
-        return Self(colorField: field, isLight: isLight,
-                    blurredBackground: HomeAtmosphereArtwork.blurredBackground(from: thumbnail))
+        guard let field = samples.image(mapping: { sample in
+            if isLight { return lightBackground(sample) }
+            let dark = darkBackground(sample)
+            guard liftShadows else { return dark }
+            // Gently open near-black areas without washing out saturated tones.
+            let floor = 0.095 * max(0, 1 - max(dark.red, dark.green, dark.blue) / 0.32)
+            return SeatChromeRGB(red: dark.red + floor, green: dark.green + floor, blue: dark.blue + floor)
+        }) else { return .neutral }
+        return Self(colorField: field, isLight: isLight)
     }
 
     func applying(_ policy: HomeAtmospherePolicy) -> Self {

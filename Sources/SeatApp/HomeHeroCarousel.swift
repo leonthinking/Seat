@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import SeatCore
 
@@ -68,7 +69,11 @@ struct HomeCarouselPosition {
 }
 
 struct HomeHeroCarousel: View {
-    static let copyBottomInset: CGFloat = 36
+    static let copyBottomInset: CGFloat = 28
+
+    static func height(for width: CGFloat) -> CGFloat {
+        min(780, max(440, width * 9 / 16))
+    }
 
     @ObservedObject var model: ApplicationModel
     let items: [MediaItem]
@@ -76,6 +81,9 @@ struct HomeHeroCarousel: View {
     let isVisible: Bool
     var toolbarInteracting = false
     var toolbarBottom = SeatSidebarMetrics.titlebarHeight
+    var artworkChanged: (HomeArtworkSnapshot?) -> Void = { _ in }
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var position = HomeCarouselPosition()
@@ -131,6 +139,15 @@ struct HomeHeroCarousel: View {
                     }
                 }
                 .clipped()
+                // Freeze the shelves while slides move, even if either image
+                // arrives late. Remount to publish the settled image (including
+                // nil for missing art). Only the window tint requires visibility.
+                .backgroundPreferenceValue(HomeArtworkPreferenceKey.self) { artwork in
+                    if !motion.isTransitioning {
+                        Color.clear.allowsHitTesting(false).accessibilityHidden(true)
+                            .onChange(of: artwork, initial: true) { _, value in artworkChanged(value) }
+                    }
+                }
                 .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
                     guard isVisible, intersectsViewport, !motion.isTransitioning,
                           artwork?.itemID == currentID else { artwork = nil; return }
@@ -158,7 +175,7 @@ struct HomeHeroCarousel: View {
                 .onChange(of: scope) { _, _ in settleMotion() }
                 .onChange(of: isVisible) { _, visible in if !visible { settleMotion() } }
                 .onChange(of: reduceMotion) { _, reduced in if reduced { settleMotion() } }
-                .onDisappear { settleMotion() }
+                .onDisappear { settleMotion(); artworkChanged(nil) }
                 .onChange(of: model.applicationPreferences.autoRotateHomeRecommendations) { _, enabled in
                     position.automaticRotationPreferenceChanged(to: enabled)
                 }
@@ -187,56 +204,76 @@ struct HomeHeroCarousel: View {
     }
 
     private func slide(_ item: MediaItem, geometry: GeometryProxy, isCurrent: Bool) -> some View {
-        // Let the window's prepared backdrop reach the titlebar without
-        // blurring the artwork or controls in the foreground banner.
-        let maskHeight = max(100, geometry.size.height)
-        return ZStack(alignment: .bottomLeading) {
-            ZStack {
-                MediaPoster(model: model, item: item, role: .landscape, requestWidth: 1600,
-                            landscapeContentMode: .fill, showsPlaceholder: false,
-                            reportsHomeArtwork: true, contributesHomeArtwork: isCurrent)
-                    .accessibilityHidden(true)
-                HomeHeroLegibilityScrim()
-            }
+        // Keep each slide's ink and soft focus attached to that slide, even
+        // while two different works are crossing the viewport.
+        let size = geometry.size
+        let maskHeight = max(100, size.height)
+        return MediaPoster(model: model, item: item, role: .landscape, requestWidth: 1600,
+                           landscapeContentMode: .fill, showsPlaceholder: false, reportsHomeArtwork: true)
+            .accessibilityHidden(true)
             .mask {
                 LinearGradient(stops: [
-                    .init(color: .clear, location: 32 / maskHeight),
-                    .init(color: .white, location: 80 / maskHeight),
-                    .init(color: .white, location: 0.82),
-                    .init(color: .clear, location: 1)
+                    .init(color: .clear, location: 16 / maskHeight),
+                    .init(color: .white, location: 68 / maskHeight)
                 ], startPoint: .top, endPoint: .bottom)
             }
-            VStack(alignment: .leading, spacing: 12) {
-                Text("为你推荐 · \(libraryName)")
-                    .font(.system(size: 11, weight: .semibold)).tracking(1.4)
-                    .foregroundStyle(.white.opacity(0.8)).lineLimit(1)
-                Text(item.name)
-                    .font(.system(size: geometry.size.width < 760 ? 36 : 52, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    .shadow(color: .black.opacity(0.6), radius: 6, y: 2)
-                    .accessibilityAddTraits(.isHeader)
-                    .shelfRefreshRegion()
-                HStack(spacing: 12) {
-                    Text(item.type == "Series" ? "剧集" : "影片")
-                    if let year = item.productionYear { Text(String(year)) }
-                    if item.durationSeconds > 0 { Text("\(Int(item.durationSeconds / 60)) 分钟") }
-                }.font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                if let overview = item.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
-                    Text(overview).font(.system(size: 13)).lineSpacing(4)
-                        .lineLimit(2).foregroundStyle(.white.opacity(0.85)).shelfRefreshRegion()
+            .overlayPreferenceValue(HomeArtworkPreferenceKey.self, alignment: .bottomLeading) { artwork in
+                let appearance = reduceTransparency || contrast == .increased
+                    ? .neutral : (artwork?.homeAppearance ?? .neutral)
+                heroCopy(item, size: size, appearance: appearance)
+                    .shelfRefreshRegionsVisible(isCurrent)
+            }
+            .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
+                if !isCurrent { artwork = nil }
+            }
+    }
+
+    private func heroCopy(_ item: MediaItem, size: CGSize, appearance: DetailArtworkAppearance) -> some View {
+        let inset: CGFloat = size.width < 760 ? 24 : 40
+        let ink = appearance.isLight ? Color.black.opacity(0.93) : Color.white
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("为你推荐 · \(libraryName)")
+                .font(.system(size: 12, weight: .semibold)).tracking(0.7)
+                .lineLimit(1)
+            Text(item.name)
+                .font(.system(size: size.width < 760 ? 36 : 48, weight: .bold))
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .shelfRefreshRegion()
+            HStack(spacing: 12) {
+                if let rating = item.communityRating {
+                    HStack(spacing: 5) {
+                        Image(systemName: "star.fill")
+                            .foregroundStyle(appearance.isLight ? Color(red: 0.58, green: 0.32, blue: 0) : .yellow)
+                        Text(rating, format: .number.precision(.fractionLength(1))).bold()
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("评分 \(rating.formatted())")
                 }
-            }.frame(maxWidth: min(680, geometry.size.width * 0.68), alignment: .leading)
-                .background {
-                    // Copy can grow upward with a two-line title and synopsis.
-                    // Attach its backing to the measured text, not a fraction of
-                    // the poster, so bright artwork stays readable at any width.
-                    HomeHeroCopyScrim()
-                }
-                .padding(.horizontal, geometry.size.width < 760 ? 24 : 40)
-                .padding(.bottom, Self.copyBottomInset)
-                .shelfRefreshRegionsVisible(isCurrent)
+                if let year = item.productionYear { Text(String(year)) }
+                Text(item.type == "Series" ? "剧集" : "影片")
+                if item.durationSeconds > 0 { Text("\(Int(item.durationSeconds / 60)) 分钟") }
+            }.font(.system(size: 13, weight: .semibold))
+            if let overview = item.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
+                Text(overview).font(.system(size: 14)).lineSpacing(4)
+                    .lineLimit(2).shelfRefreshRegion()
+            }
         }
+        .foregroundStyle(ink)
+        .frame(maxWidth: min(680, size.width * 0.68), alignment: .leading)
+        .background {
+            GeometryReader { copy in
+                let top = size.height - Self.copyBottomInset - copy.size.height
+                HomeArtworkWash(appearance: appearance, heroSize: size)
+                    .frame(width: size.width, height: size.height)
+                    .mask {
+                        HomeHeroFocusMask(copyTop: top, copyRight: inset + copy.size.width)
+                    }
+                    .offset(x: -inset, y: -top)
+            }
+        }
+        .padding(.horizontal, inset)
+        .padding(.bottom, Self.copyBottomInset)
     }
 
     /// Keep the button mounted when the selected movie changes so keyboard
@@ -287,43 +324,34 @@ struct HomeHeroCarousel: View {
     }
 }
 
-/// Explicit feathering avoids depending on compositor blur (which may be
-/// unavailable in offscreen rendering). The fully shaded area fits the copy;
-/// only its surrounding margins fade into the original artwork.
-private struct HomeHeroCopyScrim: View {
+/// Fade to the prepared image behind the measured text first. The rest
+/// stays in focus longer so the subject keeps its original highlights.
+private struct HomeHeroFocusMask: View {
+    let copyTop: CGFloat
+    let copyRight: CGFloat
+
     var body: some View {
         GeometryReader { geometry in
-            let width = geometry.size.width + 184
-            let height = geometry.size.height + 160
-            LinearGradient(stops: [.init(color: .black.opacity(0.8), location: 0),
-                                   .init(color: .black.opacity(0.8), location: (geometry.size.width + 64) / width),
-                                   .init(color: .clear, location: 1)],
-                           startPoint: .leading, endPoint: .trailing)
-                .frame(width: width, height: height)
+            let height = max(1, geometry.size.height)
+            let width = max(1, geometry.size.width)
+            ZStack {
+                LinearGradient(stops: [
+                    .init(color: .clear, location: 0.52),
+                    .init(color: .white.opacity(0.16), location: 0.72),
+                    .init(color: .white, location: 0.99)
+                ], startPoint: .top, endPoint: .bottom)
+                LinearGradient(stops: [
+                    .init(color: .clear, location: max(0, copyTop - 180) / height),
+                    .init(color: .white, location: max(0, copyTop) / height)
+                ], startPoint: .top, endPoint: .bottom)
                 .mask {
-                    LinearGradient(stops: [.init(color: .clear, location: 0),
-                                           .init(color: .white, location: 80 / height),
-                                           .init(color: .white, location: (height - 80) / height),
-                                           .init(color: .clear, location: 1)],
-                                   startPoint: .top, endPoint: .bottom)
+                    LinearGradient(stops: [
+                        .init(color: .white, location: copyRight / width),
+                        .init(color: .clear, location: min(1, copyRight / width + 0.25))
+                    ], startPoint: .leading, endPoint: .trailing)
                 }
-                .offset(x: -64, y: -80)
-        }.allowsHitTesting(false).accessibilityHidden(true)
-    }
-}
-
-/// Gentle edge treatment only. The copy carries its own adaptive backing,
-/// leaving the upper and right-hand picture clear, including bright artwork.
-struct HomeHeroLegibilityScrim: View {
-    var body: some View {
-        ZStack {
-            LinearGradient(stops: [.init(color: .black.opacity(0.24), location: 0),
-                                   .init(color: .clear, location: 0.24)],
-                           startPoint: .top, endPoint: .bottom)
-            LinearGradient(stops: [.init(color: .clear, location: 0.76),
-                                   .init(color: .black.opacity(0.3), location: 1)],
-                           startPoint: .top, endPoint: .bottom)
-        }.allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
     }
 }
 

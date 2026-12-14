@@ -62,6 +62,7 @@ struct SeatRootView: View {
     @StateObject private var scrollMemory = BrowseScrollMemory()
     @StateObject private var navigation = SeatNavigation()
     @StateObject private var detailPresentation = DetailPresentation()
+    @State private var homeArtwork: HomeArtworkSnapshot?
     @State private var lightDetailTitleID: String?
     @State private var scrolledDetailID: String?
     @StateObject private var libraryKeyboard = LibraryKeyboardNavigation()
@@ -143,6 +144,9 @@ struct SeatRootView: View {
                     if model.connection != nil {
                         homeContent
                             .padding(pageInsets(immersive: homeHasHero))
+                            .background {
+                                if !homeHasHero && hasBrowsePoster { homeReadingGradient }
+                            }
                             .id(model.connection?.id)
                             .browseVisibility(model.page == "home" && model.detail == nil)
                         libraryContent
@@ -280,8 +284,17 @@ struct SeatRootView: View {
             if let artwork { model.acceptHomeWindowPalette(artwork) }
         }
         .background {
-            HomeAtmosphereBackground(blurredBackground: windowPalette?.field)
-                .ignoresSafeArea(.container, edges: .top)
+            ZStack {
+                HomeAtmosphereBackground(blurredBackground: windowPalette?.field)
+                if model.page == "home" && model.detail == nil && model.connection != nil &&
+                    !homeHasHero && !hasBrowsePoster && !reduceTransparency && contrast != .increased {
+                    LinearGradient(colors: [Color(red: 0.15, green: 0.21, blue: 0.27),
+                                            Color(red: 0.10, green: 0.125, blue: 0.16),
+                                            Color(red: 0.09, green: 0.10, blue: 0.12)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }.ignoresSafeArea(.container, edges: .top)
         }
         .sheet(isPresented: $model.showLogin, onDismiss: { model.reauthenticate = nil }) {
             ServerLoginView(model: model, existing: model.reauthenticate)
@@ -629,11 +642,17 @@ struct SeatRootView: View {
             Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
             Text(message).font(.system(size: 12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             if let connection = model.connection {
-                Button("重新登录") { model.reauthenticate = connection; model.showLogin = true }.buttonStyle(.link)
+                Button("重新登录") { model.reauthenticate = connection; model.showLogin = true }
+                    .foregroundStyle(SeatChrome.accent)
             }
-            Button("重试") { model.refresh() }.buttonStyle(.link)
-            Button { model.errorMessage = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("关闭提示")
-        }.padding(14).background(Color.orange.opacity(0.08))
+            Button("重试") { model.refresh() }.foregroundStyle(SeatChrome.accent)
+            Button { model.errorMessage = nil } label: { Image(systemName: "xmark") }
+                .accessibilityLabel("关闭提示").help("关闭提示")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(SeatChrome.primaryText)
+        .padding(14)
+        .background(SeatChrome.raised)
     }
 
     private var welcome: some View {
@@ -652,8 +671,40 @@ struct SeatRootView: View {
         }.padding(.horizontal, 64).frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    // This appearance belongs only to the mounted home. In particular it
+    // doesn't replace a newer detail palette in the titlebar or the sidebar.
+    private var homeAppearance: DetailArtworkAppearance {
+        guard !reduceTransparency, contrast != .increased, model.canBrowseCurrentMedia,
+              model.applicationPreferences.showHomeRecommendations, let homeArtwork,
+              homeArtwork.accessRevision == model.windowArtworkRevision,
+              homeArtwork.matches(scope: HomeArtworkScope(model: model)),
+              let item = model.homeRecommendations.first(where: { $0.id == homeArtwork.itemID }),
+              homeArtwork.requestKey == MediaPoster.requestKey(model: model, item: item, role: .landscape,
+                    requestWidth: 1600, libraryID: model.selectedLibraryID) else { return .neutral }
+        return homeArtwork.homeAppearance
+    }
+
+    // A retained window tint can be almost white. Protect the whole scrolling
+    // surface once, leaving the tint visible at the top and in the sidebar.
+    private var homeReadingGradient: some View {
+        let shade = SeatStyle.background.opacity(0.72)
+        return VStack(spacing: 0) {
+            if model.errorMessage == nil {
+                LinearGradient(colors: [.clear, shade], startPoint: .top, endPoint: .bottom)
+                    .frame(height: SeatSidebarMetrics.titlebarHeight)
+            }
+            LinearGradient(colors: [shade, .clear], startPoint: .top, endPoint: .bottom)
+        }.allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    private func homeCaption(_ appearance: DetailArtworkAppearance) -> Color {
+        !homeHasHero && hasBrowsePoster ? SeatChrome.secondaryText : appearance.secondaryText
+    }
+
     private var homeContent: some View {
       GeometryReader { geometry in
+        let appearance = homeAppearance
+        let caption = homeCaption(appearance)
         let contentInset: CGFloat = geometry.size.width < 760 ? 24 : 40
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
@@ -667,42 +718,50 @@ struct SeatRootView: View {
                                              libraryName: model.selectedLibrary?.name ?? "当前媒体库",
                                              isVisible: model.page == "home" && model.detail == nil,
                                              toolbarInteracting: model.isToolbarRefreshing || toolbarFocused || leadingHovered || trailingHovered,
-                                             toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight)
+                                             toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight,
+                                             artworkChanged: { homeArtwork = $0 })
                         }
                     }.padding(.horizontal, -contentInset).padding(.top, -24)
                 } else {
                   HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("开始观看").font(.system(size: 30, weight: .semibold)).posterCaptionBacking(hasBrowsePoster).shelfRefreshRegion()
-                        Text("接着上次的故事，或挑一部新的。").font(.system(size: 13)).posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary)
+                        Text("开始观看").font(.system(size: 30, weight: .semibold)).shelfRefreshRegion()
+                        Text("接着上次的故事，或挑一部新的。").font(.system(size: 14)).foregroundStyle(SeatChrome.secondaryText)
                     }
                     Spacer()
-                    Button { model.navigate(to: "library") } label: { Label("浏览片库", systemImage: "arrow.right") }
-                        .buttonStyle(.plain).foregroundStyle(SeatStyle.accent)
+                    Button { model.navigate(to: "library") } label: {
+                        Label("浏览片库", systemImage: "arrow.right")
+                    }
+                        .buttonStyle(.plain).foregroundStyle(appearance.accentText)
                   }
                 }
                 VStack(alignment: .leading, spacing: 16) {
-                    sectionTitle("继续观看", subtitle: model.connection?.compatibilityMode == true ? "当前媒体库" : "当前服务器 · 已选媒体库")
+                    sectionTitle("继续观看", caption: caption, subtitle: model.connection?.compatibilityMode == true ? "当前媒体库" : "当前服务器 · 已选媒体库")
                     if model.displayedContinuing.isEmpty && model.continuingContentPending && homeHasLibrarySection && model.canBrowseCurrentMedia {
                         ShelfRefreshSkeleton(.continuingRail)
                             .accessibilityRepresentation { Text("正在加载继续观看") }
                     } else if model.displayedContinuing.isEmpty {
                         let failed = model.continuingContentFailed
                         HStack(spacing: 14) {
-                            Image(systemName: failed ? "exclamationmark.circle" : "play.circle").font(.system(size: 28, weight: .light))
+                            Image(systemName: failed ? "exclamationmark.circle" : "play.circle")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundStyle(appearance.accentText)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(failed ? "暂时无法读取继续观看" : "从片库开始观看")
                                 Text(failed ? "可刷新媒体库重试。" : "有播放进度的内容会显示在这里。")
-                                    .font(.caption).foregroundStyle(SeatStyle.secondary)
+                                    .font(.caption).foregroundStyle(appearance.hasArtwork ? appearance.secondaryText : SeatChrome.secondaryText)
                             }
                             Spacer()
-                        }.padding(22).frame(maxWidth: .infinity).background(SeatStyle.panel, in: RoundedRectangle(cornerRadius: 14))
+                        }.padding(22).frame(maxWidth: .infinity)
+                            .background(!appearance.hasArtwork && !hasBrowsePoster && !reduceTransparency && contrast != .increased
+                                        ? Color.white.opacity(0.065) : appearance.panelFill,
+                                        in: RoundedRectangle(cornerRadius: 14))
                             .shelfRefreshRegion(cornerRadius: 14)
                     } else {
                         ScrollView(.horizontal) {
                             HStack(spacing: 16) {
                                 ForEach(model.displayedContinuing) { item in
-                                    ContinueCard(model: model, item: item, kind: "home-continue").frame(width: 254)
+                                    ContinueCard(model: model, item: item, kind: "home-continue", appearance: appearance).frame(width: 254)
                                 }
                             }.padding(.bottom, 4)
                         }.scrollIndicators(.hidden)
@@ -710,7 +769,7 @@ struct SeatRootView: View {
                 }.accessibilityIdentifier("home-continue-watching")
                 if homeHasLibrarySection {
                     VStack(alignment: .leading, spacing: 14) {
-                        sectionTitle("我的媒体库", subtitle: model.libraries.isEmpty ? "" : "\(model.libraries.count) 个")
+                        sectionTitle("我的媒体库", caption: caption, subtitle: model.libraries.isEmpty ? "" : "\(model.libraries.count) 个")
                         if model.libraries.isEmpty {
                             ShelfRefreshSkeleton(.libraryTiles(count: model.connection?.libraryIDs.count ?? 0))
                                 .accessibilityRepresentation { Text("正在加载媒体库") }
@@ -722,22 +781,47 @@ struct SeatRootView: View {
                                     } label: {
                                         HStack(spacing: 12) {
                                             Image(systemName: library.collectionType == "tvshows" ? "tv" : "film")
-                                                .font(.system(size: 20)).foregroundStyle(SeatStyle.accent)
+                                                .font(.system(size: 20)).foregroundStyle(appearance.accentText)
                                             Text(library.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
                                             Spacer(minLength: 0)
-                                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(SeatStyle.secondary)
-                                        }.padding(17).background(SeatStyle.panel, in: RoundedRectangle(cornerRadius: 12)).shelfRefreshRegion(cornerRadius: 12)
+                                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(appearance.secondaryText)
+                                        }.padding(17).background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 12)).shelfRefreshRegion(cornerRadius: 12)
                                     }.buttonStyle(.plain).help("浏览 \(library.name)")
                                 }
                             }
                         }
                     }
-                    if model.applicationPreferences.showRecentlyAdded { homeLibraryRail }
+                    if model.applicationPreferences.showRecentlyAdded { homeLibraryRail(appearance) }
                 } else if !model.libraryListPending && !model.catalogFailed {
-                    emptyState(icon: "rectangle.stack", title: "还没有可浏览的媒体库", text: "为此连接选择媒体库后，即可开始浏览。")
+                    emptyState(icon: "rectangle.stack", title: "还没有可浏览的媒体库", text: "为此连接选择媒体库后，即可开始浏览。",
+                               caption: caption)
                     Button("选择媒体库") { model.reauthenticate = model.connection; model.showLogin = true }
                 }
-            }.padding(.horizontal, contentInset).padding(.vertical, 24).background {
+            }
+            .environment(\.colorScheme, appearance.isLight ? .light : .dark)
+            .padding(.horizontal, contentInset).padding(.vertical, 24)
+            .background(alignment: .top) {
+                // Even a missing or pending banner ends on the neutral canvas.
+                // Do not expose the previous film's window tint below that edge.
+                if homeHasHero {
+                    let size = CGSize(width: geometry.size.width, height: HomeHeroCarousel.height(for: geometry.size.width))
+                    HomeArtworkWash(appearance: appearance, heroSize: size, animatesChanges: !reduceMotion)
+                        // Only the wash fills unusually tall windows. Proposing
+                        // a minimum document height stretches loading placeholders.
+                        .frame(minHeight: geometry.size.height, alignment: .top)
+                        // Never blend between accounts or across access changes.
+                        // When ink switches, change the canvas in the same frame.
+                        .id(appearance.isLight)
+                        .id(homeArtwork?.scope)
+                        .id(homeArtwork?.accessRevision)
+                        // The hero paints this same field under its measured
+                        // title. Leave the shared window header unobscured.
+                        .padding(.top, -size.height)
+                        .clipped()
+                        .padding(.top, size.height)
+                }
+            }
+            .background {
                 BrowseScrollRestoration(memory: scrollMemory, scope: "home|\(browseScope)",
                     provisionalScope: "home|\(model.connection?.id.uuidString ?? "")|",
                     isReady: { model.homeContentReady && !model.isToolbarRefreshing }, isVisible: { model.page == "home" && model.detail == nil })
@@ -748,20 +832,21 @@ struct SeatRootView: View {
       }
     }
 
-    private var homeLibraryRail: some View {
+    private func homeLibraryRail(_ appearance: DetailArtworkAppearance) -> some View {
+        let caption = homeCaption(appearance)
         let recent = HomeLibraryContent.recentlyAdded(from: model.items)
         let hasDates = !recent.isEmpty
         let rail = hasDates ? recent : Array(model.items.prefix(12))
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                sectionTitle(hasDates || (rail.isEmpty && model.catalogContentPending) ? "最近添加" : "浏览片库",
+                sectionTitle(hasDates || (rail.isEmpty && model.catalogContentPending) ? "最近添加" : "浏览片库", caption: caption,
                              subtitle: model.selectedLibrary?.name ?? "当前媒体库")
                 Spacer()
                 libraryPicker
                     .opacity(model.libraries.isEmpty ? 0 : 1)
                     .disabled(model.libraries.isEmpty)
                     .accessibilityHidden(model.libraries.isEmpty)
-                Button("查看全部") { model.navigate(to: "library") }.buttonStyle(.plain).foregroundStyle(SeatStyle.accent)
+                Button("查看全部") { model.navigate(to: "library") }.buttonStyle(.plain).foregroundStyle(appearance.accentText)
                     .disabled(model.libraries.isEmpty)
             }
             if rail.isEmpty && model.catalogContentPending && model.canBrowseCurrentMedia {
@@ -769,21 +854,22 @@ struct SeatRootView: View {
                     .accessibilityRepresentation { Text("正在加载最近添加") }
             } else if rail.isEmpty && !model.catalogFailed {
                 Text("此媒体库暂无可展示的内容。")
-                    .font(.system(size: 13)).posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary).padding(.vertical, 20)
+                    .font(.system(size: 13)).foregroundStyle(caption).padding(.vertical, 20)
             } else if !rail.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: 18) {
                         ForEach(rail) { item in
                             DetailEntryButton(model: model, item: item, kind: "home-recent") {
-                                MovieCard(model: model, item: item, hasBrowsePoster: hasBrowsePoster).frame(width: model.applicationPreferences.posterSize.homeWidth)
+                                MovieCard(model: model, item: item, hasBrowsePoster: false, caption: caption)
+                                    .frame(width: model.applicationPreferences.posterSize.homeWidth)
                             }
                         }
                     }.padding(.bottom, 6)
                 }.scrollIndicators(.hidden)
             }
-            if model.catalogFailed { catalogStatus }
+            if model.catalogFailed { catalogStatusRow(caption: caption).tint(appearance.accentText) }
             if !hasDates && model.catalogComplete && !model.items.isEmpty {
-                Text("服务器未提供添加时间，以下显示当前片库内容。").font(.caption).posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary)
+                Text("服务器未提供添加时间，以下显示当前片库内容。").font(.caption).foregroundStyle(caption)
             }
         }
     }
@@ -1179,7 +1265,9 @@ struct SeatRootView: View {
         return genres.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
-    private var catalogStatus: some View {
+    private var catalogStatus: some View { catalogStatusRow(caption: nil) }
+
+    private func catalogStatusRow(caption: Color?) -> some View {
         HStack(alignment: .center, spacing: 9) {
             if model.catalogLoading {
                 ProgressView().controlSize(.small)
@@ -1188,7 +1276,7 @@ struct SeatRootView: View {
                     .foregroundStyle(model.catalogComplete ? SeatStyle.accent : .orange)
             }
             Text(model.catalogStatus)
-                .font(.system(size: 11)).posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary)
+                .font(.system(size: 11)).posterCaptionBacking(caption == nil && hasBrowsePoster).foregroundStyle(caption ?? SeatStyle.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("library-catalog-status")
             Spacer(minLength: 8)
@@ -1265,18 +1353,20 @@ struct SeatRootView: View {
 }
 
 private extension SeatRootView {
-    func sectionTitle(_ title: String, subtitle: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(title).font(.system(size: 18, weight: .semibold)).posterCaptionBacking(hasBrowsePoster).shelfRefreshRegion()
-            Text(subtitle).font(.system(size: 10)).posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary)
+    func sectionTitle(_ title: String, caption: Color? = nil, subtitle: String) -> some View {
+        let needsBacking = caption == nil && hasBrowsePoster
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title).font(.system(size: 18, weight: .semibold)).posterCaptionBacking(needsBacking).shelfRefreshRegion()
+            Text(subtitle).font(.system(size: 11)).posterCaptionBacking(needsBacking).foregroundStyle(caption ?? SeatStyle.secondary)
         }
     }
 
-    func emptyState(icon: String, title: String, text: String) -> some View {
-        VStack(spacing: 13) {
-            Image(systemName: icon).font(.system(size: 34, weight: .light)).foregroundStyle(SeatStyle.secondary)
-            Text(title).font(.system(size: 17, weight: .medium)).posterCaptionBacking(hasBrowsePoster).shelfRefreshRegion()
-            Text(text).font(.system(size: 12)).posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
+    func emptyState(icon: String, title: String, text: String, caption: Color? = nil) -> some View {
+        let needsBacking = caption == nil && hasBrowsePoster
+        return VStack(spacing: 13) {
+            Image(systemName: icon).font(.system(size: 34, weight: .light)).foregroundStyle(caption ?? SeatStyle.secondary)
+            Text(title).font(.system(size: 17, weight: .medium)).posterCaptionBacking(needsBacking).shelfRefreshRegion()
+            Text(text).font(.system(size: 12)).posterCaptionBacking(needsBacking).foregroundStyle(caption ?? SeatStyle.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
         }.frame(maxWidth: .infinity).padding(.vertical, 75)
     }
 }
@@ -1299,6 +1389,7 @@ private struct MovieCard: View {
     @ObservedObject var model: ApplicationModel
     let item: MediaItem
     let hasBrowsePoster: Bool
+    var caption: Color = SeatStyle.secondary
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             MediaPoster(model: model, item: item)
@@ -1333,7 +1424,7 @@ private struct MovieCard: View {
                 if item.durationSeconds > 0 {
                     Text("\(Int(item.durationSeconds / 60)) 分钟").posterCaptionBacking(hasBrowsePoster)
                 }
-            }.font(.system(size: 10)).foregroundStyle(SeatStyle.secondary)
+            }.font(.system(size: 10)).foregroundStyle(caption)
         }.contentShape(Rectangle())
     }
 }
@@ -1342,34 +1433,49 @@ private struct ContinueCard: View {
     @ObservedObject var model: ApplicationModel
     let item: MediaItem
     let kind: String
+    var appearance: DetailArtworkAppearance = .neutral
+    @State private var hovered = false
+    @FocusState private var resumeFocused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { model.resumeWatching(item) } label: {
                 MediaPoster(model: model, item: item, role: .landscape)
                     .aspectRatio(16 / 9, contentMode: .fit).clipped().shelfRefreshRegion(cornerRadius: 10)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay {
                         if model.resumeLoadingID == item.id { ProgressView().padding(12).background(.regularMaterial, in: Circle()) }
-                        else { Image(systemName: "play.circle.fill").font(.system(size: 38)).foregroundStyle(.white).shadow(radius: 8) }
+                        else if kind != "home-continue" || hovered || resumeFocused {
+                            Image(systemName: "play.circle.fill").font(.system(size: 38))
+                                .foregroundStyle(.white).shadow(color: .black.opacity(0.55), radius: 6, y: 2)
+                        }
                     }
             }.buttonStyle(.plain)
+                .focused($resumeFocused)
+                .onHover { hovered = $0 }
                 .accessibilityLabel("继续观看 \(item.seriesName ?? item.name)，\(BrowsePresentation.continueSubtitle(item))")
                 .accessibilityIdentifier("resume-\(item.id)")
                 .disabled(model.launchingPlayback || model.resumeLoadingID != nil || model.userStateBusy || model.userStateNeedsRefresh)
             GeometryReader { geometry in
-                Rectangle().fill(Color.white.opacity(0.1))
-                Rectangle().fill(SeatStyle.accent).frame(width: geometry.size.width * (item.isPlayable ? EpisodeDisplay.progress(item) : 0))
+                Rectangle().fill(Color.primary.opacity(0.13))
+                Rectangle().fill(appearance.isLight ? appearance.accentText : SeatStyle.accent).frame(width: geometry.size.width * (item.isPlayable ? EpisodeDisplay.progress(item) : 0))
             }.frame(height: 2)
             DetailEntryButton(model: model, item: item, kind: kind) {
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(item.type == "Episode" ? (item.seriesName ?? item.name) : item.name).font(.system(size: 13, weight: .medium)).lineLimit(1).shelfRefreshRegion()
-                        Text(BrowsePresentation.continueSubtitle(item)).shelfRefreshRegion().font(.system(size: 11)).foregroundStyle(SeatStyle.secondary).lineLimit(1)
+                        Text(BrowsePresentation.continueSubtitle(item)).shelfRefreshRegion().font(.system(size: 11)).foregroundStyle(appearance.secondaryText).lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(SeatStyle.secondary)
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(appearance.secondaryText)
                 }.padding(14).contentShape(Rectangle())
             }
-        }.background(SeatStyle.panel).clipShape(RoundedRectangle(cornerRadius: 14))
+        }.background(appearance.panelFill).clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay {
+                if appearance.hasArtwork {
+                    RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.14), lineWidth: 0.75)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
     }
 }
 
