@@ -55,6 +55,15 @@ extension EnvironmentValues {
     }
 }
 
+/// Fade the detail surface once. Applying opacity independently to its
+/// sharp image and the field behind it lets the field bleed through.
+private struct HeroDissolve: ViewModifier {
+    let opacity: Double
+    func body(content: Content) -> some View {
+        content.compositingGroup().opacity(opacity)
+    }
+}
+
 /// A restrained hint of the originating control's direction. It deliberately
 /// does not pretend a landscape banner and a portrait poster are the same image.
 struct DetailTransitionMotion: Equatable {
@@ -64,14 +73,22 @@ struct DetailTransitionMotion: Equatable {
     let scale: CGFloat
     let anchor: UnitPoint
     let duration: TimeInterval
+    let stationary: Bool
 
-    init(sourceFrame: CGRect?, bounds: CGRect, reduceMotion: Bool) {
+    init(sourceFrame: CGRect?, bounds: CGRect, reduceMotion: Bool, stationary: Bool = false) {
+        self.stationary = stationary && !reduceMotion
         guard !reduceMotion else {
             offset = .zero; scale = 1; anchor = .center; duration = 0
             return
         }
         guard let sourceFrame, Self.isVisible(sourceFrame, in: bounds) else {
             offset = .zero; scale = 1; anchor = .center; duration = 0.14
+            return
+        }
+        if stationary {
+            // Home and detail already share one crop. Moving either copy of
+            // the picture would double its edges during the dissolve.
+            offset = .zero; scale = 1; anchor = .center; duration = 0.22
             return
         }
         let visibleFrame = sourceFrame.intersection(bounds)
@@ -84,6 +101,9 @@ struct DetailTransitionMotion: Equatable {
     var animation: Animation? { duration > 0 ? .easeOut(duration: duration) : nil }
     var transition: AnyTransition {
         guard duration > 0 else { return .identity }
+        if stationary {
+            return .modifier(active: HeroDissolve(opacity: 0), identity: HeroDissolve(opacity: 1))
+        }
         return .opacity.combined(with: .offset(x: offset.width, y: offset.height))
             .combined(with: .scale(scale: scale, anchor: anchor))
     }
@@ -117,6 +137,7 @@ final class DetailPresentation: ObservableObject {
         let sourceID: String?
         let sourceBounds: CGRect
         let restoresFocus: Bool
+        var fromHero: Bool { sourceID == DetailSourceKey(kind: "hero-detail", itemID: itemID).id }
     }
 
     @Published private(set) var generation = UUID()
@@ -124,6 +145,7 @@ final class DetailPresentation: ObservableObject {
     @Published private(set) var motion = DetailTransitionMotion.idle
     @Published private(set) var returnFocusRequest: DetailReturnFocusRequest?
     private var visits: [Visit] = []
+    var openedFromHero: Bool { visits.last?.fromHero == true }
     private var scope: HomeArtworkScope?
     private var context = ""
     private var detailID: String?
@@ -148,7 +170,8 @@ final class DetailPresentation: ObservableObject {
         }
         visits.append(Visit(itemID: itemID, sourceID: normalized(sourceID), sourceBounds: bounds, restoresFocus: restoreFocus))
         detailID = itemID
-        return start(sourceFrame: scope == nil ? nil : sourceFrame, bounds: bounds, reduceMotion: reduceMotion)
+        return start(sourceFrame: scope == nil ? nil : sourceFrame, bounds: bounds, reduceMotion: reduceMotion,
+                     stationary: openedFromHero)
     }
 
     /// `targetDetailID` is the result already resolved by ApplicationModel.
@@ -178,7 +201,7 @@ final class DetailPresentation: ObservableObject {
         // for keyboard focus after the grid resumes live layout.
         let hasCurrentLayout = scope != nil && origin?.sourceBounds == bounds
         let token = start(sourceFrame: hasCurrentLayout ? sourceID.flatMap { sourceFrames[$0] } : nil,
-                          bounds: bounds, reduceMotion: reduceMotion)
+                          bounds: bounds, reduceMotion: reduceMotion, stationary: origin?.fromHero == true)
         if let sourceID, origin?.restoresFocus == true, let scope {
             returnFocusRequest = DetailReturnFocusRequest(id: UUID(), sourceID: sourceID, scope: scope,
                 context: context, detailID: targetDetailID, expiresAt: now + 1)
@@ -253,9 +276,10 @@ final class DetailPresentation: ObservableObject {
         self.reduceMotion = reduceMotion; hasEnvironment = true
     }
 
-    private func start(sourceFrame: CGRect?, bounds: CGRect, reduceMotion: Bool) -> UUID {
+    private func start(sourceFrame: CGRect?, bounds: CGRect, reduceMotion: Bool, stationary: Bool) -> UUID {
         generation = UUID()
-        motion = DetailTransitionMotion(sourceFrame: sourceFrame, bounds: bounds, reduceMotion: reduceMotion)
+        motion = DetailTransitionMotion(sourceFrame: sourceFrame, bounds: bounds, reduceMotion: reduceMotion,
+                                        stationary: stationary)
         isTransitioning = motion.duration > 0
         return generation
     }

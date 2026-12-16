@@ -79,6 +79,7 @@ struct SeatRootView: View {
     @StateObject private var scrollMemory = BrowseScrollMemory()
     @StateObject private var navigation = SeatNavigation()
     @StateObject private var detailPresentation = DetailPresentation()
+    @State private var heroEntrance: UUID?
     @State private var homeArtwork: HomeArtworkSnapshot?
     @State private var movingSidebarTone: DetailArtworkTone?
     @State private var detailToolbarStyle: ArtworkToolbarStyle?
@@ -177,7 +178,10 @@ struct SeatRootView: View {
     }
 
     private var rootLayout: some View {
-        let toolbarStyle = currentToolbarStyle
+        let preview = detailHeroPreview
+        let toolbarStyle = currentToolbarStyle(preview: preview)
+        let returningToHero = model.page == "home" && model.detail == nil && detailPresentation.motion.stationary
+        let keepHomeOpaque = detailPresentation.isTransitioning && (preview != nil || returningToHero)
         return GeometryReader { geometry in
         // AppKit can resolve its own appearance inside split items. Pass the
         // window's accessibility settings to both panes before that boundary.
@@ -197,7 +201,8 @@ struct SeatRootView: View {
                                 if !homeHasHero && hasBrowsePoster { homeReadingGradient }
                             }
                             .id(model.connection?.id)
-                            .browseVisibility(model.page == "home" && model.detail == nil)
+                            .browseVisibility(model.page == "home" && model.detail == nil,
+                                              keepOpaque: keepHomeOpaque)
                         libraryContent
                             .padding(pageInsets())
                             .id("\(model.connection!.id)|\(model.selectedLibraryID)")
@@ -219,7 +224,7 @@ struct SeatRootView: View {
                     }
                     if model.page == "servers" { servers.padding(pageInsets()) }
                     if model.page != "servers", let item = model.detail {
-                        DetailArtworkHost(model: model, item: item, policyOverride: HomeAtmospherePolicy(
+                        DetailArtworkHost(model: model, item: item, preview: preview, policyOverride: HomeAtmospherePolicy(
                             reduceTransparency: reduceTransparency, increasedContrast: contrast == .increased,
                             reduceMotion: reduceMotion)) { artwork in
                             MediaDetailView(model: model, item: item, artwork: artwork, scrollMemory: scrollMemory,
@@ -313,6 +318,9 @@ struct SeatRootView: View {
         }
         .task(id: detailPresentation.generation) {
             let token = detailPresentation.generation
+            // Only a real hero press has an animation completion. Other
+            // entrances and programmatic preparations keep their own timer.
+            guard token != heroEntrance else { return }
             let duration = detailPresentation.motion.duration
             if duration > 0 { try? await Task.sleep(for: .seconds(duration)) }
             guard !Task.isCancelled else { return }
@@ -459,10 +467,24 @@ struct SeatRootView: View {
 
     private func openDetail(_ item: MediaItem, sourceID: String, keyboardOrigin: Bool) {
         navigation.invalidate(); searchFocused = false
-        detailPresentation.prepareOpen(itemID: item.id, from: model.detail?.id, sourceID: sourceID,
+        let token = detailPresentation.prepareOpen(itemID: item.id, from: model.detail?.id, sourceID: sourceID,
             scope: HomeArtworkScope(model: model), context: detailContext, sourceFrame: navigationGeometry.sourceFrames[sourceID],
             bounds: presentationBounds, reduceMotion: reduceMotion, restoreFocus: keyboardOrigin)
-        withAnimation(detailPresentation.motion.animation) { model.showDetail(item) }
+        let motion = detailPresentation.motion
+        guard motion.stationary else {
+            withAnimation(motion.animation) { model.showDetail(item) }
+            return
+        }
+        // Layout can delay the first frame. Keep the underlying picture
+        // opaque until the last rendered frame, not just the nominal duration.
+        heroEntrance = token
+        withAnimation(motion.animation, completionCriteria: .removed) {
+            model.showDetail(item)
+        } completion: {
+            guard heroEntrance == token else { return }
+            heroEntrance = nil
+            detailPresentation.finish(generation: token)
+        }
     }
 
     private func goBack() {
@@ -501,9 +523,12 @@ struct SeatRootView: View {
     private var showsSearchToolbar: Bool { searchPage != nil && model.detail == nil }
     // The controls overlay the current picture. The sidebar can intentionally
     // keep the last opened film's palette when returning to the same banner.
-    private var currentToolbarStyle: ArtworkToolbarStyle? {
+    private func currentToolbarStyle(preview: HomeArtworkSnapshot?) -> ArtworkToolbarStyle? {
         if let detail = model.detail {
-            return detailToolbarStyle?.itemID == detail.id ? detailToolbarStyle : nil
+            if detailToolbarStyle?.itemID == detail.id { return detailToolbarStyle }
+            // A preference from the newly mounted detail arrives one layout
+            // later. Its first toolbar should already match the visible hero.
+            return preview.map { ArtworkToolbarStyle(itemID: detail.id, appearance: $0.homeAppearance) }
         }
         guard homeAtmosphereIsVisible, let artwork = validHomeArtwork(homeArtwork) else { return nil }
         return ArtworkToolbarStyle(itemID: artwork.itemID, appearance: artwork.homeAppearance)
@@ -795,6 +820,14 @@ struct SeatRootView: View {
             Spacer()
             Text("仅呈现你已连接服务器中的真实媒体").font(.system(size: 10)).foregroundStyle(SeatStyle.secondary).padding(.bottom, 30)
         }.padding(.horizontal, 64).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var detailHeroPreview: HomeArtworkSnapshot? {
+        guard model.page == "home", detailPresentation.openedFromHero,
+              let item = model.detail, let preview = validHomeArtwork(homeArtwork),
+              preview.itemID == item.id, let source = preview.original?.source,
+              item.artworkSources(for: .detailBackdrop).contains(source) else { return nil }
+        return preview
     }
 
     // This appearance belongs only to the mounted home. In particular it

@@ -145,11 +145,16 @@ struct DetailArtworkHost<Content: View>: View {
 
     private struct LoadedArtwork {
         let key: String
-        let image: NSImage?
+        let entry: PosterCache.Entry?
         let appearance: DetailArtworkAppearance
+        let scope: HomeArtworkScope?
+        let accessRevision: UUID
+        let itemID: String
+        var image: NSImage? { entry?.image }
     }
 
-    init(model: ApplicationModel, item: MediaItem, policyOverride: HomeAtmospherePolicy? = nil,
+    init(model: ApplicationModel, item: MediaItem, preview: HomeArtworkSnapshot? = nil,
+         policyOverride: HomeAtmospherePolicy? = nil,
          @ViewBuilder content: @escaping (DetailArtwork) -> Content) {
         self.model = model
         self.item = item
@@ -157,6 +162,25 @@ struct DetailArtworkHost<Content: View>: View {
         self.presentationScope = HomeArtworkScope(model: model, requiresLibrary: false)
         self.accessRevision = model.windowArtworkRevision
         self.content = content
+        // Seed only when this detail is mounted, before its first body pass.
+        // A late image from the hidden carousel must never change the detail.
+        if let preview, let original = preview.original, preview.homeAppearance.hasArtwork {
+            var appearance = preview.homeAppearance
+            appearance.blurredBackground = preview.blurredBackground
+            _landscape = State(initialValue: LoadedArtwork(key: preview.requestKey, entry: original,
+                appearance: appearance, scope: preview.scope,
+                accessRevision: preview.accessRevision, itemID: preview.itemID))
+        }
+    }
+
+    // The full metadata response can add or reorder fallback candidates.
+    // Keep a visible image only while its actual owner/type/index/tag survives.
+    private func currentBackdrop(for key: String?) -> LoadedArtwork? {
+        guard let key, let landscape, landscape.scope == presentationScope,
+              landscape.accessRevision == accessRevision, landscape.itemID == item.id else { return nil }
+        if landscape.key == key { return landscape }
+        guard let source = landscape.entry?.source, item.artworkSources(for: .detailBackdrop).contains(source) else { return nil }
+        return landscape
     }
 
     private var ownsPresentation: Bool {
@@ -189,7 +213,7 @@ struct DetailArtworkHost<Content: View>: View {
         let landscapeKey = policy.showsArtwork
             ? MediaPoster.requestKey(model: model, item: item, role: .detailBackdrop, requestWidth: landscapeWidth) : nil
         let portrait = poster?.key == posterKey ? poster : nil
-        let backdrop = landscape?.key == landscapeKey ? landscape : nil
+        let backdrop = currentBackdrop(for: landscapeKey)
         let hasBackdrop = backdrop?.appearance.hasArtwork == true
         let appearance = ((hasBackdrop ? backdrop?.appearance : portrait?.appearance) ?? .neutral).applying(policy)
         // Server wordmarks are validated for dark surfaces. Use the adaptive
@@ -211,7 +235,7 @@ struct DetailArtworkHost<Content: View>: View {
                 }
             }
             .task(id: posterKey) { await load(.poster, width: 600, key: posterKey) }
-            .task(id: landscapeKey) {
+            .task(id: landscapeKey.map { [$0, accessRevision.uuidString] }) {
                 if let landscapeKey { await load(.detailBackdrop, width: landscapeWidth, key: landscapeKey) }
             }
             .task(id: logoKey) {
@@ -221,17 +245,32 @@ struct DetailArtworkHost<Content: View>: View {
 
     @MainActor private func load(_ role: MediaArtworkRole, width: Int, key: String) async {
         guard ownsPresentation else { return }
-        var image: NSImage?
-        if !item.artworkSources(for: role).isEmpty, let connection = model.connection, let client = try? model.client(for: connection) {
-            image = await PosterCache.shared.load(key: key, item: item, client: client, role: role, requestWidth: width)
+        let sources = item.artworkSources(for: role)
+        // Never trade a visible Backdrop for a lower-priority Thumb just
+        // because the larger rendition is unavailable.
+        let visible = role == .detailBackdrop ? currentBackdrop(for: key)?.entry?.source : nil
+        var entry: PosterCache.Entry?
+        var denied = false
+        if !sources.isEmpty, let connection = model.connection, let client = try? model.client(for: connection) {
+            do {
+                entry = try await PosterCache.shared.requestEntry(key: key, sources: sources, client: client,
+                                                                  role: role, requestWidth: width, through: visible)
+            } catch MediaServerError.httpStatus(let status) where status == 401 || status == 403 {
+                denied = true
+            } catch { entry = nil }
         }
         guard !Task.isCancelled, ownsPresentation,
               MediaPoster.requestKey(model: model, item: item, role: role, requestWidth: width) == key else { return }
-        let appearance: DetailArtworkAppearance = role == .logo ? .neutral : .make(from: image, cinematic: role == .detailBackdrop)
-        let loaded = LoadedArtwork(key: key, image: image, appearance: appearance)
+        let appearance: DetailArtworkAppearance = role == .logo ? .neutral : .make(from: entry?.image, cinematic: role == .detailBackdrop)
+        let loaded = LoadedArtwork(key: key, entry: entry, appearance: appearance, scope: presentationScope,
+                                   accessRevision: accessRevision, itemID: item.id)
         switch role {
         case .poster: poster = loaded
-        case .detailBackdrop, .landscape: landscape = loaded
+        case .detailBackdrop, .landscape:
+            // A failed upgrade must not discard an already usable image.
+            if denied || appearance.hasArtwork || currentBackdrop(for: key)?.appearance.hasArtwork != true {
+                landscape = loaded
+            }
         case .logo: logo = loaded
         }
     }

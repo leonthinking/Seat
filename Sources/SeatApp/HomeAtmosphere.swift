@@ -52,6 +52,9 @@ struct HomeArtworkSnapshot: Equatable {
     let headingColor: SeatChromeRGB
     let sidebarField: HomeSidebarField?
     var selectionID: UUID?
+    // The mounted slide owns the full image. A remembered palette must
+    // never keep that bitmap alive past the slide and the bounded cache.
+    weak var original: PosterCache.Entry?
     var scope: HomeArtworkScope { imageID.scope }
     var itemID: String { imageID.itemID }
 

@@ -852,6 +852,169 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testRecommendationPressKeepsSharpArtworkThroughDelayedDetailAndUpgrade() async throws {
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+
+        for scenario in [Handoff.upgrade, .unavailable, .removed, .forbidden] {
+            try await checkRecommendationHandoff(scenario)
+        }
+    }
+
+    private enum Handoff: String { case upgrade, unavailable, removed, forbidden }
+
+    @MainActor
+    private func checkRecommendationHandoff(_ scenario: Handoff) async throws {
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        var preferences = model.applicationPreferences
+        preferences.autoRotateHomeRecommendations = false
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        let id = scenario.rawValue
+        // The removed case retains an unused fallback but withdraws the actual
+        // image. Matching the item or any overlapping candidate is unsafe.
+        var movie = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: true)
+        if scenario == .removed || scenario == .unavailable {
+            movie["ImageTags"] = ["Primary": "poster", "Thumb": "unused"]
+        }
+        var full = movie
+        if scenario == .removed { full.removeValue(forKey: "BackdropImageTags") }
+        // A thin red line on blue disappears in the blurred field and loses
+        // contrast in the 160px palette thumbnail. Only the hero preserves it.
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 360,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+        NSColor.blue.setFill()
+        NSRect(x: 0, y: 0, width: 640, height: 360).fill()
+        NSColor.red.setFill()
+        NSRect(x: 318, y: 220, width: 4, height: 100).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        fixture.server.configureArtwork(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
+                                        itemID: id, delay: 0)
+        fixture.server.configureArtwork(try solidArtwork(.white), itemID: id, delay: 0, type: .primary)
+        if scenario == .unavailable {
+            // A cold detail could use this Thumb, but it is a different image
+            // and should not displace a matching higher priority Backdrop.
+            fixture.server.configureArtwork(try solidArtwork(.green), itemID: id, delay: 0, type: .thumb)
+        }
+        let highResolution = try solidArtwork(.green)
+        let delivered = scenario == .removed ? nil : expectation(description: "2560 response delivered")
+        let metadata = DispatchQueue(label: "detail.readback"), image = DispatchQueue(label: "detail.upgrade")
+        metadata.suspend(); image.suspend()
+        var waitingForMetadata = true, waitingForImage = true
+        defer {
+            if waitingForMetadata { metadata.resume() }
+            if waitingForImage { image.resume() }
+        }
+        BrowseLayoutURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/Users/fixture-user/Items": return .init(body: ["Items": [movie], "TotalRecordCount": 1])
+            case "/Users/fixture-user/Items/" + id: return .init(body: full, deliveryQueue: metadata)
+            default:
+                var reply = fixture.server.reply(to: request)
+                if let url = request.url, url.path.hasPrefix("/Items/" + id + "/Images/Backdrop"),
+                   URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(
+                    URLQueryItem(name: "MaxWidth", value: "2560")) == true {
+                    reply.deliveryQueue = image
+                    switch scenario {
+                    case .unavailable: reply.status = 404
+                    case .forbidden: reply.status = 403
+                    case .upgrade, .removed: reply.status = 200
+                    }
+                    reply.imageData = reply.status == 200 ? highResolution : nil
+                    reply.didComplete = { delivered?.fulfill() }
+                }
+                return reply
+            }
+        }
+        let presentation = DetailPresentation()
+        var artwork: HomeArtworkSnapshot?
+        let host = makeHost(model: model, size: NSSize(width: 1220, height: 820), detailPresentation: presentation,
+                            artworkReport: { artwork = $0 }, animateCarousel: true)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        host.window.orderFront(nil)
+        model.refresh()
+        try await waitUntil("The banner must be visible before pressing it") { artwork?.itemID == id }
+        try await settleNavigationChange(view)
+        let input = try XCTUnwrap(heroInput(in: view))
+        let x = input.convert(input.bounds, to: view).midX
+        func marker() throws -> CGFloat {
+            view.layoutSubtreeIfNeeded()
+            let color = try sampleBackgroundColor(view, x: x, yFraction: 0.18)
+            return color.redComponent - color.greenComponent
+        }
+        func press() throws {
+            let cover = try XCTUnwrap(nodes(in: view).first { name($0) == "查看推荐 色彩验收 详情" })
+            XCTAssertTrue((cover as AnyObject).accessibilityPerformPress?() == true)
+        }
+        XCTAssertGreaterThan(try marker(), 0.90, "Sharp source marker on home")
+        try press()
+        try await waitUntil("Detail loads independently of both delayed responses") {
+            model.detail?.id == id && fixture.server.artworkRequestCount(.backdrop, itemID: id) == 2
+        }
+        XCTAssertTrue(model.detailLoading)
+        XCTAssertEqual(presentation.motion.scale, 1)
+        XCTAssertEqual(presentation.motion.offset, .zero, "Do not move an already aligned hero")
+        XCTAssertGreaterThan(try marker(), 0.80, "First layout after pressing the banner")
+        try await Task.sleep(for: .milliseconds(70))
+        XCTAssertGreaterThan(try marker(), 0.80, "The two layers must not fade out together")
+        try await waitUntil("The transition must finish even before metadata") { !presentation.isTransitioning }
+        try await settle(view)
+        XCTAssertEqual(model.windowPalette?.source, .detail)
+        XCTAssertEqual(model.windowPalette?.itemID, id)
+        XCTAssertGreaterThan(try marker(), 0.90, "Neither the poster nor a blurred palette may replace the image")
+        metadata.resume(); waitingForMetadata = false
+        try await waitUntil("Only the high resolution image is still pending") { !model.detailLoading }
+        try await settle(view)
+        if scenario == .removed {
+            XCTAssertNil(model.detail?.artworkSources(for: .detailBackdrop).first { $0.type == .backdrop })
+            XCTAssertLessThan(abs(try marker()), 0.1, "Readback removed the actual banner source")
+        } else {
+            XCTAssertGreaterThan(try marker(), 0.90, "Metadata readback must preserve the image")
+        }
+        image.resume(); waitingForImage = false
+        if let delivered { await fulfillment(of: [delivered], timeout: 5) }
+        try await settleNavigationChange(view)
+        switch scenario {
+        case .upgrade:
+            XCTAssertLessThan(try marker(), -0.90, "The 2560 response must replace the original")
+            let back = try XCTUnwrap(nodes(in: view).first { name($0) == "后退" })
+            XCTAssertTrue((back as AnyObject).accessibilityPerformPress?() == true)
+            try await waitUntil("Back returns to the same recommendation") { model.detail == nil && artwork?.itemID == id }
+            XCTAssertEqual(presentation.motion.scale, 1)
+            XCTAssertEqual(presentation.motion.offset, .zero)
+            try await settleNavigationChange(view)
+            XCTAssertGreaterThan(try marker(), 0.90, "The original banner must be restored before reopening")
+            try press()
+            try await waitUntil("Reopen from memory") { model.detail?.id == id && !model.detailLoading }
+            try await settleNavigationChange(view)
+            XCTAssertLessThan(try marker(), -0.90)
+        case .unavailable:
+            XCTAssertGreaterThan(try marker(), 0.90, "A failed upgrade must leave the valid original intact")
+            XCTAssertEqual(fixture.server.artworkRequestCount(.thumb, itemID: id), 0)
+            XCTAssertEqual(model.windowPalette?.source, .detail)
+            XCTAssertEqual(model.windowPalette?.itemID, id)
+            model.libraries = []
+            try await settleNavigationChange(view)
+            XCTAssertNil(model.detail)
+            XCTAssertLessThan(abs(try marker()), 0.1, "Loss of library access must clear the image")
+        case .removed:
+            XCTAssertLessThan(abs(try marker()), 0.1, "Late high resolution data must not resurrect a removed image")
+        case .forbidden:
+            XCTAssertLessThan(abs(try marker()), 0.1, "Access denied must revoke the preview instead of leaving it on screen")
+        }
+        XCTAssertEqual(fixture.server.artworkRequestCount(.backdrop, itemID: id), 2)
+        XCTAssertEqual(fixture.server.unexpectedPaths, [])
+    }
+
+    @MainActor
     func testDetailProtectsCopyLocallyWithoutDarkeningTheWholeArtwork() async throws {
         for light in [true, false] {
             let fixture = makeAPIFixture()

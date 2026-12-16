@@ -351,13 +351,60 @@ final class MediaArtworkCacheTests: XCTestCase {
                     ? ["BackdropImageTags": ["", "broken", "good", "unused"], "ImageTags": ["Thumb": "unused-thumb"]]
                     : ["ParentBackdropItemId": "parent", "ParentBackdropImageTags": ["", "broken", "good", "unused"],
                        "ParentThumbItemId": "parent", "ParentThumbImageTag": "unused-thumb"]
-                let image = await PosterCache().load(key: "later-backdrop", item: try media(values), client: fixture.client, role: .landscape)
+                let cache = PosterCache()
+                let item = try media(values)
+                let image = await cache.load(key: "later-backdrop", item: item, client: fixture.client, role: .landscape)
                 XCTAssertEqual(try XCTUnwrap(image).size, NSSize(width: 400, height: 225), "\(owner) / \(failure)")
+                let hit = await cache.loadEntry(key: "later-backdrop", sources: item.artworkSources(for: .landscape),
+                                                client: fixture.client, role: .landscape, requestWidth: 600)
+                XCTAssertTrue(hit?.image === image)
+                XCTAssertEqual(hit?.source, MediaArtworkSource(itemID: owner, type: .backdrop, tag: "good", index: 2),
+                               "The detail preview must validate the decoded source even after a cache hit")
                 XCTAssertEqual(recorder.values.map { $0.url!.path }, [
                     "/emby/Items/\(owner)/Images/Backdrop/1", "/emby/Items/\(owner)/Images/Backdrop/2"
                 ], "The next declared backdrop must be tried before changing image type; stop after success")
             }
         }
+    }
+
+    func testDetailUpgradeSharesThePreferredImageButIgnoresCachedLowerPriorityFallbacks() async throws {
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let wide = try png(width: 400, height: 225)
+        let recorder = CacheRequests()
+        let item = try media(["BackdropImageTags": ["wide"], "ImageTags": ["Thumb": "thumbnail"]])
+        let sources = item.artworkSources(for: .detailBackdrop)
+        let preferred = try XCTUnwrap(sources.first)
+        let cache = PosterCache()
+        func fetch(_ key: String, fromBanner: Bool) async throws -> PosterCache.Entry? {
+            try await cache.requestEntry(key: key, sources: sources, client: fixture.client,
+                                         role: .detailBackdrop, requestWidth: 2560, through: fromBanner ? preferred : nil)
+        }
+        ArtworkCacheURLProtocol.handler = { request in recorder.append(request); return (200, wide) }
+        for bannerFirst in [true, false] {
+            let key = "first-\(bannerFirst)"
+            let first = try await fetch(key, fromBanner: bannerFirst)
+            let second = try await fetch(key, fromBanner: !bannerFirst)
+            XCTAssertEqual(first?.source, preferred)
+            XCTAssertTrue(first === second)
+        }
+        XCTAssertEqual(recorder.values.count, 2, "Reopening from a different route must reuse the 2560 Backdrop")
+
+        ArtworkCacheURLProtocol.handler = { request in
+            recorder.append(request)
+            return request.url!.path.hasSuffix("/Thumb") ? (200, wide) : (404, Data())
+        }
+        let thumb = try await fetch("fallback", fromBanner: false)
+        XCTAssertEqual(thumb?.source.type, .thumb)
+        let unavailable = try await fetch("fallback", fromBanner: true)
+        XCTAssertNil(unavailable, "Do not downgrade the banner to a different cached image")
+        XCTAssertEqual(recorder.values.count, 5, "Retry only the Backdrop, not the lower priority Thumb")
+        ArtworkCacheURLProtocol.handler = { request in recorder.append(request); return (200, wide) }
+        let recovered = try await fetch("fallback", fromBanner: true)
+        let ordinary = try await fetch("fallback", fromBanner: false)
+        XCTAssertEqual(recovered?.source, preferred)
+        XCTAssertTrue(ordinary === recovered)
+        XCTAssertEqual(recorder.values.count, 6)
     }
 
     func testAuthorizationFailureStopsFallbackAndIdentitySeparatesCachedImages() async throws {

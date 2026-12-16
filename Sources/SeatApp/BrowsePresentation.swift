@@ -68,13 +68,14 @@ struct PlaybackVersionSelection {
 
 extension View {
     /// Hiding a browse route must not destroy its NSScrollView or expose hidden controls.
-    func browseVisibility(_ visible: Bool) -> some View {
-        modifier(BrowseVisibility(visible: visible))
+    func browseVisibility(_ visible: Bool, keepOpaque: Bool = false) -> some View {
+        modifier(BrowseVisibility(visible: visible, keepOpaque: keepOpaque))
     }
 }
 
 private struct BrowseVisibility: ViewModifier {
     let visible: Bool
+    let keepOpaque: Bool
     @State private var hiddenWidth: CGFloat?
 
     func body(content: Content) -> some View {
@@ -89,7 +90,13 @@ private struct BrowseVisibility: ViewModifier {
                     }
                 }
             }
-            .opacity(visible ? 1 : 0)
+            // With the detail fading in above this same picture, fading the
+            // base too would expose the darker window between the two layers.
+            .transaction { transaction in
+                if keepOpaque { transaction.animation = nil }
+            } body: { view in
+                view.opacity(visible || keepOpaque ? 1 : 0)
+            }
             .shelfRefreshRegionsVisible(visible)
             .allowsHitTesting(visible)
             // AppKit can expose an embedded scroll view's children even when

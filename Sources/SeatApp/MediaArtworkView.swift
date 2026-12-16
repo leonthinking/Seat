@@ -22,7 +22,17 @@ actor PosterRequestGate {
 @MainActor
 final class PosterCache {
     static let shared = PosterCache()
-    private let cache = NSCache<NSString, NSImage>()
+    // The server may have fallen back to a later candidate. Keep the
+    // identity of the pixels that actually decoded, including on cache hits.
+    final class Entry {
+        let image: NSImage
+        let source: MediaArtworkSource
+        init(image: NSImage, source: MediaArtworkSource) {
+            self.image = image
+            self.source = source
+        }
+    }
+    private let cache = NSCache<NSString, Entry>()
     private var connectionGenerations: [String: UUID] = [:]
     private let gate: PosterRequestGate
     init(gate: PosterRequestGate = .shared) {
@@ -44,8 +54,27 @@ final class PosterCache {
 
     func load(key: String, sources: [MediaArtworkSource], client: MediaServerClient,
               role: MediaArtworkRole, requestWidth: Int) async -> NSImage? {
+        await loadEntry(key: key, sources: sources, client: client, role: role, requestWidth: requestWidth)?.image
+    }
+
+    func loadEntry(key: String, sources: [MediaArtworkSource], client: MediaServerClient,
+                   role: MediaArtworkRole, requestWidth: Int) async -> Entry? {
+        try? await requestEntry(key: key, sources: sources, client: client, role: role, requestWidth: requestWidth)
+    }
+
+    // Detail distinguishes an unavailable upgrade from an explicit access
+    // denial, which must clear even a previously successful preview.
+    func requestEntry(key: String, sources: [MediaArtworkSource], client: MediaServerClient,
+                      role: MediaArtworkRole, requestWidth: Int, through lastSource: MediaArtworkSource? = nil) async throws -> Entry? {
         let width = role.boundedWidth(requestWidth)
         guard !sources.isEmpty, !Task.isCancelled else { return nil }
+        // The preview limits acceptable fallbacks, not cache identity. A
+        // successful upgrade must remain reusable by an ordinary detail.
+        var allowed = sources[...]
+        if let lastSource {
+            guard let index = sources.firstIndex(of: lastSource) else { return nil }
+            allowed = sources[...index]
+        }
         let connection = client.connection
         let connectionID = connection.id.uuidString
         let generation = connectionGenerations[connectionID]
@@ -53,20 +82,26 @@ final class PosterCache {
         let cacheKey = String(reflecting: [key, connectionID, connection.serverID, connection.userID,
             connection.baseURL.absoluteString, role.rawValue, String(width),
             String(reflecting: sources.map(\.cacheComponents))]) as NSString
-        if let found = cache.object(forKey: cacheKey) { return found }
+        if let found = cache.object(forKey: cacheKey), allowed.contains(found.source) { return found }
         await gate.acquire()
-        let image = await loadAcquired(sources: sources, client: client, role: role, width: width,
-                                       connectionID: connectionID, generation: generation)
+        let entry: Entry?
+        do {
+            entry = try await loadAcquired(sources: allowed, client: client, role: role, width: width,
+                                           connectionID: connectionID, generation: generation)
+        } catch {
+            await gate.release()
+            throw error
+        }
         await gate.release()
-        guard !Task.isCancelled, connectionGenerations[connectionID] == generation, let image else { return nil }
-        let cost = Int(image.size.width * image.size.height * 4)
-        cache.setObject(image, forKey: cacheKey, cost: cost)
-        return image
+        guard !Task.isCancelled, connectionGenerations[connectionID] == generation, let entry else { return nil }
+        let cost = Int(entry.image.size.width * entry.image.size.height * 4)
+        cache.setObject(entry, forKey: cacheKey, cost: cost)
+        return entry
     }
 
-    private func loadAcquired(sources: [MediaArtworkSource], client: MediaServerClient,
+    private func loadAcquired(sources: ArraySlice<MediaArtworkSource>, client: MediaServerClient,
                               role: MediaArtworkRole, width: Int,
-                              connectionID: String, generation: UUID?) async -> NSImage? {
+                              connectionID: String, generation: UUID?) async throws -> Entry? {
         for artwork in sources {
             // Revocation and cancellation also gate each fallback request.
             guard !Task.isCancelled, connectionGenerations[connectionID] == generation else { return nil }
@@ -76,26 +111,38 @@ final class PosterCache {
                 data = loaded
             } catch MediaServerError.httpStatus(let status) where status == 404 || status == 410 {
                 continue
+            } catch MediaServerError.httpStatus(let status) where status == 401 || status == 403 {
+                throw MediaServerError.httpStatus(status)
             } catch { return nil }
             guard !Task.isCancelled, connectionGenerations[connectionID] == generation else { return nil }
-            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceThumbnailMaxPixelSize: width,
-                    kCGImageSourceCreateThumbnailWithTransform: true
-                  ] as CFDictionary) else { continue }
-            // Some compatible servers mislabel images. Never crop an actual portrait
-            // into a landscape slot merely because its metadata said Backdrop/Thumb.
-            if role.isLandscape && Double(thumbnail.width) / Double(thumbnail.height) < 1.33 { continue }
-            if role == .logo && !Self.logoIsReadableOnDarkSurface(thumbnail) { continue }
-            return NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
+            guard let thumbnail = await Self.decode(data, width: width, role: role) else { continue }
+            guard !Task.isCancelled, connectionGenerations[connectionID] == generation else { return nil }
+            let image = NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
+            return Entry(image: image, source: artwork)
         }
         return nil
     }
 
+    // Keep the request gate held during ImageIO work. Decode on the generic
+    // executor rather than deferring decompression to the first UI frame.
+    nonisolated private static func decode(_ data: Data, width: Int, role: MediaArtworkRole) async -> CGImage? {
+        guard !Task.isCancelled,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: width,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { return nil }
+        // Compatible servers can mislabel portrait images as Backdrop/Thumb.
+        if role.isLandscape && Double(thumbnail.width) / Double(thumbnail.height) < 1.33 { return nil }
+        if role == .logo && !logoIsReadableOnDarkSurface(thumbnail) { return nil }
+        return thumbnail
+    }
+
     // A dark wordmark on the dark footer can disappear just as completely as an
     // empty PNG. Check a small, fixed-size sample before replacing the real title.
-    private static func logoIsReadableOnDarkSurface(_ image: CGImage) -> Bool {
+    nonisolated private static func logoIsReadableOnDarkSurface(_ image: CGImage) -> Bool {
         let width = 80, height = 40
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -136,7 +183,7 @@ struct MediaPoster: View {
     // Preloaded and departing carousel slides keep the same request identity,
     // but only the currently displayed slide may tint the surrounding window.
     var contributesHomeArtwork = true
-    @State private var image: NSImage?
+    @State private var entry: PosterCache.Entry?
     @State private var loadedKey: String?
     @State private var homeArtwork: HomeArtworkSnapshot?
     @MainActor static func requestKey(model: ApplicationModel, item: MediaItem, role: MediaArtworkRole,
@@ -170,27 +217,28 @@ struct MediaPoster: View {
     var body: some View {
         let request = loadID
         let mayLoad = !reportsHomeArtwork || request.homeAccess != nil
-        MediaPosterContent(image: mayLoad && loadedKey == request.key ? image : nil,
+        MediaPosterContent(image: mayLoad && loadedKey == request.key ? entry?.image : nil,
                            pending: mayLoad && loadedKey != request.key && model.connection != nil && !item.artworkSources(for: role).isEmpty,
                            item: item, role: role, landscapeContentMode: landscapeContentMode,
                            showsPlaceholder: showsPlaceholder, heroCanvasHeight: heroCanvasHeight)
         .task(id: request) {
             guard !Task.isCancelled, request == loadID else { return }
-            if loadedKey != request.key || !mayLoad { image = nil; loadedKey = nil }
+            if loadedKey != request.key || !mayLoad { entry = nil; loadedKey = nil }
             homeArtwork = nil
             let requestScope = HomeArtworkScope(model: model)
             guard mayLoad, !item.artworkSources(for: role).isEmpty, let connection = model.connection,
                   let client = try? model.client(for: connection) else { loadedKey = request.key; return }
-            if image == nil {
-                let loaded = await PosterCache.shared.load(key: request.key, item: item, client: client,
-                                                           role: role, requestWidth: requestWidth)
+            if entry == nil {
+                let loaded = await PosterCache.shared.loadEntry(key: request.key, sources: item.artworkSources(for: role),
+                                                                client: client, role: role, requestWidth: requestWidth)
                 guard !Task.isCancelled, request == loadID else { return }
-                image = loaded
+                entry = loaded
             }
             loadedKey = request.key
             if let access = request.homeAccess, role == .landscape {
                 homeArtwork = HomeArtworkSnapshot.make(scope: requestScope, itemID: item.id, requestKey: request.key,
-                                                       loadedKey: request.key, image: image, accessRevision: access)
+                                                       loadedKey: request.key, image: entry?.image, accessRevision: access)
+                homeArtwork?.original = entry
             }
         }
         .preference(key: HomeArtworkPreferenceKey.self, value: reportedHomeArtwork)
