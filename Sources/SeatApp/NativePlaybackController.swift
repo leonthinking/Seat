@@ -184,7 +184,12 @@ final class NativePlaybackController: ObservableObject {
     @Published private(set) var playbackControlMessage: String?
     @Published var autoPlayNextEpisode = true
     @Published var nextEpisodeMessage: String?
-    @Published var episodeSequence: EpisodeSequence?
+    // A controller owns a single episode. Recompute adjacency and the season
+    // lookup only when its sequence changes, never on playback clock ticks.
+    @Published var episodeSequence: EpisodeSequence? {
+        didSet { episodeNavigation = .init(for: item, in: episodeSequence) }
+    }
+    private(set) var episodeNavigation: EpisodeNavigationPresentation
     @Published private(set) var switchingEpisode = false
     @Published var episodeRecoveryChoice: EpisodeRecoveryChoice?
     @Published private(set) var seriesSkipSettings = SeriesSkipSettings()
@@ -194,7 +199,8 @@ final class NativePlaybackController: ObservableObject {
     private var outroAdvanceGate = PlaybackStartGate()
     private var outroSkipTask: Task<Void, Never>?
     private let compatibilitySeek: (AVPlayer, Double) async -> Bool
-    var canConfigureSeriesSkip: Bool { seriesSkipAccess != nil && !preparing && !stopping && !switchingEpisode }
+    var supportsSeriesSkip: Bool { seriesSkipAccess != nil }
+    var canConfigureSeriesSkip: Bool { supportsSeriesSkip && !preparing && !stopping && !switchingEpisode }
     var onSelectEpisode: ((String, Bool) -> Void)?
     var onChooseEpisodeRecovery: ((Bool) -> Void)?
     var onCancelEpisodeRecovery: (() -> Void)?
@@ -247,6 +253,9 @@ final class NativePlaybackController: ObservableObject {
     private let client: MediaServerClient
     private let save: (Int64, Bool) -> Bool
     private var plan: PlaybackPlan?
+    // Requested versions can be absent or obsolete. Only a negotiated version or
+    // the identity restored for a loaded file describes the source being played.
+    var playingMediaSourceID: String? { plan?.mediaSourceID ?? filmPreferences?.identity.mediaSourceID }
     private var playbackRelay: PinnedPlaybackRelay?
     private var reportPump: PlaybackReportPump?
     private var observer: Any?
@@ -277,6 +286,7 @@ final class NativePlaybackController: ObservableObject {
              await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
          }, save: @escaping (Int64, Bool) -> Bool) {
         self.item = item; self.connection = connection; self.client = client; self.save = save
+        self.episodeNavigation = .init(for: item, in: nil)
         self.requestedMediaSourceID = mediaSourceID
         let preferences = applicationPreferences.normalized
         self.playbackDefaults = preferences
@@ -1319,7 +1329,7 @@ struct PlaybackContent: View {
             }
             if !interaction.controlsAtTop { Spacer(minLength: 0) }
             if controller.localEngine != nil {
-                LocalPlaybackControls(controller: controller, interaction: interaction)
+                LocalPlaybackControls(controller: controller, interaction: interaction, availableWidth: width)
                     .padding(.top, interaction.controlsAtTop ? 6 : 0)
                     .onHover { interaction.setControlsHovered($0) }
                     .modifier(PlaybackOverlayVisibility(visible: interaction.controlsVisible))
@@ -1337,14 +1347,15 @@ struct PlaybackEpisodeHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ViewThatFits(in: .horizontal) {
-                episodeOptions.padding(10)
+                episodeOptions.fixedSize(horizontal: true, vertical: false).padding(10)
                 Button { showOptions.toggle() } label: {
                     Image(systemName: "rectangle.stack")
                         .frame(width: 32, height: 28).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).accessibilityLabel("分集控制").help("分集控制")
                 .popover(isPresented: $showOptions, arrowEdge: .top) {
-                    episodeOptions.padding(14).frame(width: 420).preferredColorScheme(.dark)
+                    episodeOptions.padding(14).frame(width: 530).preferredColorScheme(.dark)
+                        .background(SeatChrome.raised)
                 }
                 .onChange(of: controller.episodeRecoveryChoice != nil, initial: true) { _, needsChoice in
                     if needsChoice { showOptions = true }

@@ -21,16 +21,18 @@ struct PendingUserState: Codable {
     let userID: String
     let itemID: String
     let itemType: String
+    let seriesID: String?
     let action: MediaUserStateAction
     let affectedIDs: Set<String>
 
     init(id: UUID = UUID(), connectionID: UUID, serverID: String, userID: String, itemID: String,
-         itemType: String, action: MediaUserStateAction, affectedIDs: Set<String>) {
+         itemType: String, seriesID: String? = nil, action: MediaUserStateAction, affectedIDs: Set<String>) {
         self.id = id; self.connectionID = connectionID; self.serverID = serverID; self.userID = userID
-        self.itemID = itemID; self.itemType = itemType; self.action = action; self.affectedIDs = affectedIDs
+        self.itemID = itemID; self.itemType = itemType; self.seriesID = seriesID
+        self.action = action; self.affectedIDs = affectedIDs
     }
 
-    private enum CodingKeys: String, CodingKey { case id, connectionID, serverID, userID, itemID, itemType, action, affectedIDs }
+    private enum CodingKeys: String, CodingKey { case id, connectionID, serverID, userID, itemID, itemType, seriesID, action, affectedIDs }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         // Older records gain an identity once loaded; subsequent saves retain it.
@@ -41,6 +43,7 @@ struct PendingUserState: Codable {
         userID = try values.decode(String.self, forKey: .userID)
         itemID = try values.decode(String.self, forKey: .itemID)
         itemType = try values.decode(String.self, forKey: .itemType)
+        seriesID = try values.decodeIfPresent(String.self, forKey: .seriesID)
         action = try values.decode(MediaUserStateAction.self, forKey: .action)
         affectedIDs = try values.decode(Set<String>.self, forKey: .affectedIDs)
     }

@@ -58,6 +58,96 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testDetailVersionChoiceIsNextToPlayAndTechnicalFieldsOpenAfterCredits() async throws {
+        let app = NSApplication.shared
+        let ax = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let prior = app.accessibilityAttributeValue(ax) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: ax)
+        defer { app.accessibilitySetValue(prior, forAttribute: ax) }
+        let model = try makeFixture()
+        let memory = BrowseScrollMemory()
+        let movie = try JSONDecoder().decode(MediaItem.self, from: Data(#"""
+            {"Id":"versioned","Name":"两种剪辑","Type":"Movie","PremiereDate":"2020-01-05T00:00:00Z",
+             "UserData":{"PlaybackPositionTicks":900000000,"Played":false},"People":[{"Name":"林海","Type":"Actor"}],
+             "MediaSources":[{"Id":"cut-a","Name":"院线版","Size":123456789,
+                              "MediaStreams":[{"Type":"Video","Width":1920,"Height":1080,"Codec":"h264"}]},
+                             {"Id":"cut-b","Name":"导演剪辑版"}]}
+            """#.utf8))
+        model.detail = movie
+        let scope = "\(try XCTUnwrap(model.connection).id.uuidString)|\(movie.id)"
+        var frames: [String: CGRect] = [:]
+        let host = makeHost(model: model, size: NSSize(width: 930, height: 650),
+                            memory: memory, sidebarReport: { frames = $0 })
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.orderFront(nil)
+        let view = host.controller.view
+        try await settleNavigationChange(view)
+        let play = try XCTUnwrap(frames["detail-primary-play"])
+        let choice = try XCTUnwrap(frames["detail-version-menu"])
+        XCTAssertLessThanOrEqual(choice.maxY, play.minY)
+        XCTAssertLessThan(play.minY - choice.maxY, 18)
+        XCTAssertEqual(choice.height, 34, accuracy: 1)
+        XCTAssertGreaterThan(choice.width, 110, "Leave room for the title and the dropdown indicator")
+        XCTAssertLessThan(choice.width, 210, "The version prompt must hug its contents")
+        let longName = "版本 2 · " + String(repeating: "导演剪辑版", count: 12) + " · 3840 × 2160"
+        let longLabel = NSHostingController(rootView: DetailVersionMenuLabel(title: longName))
+        let longSize = longLabel.sizeThatFits(in: CGSize(width: 900, height: 80))
+        XCTAssertGreaterThan(longSize.width, choice.width)
+        XCTAssertLessThanOrEqual(longSize.width, 321)
+        XCTAssertEqual(longSize.height, choice.height, accuracy: 1)
+        let menus = nodes(in: view).filter { node in
+            guard node.responds(to: NSSelectorFromString("accessibilityIdentifier")),
+                  node.value(forKey: "accessibilityIdentifier") as? String == "detail-version-menu",
+                  node.responds(to: NSSelectorFromString("accessibilityRole")),
+                  let role = node.value(forKey: "accessibilityRole") as? String else { return false }
+            return role == "AXMenuButton" || role == "AXPopUpButton"
+        }
+        XCTAssertEqual(Set(menus.map(ObjectIdentifier.init)).count, 1)
+        let spoken = menus.flatMap { node in
+            ["accessibilityLabel", "accessibilityTitle", "accessibilityDescription", "accessibilityValue"].compactMap { key -> String? in
+                guard node.responds(to: NSSelectorFromString(key)) else { return nil }
+                let raw = node.value(forKey: key)
+                return (raw as? NSAttributedString)?.string ?? raw as? String
+            }
+        }.joined(separator: " ")
+        XCTAssertTrue(spoken.contains("播放版本"), spoken)
+        XCTAssertFalse(spoken.localizedCaseInsensitiveContains("film strip"), spoken)
+        XCTAssertFalse(spoken.localizedCaseInsensitiveContains("chevron"), spoken)
+        XCTAssertFalse(memory.resourcesExpanded(for: scope))
+        XCTAssertNil(frames["detail-technical-information"])
+        func restart(in view: NSView) -> NSPopUpButton? {
+            if let popup = view as? NSPopUpButton, popup.toolTip == "更多播放操作" { return popup }
+            return view.subviews.lazy.compactMap { restart(in: $0) }.first
+        }
+        XCTAssertFalse(try XCTUnwrap(restart(in: view)).isEnabled, "From-beginning must also wait for a version")
+        var unsupported = movie.mediaSources[1]
+        unsupported.requiresOpening = true
+        model.detail?.mediaSources = [unsupported]
+        try await settle(view)
+        XCTAssertFalse(try XCTUnwrap(restart(in: view)).isEnabled)
+        XCTAssertNil(frames["detail-version-menu"], "No choice can be made until the unsupported source is refreshed")
+        unsupported.requiresOpening = false
+        unsupported.id = "bad cut"
+        model.detail?.mediaSources = [movie.mediaSources[0], unsupported]
+        try await settle(view)
+        XCTAssertFalse(try XCTUnwrap(restart(in: view)).isEnabled)
+        XCTAssertNotNil(frames["detail-version-menu"], "A valid cut in a mixed list remains available by explicit choice")
+        model.detail?.mediaSources = Array(movie.mediaSources.prefix(1))
+        try await settle(view)
+        XCTAssertNil(frames["detail-version-menu"], "One valid version requires no extra step")
+        XCTAssertTrue(try XCTUnwrap(restart(in: view)).isEnabled)
+        XCTAssertNil(frames["detail-technical-information"])
+        memory.setResourcesExpanded(true, for: scope)
+        try await settle(view)
+        let credits = try XCTUnwrap(frames["detail-credits"])
+        let technical = try XCTUnwrap(frames["detail-technical-information"])
+        XCTAssertGreaterThan(technical.minY, credits.maxY)
+        XCTAssertGreaterThan(technical.height, 100)
+        assertVerticalScrollDocumentsFit(view, route: "version detail")
+        await model.shutdown()
+    }
+
+    @MainActor
     func testSeriesActionsStillNameTheWholeShowDuringAnEpisodePreview() async throws {
         let app = NSApplication.shared
         let ax = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
@@ -75,7 +165,8 @@ final class BrowseViewLayoutTests: XCTestCase {
         model.selectSeason("season-2")
         let episode = try XCTUnwrap(model.episodes.dropFirst(2).first)
         model.preview(episode)
-        let host = makeHost(model: model, size: NSSize(width: 930, height: 650))
+        var frames: [String: CGRect] = [:]
+        let host = makeHost(model: model, size: NSSize(width: 930, height: 650), sidebarReport: { frames = $0 })
         defer { host.window.contentViewController = nil; host.window.close() }
         host.window.orderFront(nil)
         let view = host.controller.view
@@ -84,6 +175,15 @@ final class BrowseViewLayoutTests: XCTestCase {
         }
         try await settleNavigationChange(view)
         XCTAssertEqual(model.seriesPlaybackCandidate?.id, episode.id)
+        let seriesTarget = try XCTUnwrap(model.seriesResumeCandidate)
+        XCTAssertEqual(seriesTarget.parentIndexNumber, 1)
+        XCTAssertNotEqual(seriesTarget.id, episode.id)
+        XCTAssertTrue(actionNames().contains("整剧播放，\(BrowsePresentation.playbackTitle(seriesTarget))，\(seriesTarget.name)"))
+        let seriesButton = try XCTUnwrap(frames["detail-primary-play"])
+        let preview = try XCTUnwrap(frames["series-episode-preview"])
+        let previewButton = try XCTUnwrap(frames["series-preview-play"])
+        XCTAssertGreaterThan(preview.minY, seriesButton.maxY)
+        XCTAssertTrue(preview.contains(previewButton))
         XCTAssertEqual(actionNames().filter { $0 == "收藏整剧" }.count, 1)
         XCTAssertEqual(actionNames().filter { $0 == "标记整剧已看" }.count, 1)
         model.detail?.userData = MediaUserData(played: true, isFavorite: true)
@@ -92,6 +192,11 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertTrue(actionNames().contains("取消整剧收藏"))
         XCTAssertTrue(actionNames().contains("标记整剧未看"))
         assertVerticalScrollDocumentsFit(view, route: "series action labels")
+        model.selectSeason("season-1")
+        try await settle(view)
+        XCTAssertNil(frames["series-episode-preview"])
+        XCTAssertNil(frames["series-preview-play"])
+        XCTAssertEqual(model.seriesResumeCandidate?.id, seriesTarget.id)
         model.showDetail(episode)
         try await waitUntil("Open the episode's own detail") { !model.detailLoading && model.detail?.id == episode.id }
         try await settleNavigationChange(view)
@@ -393,12 +498,19 @@ final class BrowseViewLayoutTests: XCTestCase {
                 XCTAssertGreaterThan(try renderedContrast(expanded, in: text, viewSize: size, darkGlyphs: darkInk), 4.5,
                                      "\(key) title must stay legible over \(color) artwork")
             }
-            for key in ["sidebar-toggle", "toolbar-search"] {
+            for key in ["sidebar-toggle", "toolbar-refresh", "toolbar-search"] {
                 let control = try XCTUnwrap(sidebarFrames[key])
                 let region = control.insetBy(dx: 9, dy: 8)
-                XCTAssertGreaterThan(try renderedContrast(expanded, in: region, viewSize: size,
-                                                          darkGlyphs: key == "sidebar-toggle" && darkInk), 4.5,
+                XCTAssertGreaterThan(try renderedContrast(expanded, in: region, viewSize: size, darkGlyphs: darkInk), 4.5,
                                      "\(key) must stay legible over \(color) artwork")
+            }
+            if color == .white {
+                for key in ["toolbar-library", "toolbar-refresh", "toolbar-search"] {
+                    let control = try XCTUnwrap(sidebarFrames[key])
+                    let fill = try renderedColor(expanded, at: CGPoint(x: control.midX, y: control.minY + 6), viewSize: size)
+                    XCTAssertGreaterThan(fill.brightnessComponent, 0.65,
+                                         "The system surface must not sit on a dark shadow over bright artwork")
+                }
             }
             var collapsed = model.applicationPreferences
             collapsed.sidebarCollapsed = true
@@ -406,7 +518,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             try await settleNavigationChange(host.controller.view)
             let source = try XCTUnwrap(sidebarFrames["toolbar-source"])
             let sourceTitle = CGRect(x: source.minX + 14, y: source.midY - 8, width: min(75, source.width - 28), height: 16)
-            XCTAssertGreaterThan(try renderedContrast(try snapshot(), in: sourceTitle, viewSize: size), 4.5,
+            XCTAssertGreaterThan(try renderedContrast(try snapshot(), in: sourceTitle, viewSize: size, darkGlyphs: darkInk), 4.5,
                                  "The current server name must stay legible over \(color) artwork")
             collapsed.sidebarCollapsed = false
             XCTAssertTrue(model.updateApplicationPreferences(collapsed))
@@ -1729,7 +1841,10 @@ final class BrowseViewLayoutTests: XCTestCase {
         }
         var frames: [String: CGRect] = [:], regions: [ShelfRefreshRegion] = []
         var scrolledDetail: String?
-        let host = makeHost(model: model, size: NSSize(width: 1000, height: 600),
+        // Sample the real stream card over the artwork after opening this film's technical information.
+        let memory = BrowseScrollMemory()
+        memory.setResourcesExpanded(true, for: "\(try XCTUnwrap(model.connection).id.uuidString)|\(item.id)")
+        let host = makeHost(model: model, size: NSSize(width: 1000, height: 680), memory: memory,
                             sidebarReport: { frames = $0 }, shelfReport: { regions = $0 },
                             scrolledDetailReport: { scrolledDetail = $0 })
         defer { host.window.contentViewController = nil; host.window.close() }
@@ -1748,7 +1863,10 @@ final class BrowseViewLayoutTests: XCTestCase {
         let bottom = try XCTUnwrap(scroll.documentView).bounds.height - scroll.contentView.bounds.height
         XCTAssertGreaterThan(bottom, 80, "The sample must let the top poster scroll out of the viewport")
         let upstairs = try detailEdgeColors(view, pane: pane, y: 100)
-        let downstairs = try detailEdgeColors(view, pane: pane, y: pane.height - 75)
+        let hero = try XCTUnwrap(frames["detail-cinematic-hero"])
+        let backgroundY = pane.maxY - 75
+        XCTAssertGreaterThan(backgroundY, hero.maxY, "Sample the fixed backdrop below the scrolling text gradient")
+        let downstairs = try detailEdgeColors(view, pane: pane, y: backgroundY)
         assertDetailHasBothHues(upstairs)
         assertDetailHasBothHues(downstairs)
         let title = try XCTUnwrap(frames["toolbar-title"])
@@ -1761,7 +1879,7 @@ final class BrowseViewLayoutTests: XCTestCase {
         try await settle(view)
         XCTAssertEqual(scroll.contentView.bounds.origin.y, bottom, accuracy: 1)
         XCTAssertEqual(scrolledDetail, item.id, "Only the scrolled film should protect the pinned toolbar")
-        let scrolled = try detailEdgeColors(view, pane: pane, y: pane.height - 75)
+        let scrolled = try detailEdgeColors(view, pane: pane, y: backgroundY)
         assertDetailHasBothHues(scrolled)
         assertSameColor(scrolled.0, downstairs.0, "The left edge belongs to the detail viewport")
         assertSameColor(scrolled.1, downstairs.1, "The right edge belongs to the detail viewport")
@@ -1791,6 +1909,8 @@ final class BrowseViewLayoutTests: XCTestCase {
         try await waitUntil("Freeze the scrolled detail card with its current artwork") { frames["toolbar-refresh-skeleton"] != nil }
         try await settle(view)
         let during = try panelSamples()
+        XCTAssertEqual(try XCTUnwrap(frames["detail-cinematic-hero"]).height, hero.height, accuracy: 1,
+                       "Refreshing a movie without declared versions must preserve the playback note's space")
         assertSameColor(during[0], before[0], "The stream card's interior must keep its translucent light fill while refreshing")
         assertSameColor(during[1], before[1], "Refreshing must preserve the artwork just outside the stream card")
         assertSameColor(during[2], before[2], "Detail refresh must preserve the sidebar's current poster color")
@@ -1805,6 +1925,7 @@ final class BrowseViewLayoutTests: XCTestCase {
         // The refresh bridge restores the recorded scrolled position as data
         // finishes arriving. Settle that restoration before simulating the return.
         try await settleNavigationChange(view)
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, bottom, accuracy: 1)
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
         try await waitUntil("Observe the scroll back to the top") { scrolledDetail == nil }
@@ -2805,6 +2926,41 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeToolbarLibraryFitsSelectedTitleAndKeepsActionsReachable() async throws {
+        _ = NSApplication.shared
+        let model = try makeFixture(connectionName: String(repeating: "长服务器名称", count: 8))
+        let longTitle = String(repeating: "合成媒体库", count: 10)
+        model.libraries[1].name = longTitle
+        var preferences = model.applicationPreferences
+        preferences.sidebarCollapsed = true
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        for width: CGFloat in [720, 930, 1607] {
+            var frames: [String: CGRect] = [:]
+            let host = makeHost(model: model, size: NSSize(width: width, height: 650), sidebarReport: { frames = $0 })
+            defer { host.window.contentViewController = nil; host.window.close() }
+            model.libraries[0].name = "电影"
+            try await settle(host.controller.view)
+            let compact = try XCTUnwrap(frames["toolbar-library"])
+            XCTAssertLessThan(compact.width, 145, "Only the selected title should determine the menu width")
+            let refresh = try XCTUnwrap(frames["toolbar-refresh"])
+            let search = try XCTUnwrap(frames["toolbar-search"])
+            model.libraries[0].name = longTitle + "高清"
+            try await settle(host.controller.view)
+            let capped = try XCTUnwrap(frames["toolbar-library"])
+            XCTAssertGreaterThan(capped.width, compact.width)
+            XCTAssertLessThanOrEqual(capped.width, 260.5)
+            XCTAssertGreaterThan(capped.minX, try XCTUnwrap(frames["toolbar-title"]).maxX)
+            XCTAssertLessThan(capped.maxX, refresh.minX)
+            XCTAssertEqual(frames["toolbar-refresh"], refresh)
+            XCTAssertEqual(frames["toolbar-search"], search)
+            XCTAssertLessThanOrEqual(search.maxX, width - 8)
+            XCTAssertEqual(search.minX, refresh.maxX, accuracy: 0.5,
+                           "Two independent hit targets should share one continuous capsule")
+        }
+        await model.shutdown()
+    }
+
+    @MainActor
     func testCompactNavigationToolbarKeepsLongSourceSearchAndRefreshSeparate() async throws {
         _ = NSApplication.shared
         for size in [NSSize(width: 930, height: 650), NSSize(width: 1220, height: 820), NSSize(width: 1607, height: 978)] {
@@ -2840,9 +2996,11 @@ final class BrowseViewLayoutTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(search.minX, refresh.maxX)
                 if route == "library" {
                     XCTAssertGreaterThan(search.width, 80, "The mounted search field must leave room to type")
+                    XCTAssertGreaterThan(search.minX, refresh.maxX, "A text field keeps its own surface")
                 } else {
                     XCTAssertEqual(search.width, 36, accuracy: 0.5)
                     XCTAssertEqual(search.height, 36, accuracy: 0.5)
+                    XCTAssertEqual(search.minX, refresh.maxX, accuracy: 0.5)
                 }
                 XCTAssertTrue(toolbar.insetBy(dx: -1, dy: -1).contains(search))
                 let go = try XCTUnwrap(frames["toolbar-go"])
@@ -2915,7 +3073,8 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertNil(model.detail)
         XCTAssertTrue(model.canNavigateBack && model.canNavigateForward)
         let both = try XCTUnwrap(frames["toolbar-history"])
-        XCTAssertGreaterThan(both.width, backOnly.width + 15, "A lone arrow must not reserve a second button's width")
+        XCTAssertEqual(both.width, backOnly.width * 2, accuracy: 1,
+                       "History should use one adjacent hit target for each available action")
         for tab in ["favorites", "home"] {
             model.navigateBack()
             try await settle(host.controller.view)
@@ -3193,6 +3352,15 @@ final class BrowseViewLayoutTests: XCTestCase {
                             windowStyle: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                             sidebarReport: { frames = $0 }, coordinateAnchor: { coordinateAnchor = $0 })
         defer { host.window.contentViewController = nil; host.window.close() }
+        if #available(macOS 26, *) {
+            // This host has no SwiftUI Window scene. Supply the equivalent
+            // native spacer and verify AppKit's actual traffic-light centers.
+            let toolbar = NSToolbar(identifier: .init("SeatToolbarAlignment"))
+            toolbar.itemIdentifiers = [.flexibleSpace]
+            host.window.toolbarStyle = .unified
+            host.window.toolbar = toolbar
+            toolbar.isVisible = true
+        }
         var anchor: CGRect?
         for (collapsed, width) in [(false, 930.0), (true, 1220.0), (false, 930.0)] {
             host.window.setContentSize(NSSize(width: width, height: 650))
@@ -3219,9 +3387,11 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(toggle.minY, -1)
             XCTAssertLessThanOrEqual(toggle.maxY, 54, "Keep the toggle in the window's title-bar row")
             let toolbar = try XCTUnwrap(frames["navigation-toolbar"]).offsetBy(dx: nativeRoot.minX, dy: nativeRoot.minY)
-            XCTAssertGreaterThanOrEqual(toggle.minY, toolbar.minY + 1 - 0.5)
+            XCTAssertGreaterThanOrEqual(toggle.minY, toolbar.minY + 7.5)
+            XCTAssertEqual(toggle.midY, toolbar.midY, accuracy: 0.5,
+                           "The entire row must remain centered even when the title bar is compact")
             XCTAssertNil(frames["toolbar-history"])
-            for key in ["toolbar-library", "toolbar-refresh", "toolbar-search"] {
+            for key in ["toolbar-title", "toolbar-library", "toolbar-refresh", "toolbar-search"] {
                 let control = try XCTUnwrap(frames[key]).offsetBy(dx: nativeRoot.minX, dy: nativeRoot.minY)
                 XCTAssertEqual(control.midY, toggle.midY, accuracy: 0.5)
             }
@@ -3229,10 +3399,10 @@ final class BrowseViewLayoutTests: XCTestCase {
                 let button = try XCTUnwrap(host.window.standardWindowButton(kind))
                 let lights = button.convert(button.bounds, to: view)
                 XCTAssertGreaterThan(lights.width, 0)
-                let margin = toggle.height / 2 + 1
-                let target = min(toolbar.maxY - margin, max(toolbar.minY + margin, lights.midY))
-                XCTAssertEqual(toggle.midY, target, accuracy: 0.5,
-                               "Align to the system buttons as closely as the full circular hit target allows")
+                if #available(macOS 26, *) {
+                    XCTAssertEqual(toggle.midY, lights.midY, accuracy: 1,
+                                   "Use the unified toolbar's system center line")
+                }
                 XCTAssertGreaterThanOrEqual(toggle.minX, lights.maxX + 4)
                 XCTAssertFalse(toggle.intersects(lights))
             }
@@ -4592,7 +4762,12 @@ final class BrowseViewLayoutTests: XCTestCase {
             }
             let size = NSSize(width: 930, height: 650)
             var frames: [String: CGRect] = [:], regions: [ShelfRefreshRegion] = []
-            let host = makeHost(model: model, size: size, sidebarReport: { frames = $0 }, shelfReport: { regions = $0 })
+            let memory = BrowseScrollMemory()
+            if !series {
+                // Stream placeholders are only visible when this section is open.
+                memory.setResourcesExpanded(true, for: "\(try XCTUnwrap(model.connection).id.uuidString)|\(item.id)")
+            }
+            let host = makeHost(model: model, size: size, memory: memory, sidebarReport: { frames = $0 }, shelfReport: { regions = $0 })
             defer { host.window.contentViewController = nil; host.window.close() }
             let view = host.controller.view
             try await settle(view)

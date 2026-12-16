@@ -44,6 +44,7 @@ private final class UserStateFixture: @unchecked Sendable {
     var series = false
     var invalidType = false, negativePosition = false
     var favoriteReadOverride: Bool?
+    var episodeReadbackSeriesID: String? = "movie"
     func row(_ id: String = "movie", newUser: Bool = false) -> [String: Any] {
         var row: [String: Any] = ["Id": id, "Name": id, "Type": id == "ep" ? "Episode" : (series ? "Series" : "Movie"), "UserData": ["Played": newUser ? false : played, "IsFavorite": newUser ? false : (favoriteReadOverride ?? favorite), "PlaybackPositionTicks": 0]]
         if writes > 0 && invalidType { row["Type"] = "Audio" }
@@ -69,6 +70,11 @@ private final class UserStateFixture: @unchecked Sendable {
         if path.hasSuffix("/Episodes") { return (200, ["Items":[row("ep")], "TotalRecordCount":1], 0) }
         if path.hasSuffix("/Resume") { return (200, ["Items":[]], 0) }
         if path.hasSuffix("/Items") { return (200, ["Items":[row(newUser:path.contains("new-user"))], "TotalRecordCount":1], 0) }
+        if path.hasSuffix("/Items/ep") {
+            var episode = row("ep")
+            if writes > 0 { episode["SeriesId"] = episodeReadbackSeriesID }
+            return (200, episode, 0)
+        }
         return (200, row(newUser:path.contains("new-user")), 0)
     }
     var writeCount: Int { lock.lock(); defer { lock.unlock() }; return writes }
@@ -104,6 +110,50 @@ final class UserStateModelTests: XCTestCase {
         model.toggleFavorite(model.detail!)
         try await wait { !model.userStateBusy && model.catalogComplete && !model.detailLoading }
         XCTAssertTrue(model.displayedItems.isEmpty); XCTAssertEqual(fixture.writeCount, 2)
+    }
+    func testFavoriteAndPlayedReadbacksKeepVersionChoice() async throws {
+        let (model, fixture, _) = try await setup()
+        // The catalog supplied both versions, but the mutation readbacks and
+        // the subsequent detail refreshes all omit MediaSources.
+        var catalog = fixture.row()
+        catalog["MediaSources"] = [["Id": "cut-a"], ["Id": "cut-b"]]
+        let movie = try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: catalog))
+        model.showDetail(movie)
+        try await wait { !model.detailLoading }
+        var selection = PlaybackVersionSelection()
+        for markPlayed in [false, true] {
+            let current = try XCTUnwrap(model.detail)
+            XCTAssertEqual(current.mediaSources.map(\.id), ["cut-a", "cut-b"])
+            if markPlayed { model.setPlayed(current, played: true) }
+            else { model.toggleFavorite(current) }
+            try await wait { !model.userStateBusy && model.catalogComplete && !model.detailLoading }
+            let refreshed = try XCTUnwrap(model.detail)
+            XCTAssertTrue(refreshed.userData.isFavorite)
+            XCTAssertEqual(refreshed.userData.played, markPlayed)
+            XCTAssertEqual(refreshed.mediaSources, movie.mediaSources)
+            selection.update(sources: refreshed.mediaSources)
+            XCTAssertTrue(selection.requiresChoice)
+            XCTAssertTrue(selection.id.isEmpty)
+            XCTAssertNil(model.userStateError)
+        }
+        XCTAssertEqual(fixture.writeCount, 2)
+        await model.shutdown()
+    }
+    func testDelayedReadbackCannotReplaceDifferentDetailTypeWithSameID() async throws {
+        let (model, fixture, _) = try await setup()
+        var row = fixture.row()
+        row["Type"] = "Episode"
+        row["SeriesId"] = "other-show"
+        let episode = try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: row))
+        fixture.writeDelay = 0.2
+        model.toggleFavorite(try XCTUnwrap(model.detail))
+        try await wait { fixture.writeCount == 1 }
+        model.showDetail(episode)
+        try await wait { !model.userStateBusy && model.catalogComplete && !model.detailLoading }
+        XCTAssertEqual(model.detail, episode)
+        XCTAssertTrue(try XCTUnwrap(model.items.first).userData.isFavorite)
+        XCTAssertEqual(fixture.writeCount, 1)
+        await model.shutdown()
     }
     func testPlayedChangesRemoveOnlyAffectedRecoveryAndRefreshFilters() async throws {
         let (model, fixture, storage) = try await setup(); let connection = model.connection!
@@ -216,6 +266,65 @@ final class UserStateModelTests: XCTestCase {
         try await wait { restarted.catalogComplete && !restarted.userStateNeedsRefresh }
         XCTAssertNil(restarted.recovery(for:"movie", connection:connection)); XCTAssertTrue(storage.value.pendingUserStates.isEmpty)
         XCTAssertEqual(fixture.writeCount, 1); XCTAssertTrue(restarted.items[0].userData.played)
+    }
+    func testEpisodeSeriesConflictRetainsPendingAndRecoveryUntilMatchingRefresh() async throws {
+        let (model, fixture, storage) = try await setup(series: true)
+        let connection = try XCTUnwrap(model.connection)
+        model.showDetail(try XCTUnwrap(model.episodes.first))
+        try await wait { !model.detailLoading }
+        let episode = try XCTUnwrap(model.detail)
+        XCTAssertEqual(episode.seriesID, "movie")
+        XCTAssertTrue(model.saveRecovery(item: episode.id, connection: connection, ticks: 90_000_000, confirmed: true))
+        fixture.lock.withLock { fixture.episodeReadbackSeriesID = "different-show" }
+        model.setPlayed(episode, played: true)
+        try await wait { !model.userStateBusy }
+        XCTAssertTrue(model.userStateNeedsRefresh)
+        XCTAssertEqual(model.detail, episode)
+        let persisted = try JSONDecoder().decode(SavedApplication.self, from: JSONEncoder().encode(storage.value))
+        let pending = try XCTUnwrap(persisted.pendingUserStates.first)
+        XCTAssertEqual(pending.seriesID, episode.seriesID)
+        XCTAssertEqual(persisted.recovery.first?.ticks, 90_000_000)
+
+        model.refresh()
+        try await wait { model.catalogFailed && !model.detailLoading }
+        XCTAssertEqual(storage.value.pendingUserStates.first?.id, pending.id)
+        XCTAssertEqual(model.recovery(for: episode.id, connection: connection)?.ticks, 90_000_000)
+        XCTAssertTrue(model.userStateNeedsRefresh)
+
+        fixture.lock.withLock { fixture.episodeReadbackSeriesID = episode.seriesID }
+        model.refresh()
+        try await wait { model.catalogComplete && !model.detailLoading && !model.userStateNeedsRefresh }
+        XCTAssertTrue(storage.value.pendingUserStates.isEmpty)
+        XCTAssertTrue(storage.value.recovery.isEmpty)
+        XCTAssertEqual(model.detail?.seriesID, episode.seriesID)
+        XCTAssertEqual(model.detail?.userData.played, true)
+        XCTAssertEqual(fixture.writeCount, 1)
+        await model.shutdown()
+    }
+    func testEpisodeReadbackWithoutSeriesIDCanConfirmPlayedState() async throws {
+        let (model, fixture, storage) = try await setup(series: true)
+        model.showDetail(try XCTUnwrap(model.episodes.first))
+        try await wait { !model.detailLoading }
+        fixture.lock.withLock { fixture.episodeReadbackSeriesID = nil }
+        model.setPlayed(try XCTUnwrap(model.detail), played: true)
+        try await wait { !model.userStateBusy && model.catalogComplete && !model.detailLoading }
+        XCTAssertEqual(model.detail?.userData.played, true)
+        XCTAssertNil(model.detail?.seriesID)
+        XCTAssertTrue(storage.value.pendingUserStates.isEmpty)
+        XCTAssertFalse(model.userStateNeedsRefresh)
+        XCTAssertEqual(fixture.writeCount, 1)
+        await model.shutdown()
+    }
+    func testLegacyPendingEpisodeWithoutSeriesIDDecodes() throws {
+        let pending = PendingUserState(connectionID: UUID(), serverID: "server", userID: "user", itemID: "ep",
+                                       itemType: "Episode", seriesID: "movie", action: .played(true), affectedIDs: ["ep"])
+        var oldRecord = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(pending)) as? [String: Any])
+        oldRecord.removeValue(forKey: "seriesID")
+        let restored = try JSONDecoder().decode(PendingUserState.self, from: JSONSerialization.data(withJSONObject: oldRecord))
+        XCTAssertNil(restored.seriesID)
+        XCTAssertEqual(restored.id, pending.id)
+        XCTAssertEqual(restored.action, pending.action)
+        XCTAssertEqual(restored.affectedIDs, pending.affectedIDs)
     }
     func testMalformedReadbackCannotClearPendingIntent() async throws {
         for negative in [false, true] {

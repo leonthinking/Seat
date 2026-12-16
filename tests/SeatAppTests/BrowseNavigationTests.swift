@@ -187,6 +187,351 @@ final class BrowseNavigationTests: XCTestCase {
         XCTAssertEqual(model.detailBackTitle, "返回首页")
     }
 
+    func testEpisodeRestartChecksFreshCutAndStartsAtZeroEvenWhenActive() async throws {
+        var focused = 0
+        var launches: [(String, String?, Int64)] = []
+        let (model, connection) = makeModel(focus: { focused += 1 }, launch: { episode, _, _, source, ticks in
+            launches.append((episode.id, source, ticks))
+        })
+        let summary = item("e2", type: "Episode", episode: 2, ticks: 900_000_000)
+        var fresh = summary
+        fresh["MediaSources"] = [["Id": "fresh-cut"]]
+        installSeries(episodes: [fresh])
+        let episode = try decode(summary)
+        let active = NativePlaybackController(item: episode, connection: connection,
+                                              client: try model.client(for: connection)) { _, _ in true }
+        model.player = active
+        XCTAssertTrue(model.saveRecovery(item: episode.id, connection: connection, ticks: 500_000_000, confirmed: false))
+        model.requestEpisodePlayback(episode, fromBeginning: true)
+        XCTAssertEqual(model.resumeLoadingID, episode.id)
+        try await wait { launches.count == 1 && !model.launchingPlayback }
+        XCTAssertEqual(focused, 0)
+        XCTAssertEqual(launches.first?.0, "e2")
+        XCTAssertEqual(launches.first?.1, "fresh-cut")
+        XCTAssertEqual(launches.first?.2, 0)
+        XCTAssertNil(model.recoveryPrompt)
+        XCTAssertNil(model.resumeLoadingID)
+        XCTAssertNil(model.detail)
+        await model.shutdown()
+    }
+
+    func testEpisodeRestartProtectsActivePlayerAndKeepsVersionChoiceInItsVisit() async throws {
+        for ids in [["a", "b"], ["duplicate", "duplicate"], [""], ["   "], ["bad cut"], ["影片"],
+                    [String(repeating: "a", count: 257)], ["needs-open"], ["bad cut", "needs-open", "available"]] {
+            var launches = 0
+            let (model, connection) = makeModel(launch: { _, _, _, _, _ in launches += 1 })
+            let active = NativePlaybackController(item: try decode(item("previous")), connection: connection,
+                                                  client: try model.client(for: connection)) { _, _ in true }
+            model.player = active
+            let summary = item("e1", type: "Episode", ticks: 100_000_000)
+            var fresh = summary
+            fresh["MediaSources"] = ids.map { ["Id": $0, "RequiresOpening": $0 == "needs-open"] as [String: Any] }
+            let lock = NSLock()
+            var reads = 0
+            BrowseProtocol.handler = { _ in
+                lock.withLock {
+                    reads += 1
+                    return .init(body: reads == 1 ? fresh : summary)
+                }
+            }
+            model.requestEpisodePlayback(try decode(summary), fromBeginning: true)
+            try await wait { model.detail?.id == "e1" && !model.detailLoading }
+            XCTAssertEqual(model.detail?.mediaSources.map(\.id), ids)
+            XCTAssertEqual(lock.withLock { reads }, 1, "Opening the choice cannot reload and discard its fresh versions")
+            XCTAssertTrue(model.detailStartsFromBeginning)
+            XCTAssertEqual(launches, 0)
+            XCTAssertNil(model.recoveryPrompt)
+            XCTAssertNil(model.resumeLoadingID)
+            XCTAssertTrue(model.player === active && active.isActive && !active.stopping)
+            if ids.contains("available") {
+                let sources = try XCTUnwrap(model.detail?.mediaSources)
+                XCTAssertEqual(MediaDetailInformation.versionIndex(id: "available", sources: sources), 2)
+                XCTAssertNil(MediaDetailInformation.versionIndex(id: "needs-open", sources: sources))
+                XCTAssertNil(MediaDetailInformation.versionIndex(id: "bad cut", sources: sources))
+            }
+            model.goBackFromDetail()
+            XCTAssertFalse(model.detailStartsFromBeginning)
+            await model.shutdown()
+        }
+    }
+
+    func testKnownVersionChoicesSurviveMissingFreshSourcesWhileUndeclaredVersionsNegotiate() async throws {
+        var launches: [(String?, Int64)] = []
+        let (model, connection) = makeModel(launch: { _, _, _, source, ticks in launches.append((source, ticks)) })
+        let active = NativePlaybackController(item: try decode(item("previous")), connection: connection,
+                                              client: try model.client(for: connection)) { _, _ in true }
+        model.player = active
+        var summary = item("movie", ticks: 900_000_000)
+        summary["MediaSources"] = [["Id": "cut-a"], ["Id": "cut-b"]]
+        let fresh = item("movie", ticks: 200_000_000)
+        BrowseProtocol.handler = { _ in .init(body: fresh) }
+        model.resumeWatching(try decode(summary))
+        try await wait { model.resumeLoadingID == nil }
+        XCTAssertTrue(launches.isEmpty)
+        XCTAssertTrue(active.isActive && !active.stopping)
+        XCTAssertEqual(model.detail?.mediaSources.map(\.id), ["cut-a", "cut-b"])
+        XCTAssertEqual(model.detail?.userData.playbackPositionTicks, 200_000_000)
+        model.requestPlayback(try XCTUnwrap(model.detail), mediaSourceID: "cut-b")
+        try await wait { launches.count == 1 }
+        XCTAssertEqual(launches.first?.0, "cut-b")
+        XCTAssertEqual(launches.first?.1, 200_000_000)
+        model.dismissDetail()
+        model.resumeWatching(try decode(fresh))
+        try await wait { launches.count == 2 }
+        XCTAssertNil(launches.last?.0)
+        XCTAssertNil(model.detail)
+        await model.shutdown()
+    }
+
+    func testDirectDetailPreservesVersionChoiceUntilFreshSourcesReplaceIt() async throws {
+        let (model, _) = makeModel()
+        var summary = item("movie", ticks: 900_000_000)
+        summary["MediaSources"] = [["Id": "cut-a"], ["Id": "cut-b"]]
+        let omitted = item("movie", ticks: 200_000_000)
+        BrowseProtocol.handler = { _ in .init(body: omitted) }
+        model.showDetail(try decode(summary))
+        try await wait { !model.detailLoading }
+        let detail = try XCTUnwrap(model.detail)
+        XCTAssertEqual(detail.userData.playbackPositionTicks, 200_000_000)
+        XCTAssertEqual(detail.mediaSources.map(\.id), ["cut-a", "cut-b"])
+        var selection = PlaybackVersionSelection()
+        selection.update(sources: detail.mediaSources)
+        XCTAssertTrue(selection.requiresChoice)
+        selection.select("cut-b")
+
+        var replacement = item("movie", ticks: 300_000_000)
+        replacement["MediaSources"] = [["Id": "cut-a"]]
+        BrowseProtocol.handler = { _ in .init(body: replacement) }
+        model.showDetail(detail)
+        try await wait { !model.detailLoading }
+        let updated = try XCTUnwrap(model.detail)
+        XCTAssertEqual(updated.userData.playbackPositionTicks, 300_000_000)
+        XCTAssertEqual(updated.mediaSources.map(\.id), ["cut-a"])
+        selection.update(sources: updated.mediaSources)
+        XCTAssertTrue(selection.requiresChoice, "Losing the selected cut must require confirmation of its replacement")
+        XCTAssertTrue(selection.id.isEmpty)
+        await model.shutdown()
+    }
+
+    func testResumeVersionChoiceSurvivesRepeatedToolbarRefresh() async throws {
+        var launches = 0
+        let (model, _) = makeModel(launch: { _, _, _, _, _ in launches += 1 })
+        model.selectedLibraryID = "library"
+        var summary = item("movie", ticks: 900_000_000)
+        summary["MediaSources"] = [["Id": "cut-a"], ["Id": "cut-b"]]
+        let preflight = item("movie", ticks: 200_000_000)
+        BrowseProtocol.handler = { _ in .init(body: preflight) }
+        model.resumeWatching(try decode(summary))
+        try await wait { model.resumeLoadingID == nil && !model.detailLoading }
+        XCTAssertEqual(model.detail?.mediaSources.map(\.id), ["cut-a", "cut-b"])
+        var selection = PlaybackVersionSelection()
+        for ticks in [Int64(300_000_000), 400_000_000] {
+            let fresh = item("movie", ticks: ticks)
+            BrowseProtocol.handler = { request in
+                let path = request.url!.path
+                if path.hasSuffix("/Items/movie") { return .init(body: fresh) }
+                if path.hasSuffix("/Views") { return .init(body: ["Items": [["Id": "library", "Name": "Movies"]]]) }
+                return .init(body: ["Items": [], "TotalRecordCount": 0])
+            }
+            model.refreshFromToolbar()
+            XCTAssertTrue(model.isToolbarRefreshing)
+            try await wait { !model.isToolbarRefreshing && !model.detailLoading }
+            let detail = try XCTUnwrap(model.detail)
+            XCTAssertEqual(detail.userData.playbackPositionTicks, ticks)
+            XCTAssertEqual(detail.mediaSources.map(\.id), ["cut-a", "cut-b"])
+            selection.update(sources: detail.mediaSources)
+            XCTAssertTrue(selection.requiresChoice)
+            XCTAssertTrue(selection.id.isEmpty)
+            XCTAssertEqual(launches, 0)
+        }
+        await model.shutdown()
+    }
+
+    func testMissingFreshSourcesDoNotBypassKnownUnplayableVersion() async throws {
+        for id in ["bad cut", "needs-open"] {
+            var launches = 0
+            let (model, connection) = makeModel(launch: { _, _, _, _, _ in launches += 1 })
+            let active = NativePlaybackController(item: try decode(item("previous")), connection: connection,
+                                                  client: try model.client(for: connection)) { _, _ in true }
+            model.player = active
+            var summary = item("episode", type: "Episode")
+            summary["MediaSources"] = [["Id": id, "RequiresOpening": id == "needs-open"] as [String: Any]]
+            let target = try decode(summary)
+            let fresh = item("episode", type: "Episode", ticks: 200_000_000)
+            BrowseProtocol.handler = { _ in .init(body: fresh) }
+            model.showDetail(target)
+            try await wait { !model.detailLoading }
+            XCTAssertEqual(model.detail?.mediaSources, target.mediaSources)
+            model.dismissDetail()
+            model.requestEpisodePlayback(target, fromBeginning: true)
+            try await wait { model.resumeLoadingID == nil }
+            let detail = try XCTUnwrap(model.detail)
+            XCTAssertEqual(detail.mediaSources, target.mediaSources)
+            XCTAssertEqual(detail.userData.playbackPositionTicks, 200_000_000)
+            var selection = PlaybackVersionSelection()
+            selection.update(sources: detail.mediaSources)
+            XCTAssertTrue(selection.requiresChoice)
+            XCTAssertEqual(launches, 0)
+            XCTAssertTrue(model.player === active && active.isActive && !active.stopping)
+            await model.shutdown()
+        }
+    }
+
+    func testDeniedPreflightClearsHistoryWithoutReopeningTheUnauthorizedSummary() async throws {
+        for code in [401, 403] {
+            var launches = 0
+            let (model, _) = makeModel(launch: { _, _, _, _, _ in launches += 1 })
+            let summary = item("e1", type: "Episode", ticks: 70_000_000)
+            BrowseProtocol.handler = { _ in .init(body: summary) }
+            model.showDetail(try decode(summary))
+            try await wait { !model.detailLoading }
+            model.navigateBack()
+            XCTAssertTrue(model.canNavigateForward)
+            let lock = NSLock()
+            var reads = 0
+            BrowseProtocol.handler = { _ in
+                lock.withLock {
+                    reads += 1
+                    return reads == 1 ? .init(status: code, body: [:]) : .init(body: summary)
+                }
+            }
+            model.requestEpisodePlayback(try decode(summary), fromBeginning: true)
+            try await wait { model.resumeLoadingID == nil && !model.detailLoading }
+            XCTAssertNotNil(model.errorMessage)
+            XCTAssertNil(model.detail)
+            XCTAssertFalse(model.canNavigateBack)
+            XCTAssertFalse(model.canNavigateForward)
+            XCTAssertEqual(launches, 0)
+            XCTAssertEqual(lock.withLock { reads }, 1)
+            await model.shutdown()
+        }
+    }
+
+    func testDetailAndPreflightRejectDifferentTypeOrSeriesForSameItemID() async throws {
+        var launches = 0
+        let (model, _) = makeModel(launch: { _, _, _, _, _ in launches += 1 })
+        let episode = item("e1", type: "Episode")
+        installSeries(episodes: [episode])
+        model.showDetail(try decode(item("show", type: "Series")))
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        var unknownParent = try XCTUnwrap(model.episodes.first)
+        unknownParent.seriesID = nil
+        var otherSeries = episode
+        otherSeries["SeriesId"] = "foreign"
+        for (summary, wrong) in [(unknownParent, otherSeries), (try decode(episode), otherSeries),
+                                 (try decode(episode), item("e1")), (try decode(item("e1")), episode)] {
+            model.errorMessage = nil
+            BrowseProtocol.handler = { _ in .init(body: wrong) }
+            model.resumeWatching(summary)
+            try await wait { model.resumeLoadingID == nil }
+            XCTAssertNotNil(model.errorMessage)
+            XCTAssertEqual(launches, 0)
+            model.errorMessage = nil
+            model.showDetail(summary)
+            try await wait { !model.detailLoading }
+            XCTAssertNotNil(model.errorMessage)
+            XCTAssertEqual(model.detail, summary)
+        }
+        await model.shutdown()
+    }
+
+    func testChangingEpisodeGroupClearsOnlyAnOutOfGroupPreview() async throws {
+        let (model, _) = makeModel()
+        let episodes = (1...21).map { item("e\($0)", type: "Episode", episode: $0) }
+        installSeries(episodes: episodes)
+        model.showDetail(try decode(item("show", type: "Series")))
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        let episode = try XCTUnwrap(model.episodes.last)
+        model.preview(episode)
+        model.selectEpisodeBatch(2)
+        XCTAssertEqual(model.previewEpisode?.id, "e21")
+        model.showDetail(episode)
+        try await wait { !model.detailLoading }
+        model.goBackFromDetail()
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        XCTAssertEqual(model.previewEpisode?.id, "e21")
+        XCTAssertEqual(model.seriesPresentation.batch, 2)
+        model.selectEpisodeBatch(1)
+        XCTAssertNil(model.previewEpisode)
+        XCTAssertNil(model.seriesPresentation.selectedEpisodeID)
+        XCTAssertEqual(model.seriesPlaybackCandidate?.id, "e1")
+        await model.shutdown()
+    }
+
+    func testMinimumServerTicksClampToZeroBeforeRecoveryComparison() async throws {
+        var launches: [Int64] = []
+        let (model, connection) = makeModel(launch: { _, _, _, _, ticks in launches.append(ticks) })
+        let fresh = item("movie", ticks: Int64.min)
+        BrowseProtocol.handler = { _ in .init(body: fresh) }
+        XCTAssertTrue(model.saveRecovery(item: "movie", connection: connection, ticks: 80_000_000, confirmed: false))
+        model.requestPlayback(try decode(item("movie")))
+        try await wait { model.recoveryPrompt != nil }
+        XCTAssertEqual(model.recoveryPrompt?.remoteTicks, 0)
+        XCTAssertEqual(model.recoveryPrompt?.localTicks, 80_000_000)
+        model.chooseRecovery(local: false)
+        try await wait { launches == [0] }
+        await model.shutdown()
+    }
+
+    func testEpisodeRestartChoiceRetainsSequenceAndAllowsExplicitResumeRecovery() async throws {
+        var launches: [Int64] = []
+        let (model, connection) = makeModel(launch: { _, _, _, _, ticks in launches.append(ticks) })
+        var second = item("e2", type: "Episode", season: 2, episode: 1, ticks: 140_000_000)
+        second["MediaSources"] = [["Id": "a"], ["Id": "b"]]
+        installSeries(episodes: [item("e1", type: "Episode"), second])
+        model.showDetail(try decode(item("show", type: "Series")))
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        model.selectSeason("season-2")
+        let target = try XCTUnwrap(model.episodes.first)
+        model.preview(target)
+        XCTAssertTrue(model.saveRecovery(item: target.id, connection: connection, ticks: 900_000_000, confirmed: false))
+        model.requestEpisodePlayback(target, fromBeginning: true)
+        try await wait { model.detail?.id == target.id && !model.detailLoading }
+        XCTAssertTrue(model.detailStartsFromBeginning)
+        // Explicitly choosing the alternative resume action must still detect
+        // a local/server conflict and keep both seasons for adjacent playback.
+        model.requestPlayback(try XCTUnwrap(model.detail), mediaSourceID: "b", fromBeginning: false)
+        try await wait { model.recoveryPrompt != nil }
+        XCTAssertFalse(model.detailStartsFromBeginning)
+        let prompt = try XCTUnwrap(model.recoveryPrompt)
+        XCTAssertEqual(prompt.mediaSourceID, "b")
+        XCTAssertEqual(prompt.sequence?.orderedEpisodes.map(\.id), ["e1", "e2"])
+        XCTAssertEqual(prompt.localTicks, 900_000_000)
+        XCTAssertEqual(prompt.remoteTicks, 140_000_000)
+        XCTAssertTrue(launches.isEmpty)
+        model.chooseRecovery(local: false)
+        try await wait { launches == [140_000_000] }
+        model.goBackFromDetail()
+        try await wait { model.detail?.id == "show" && !model.seriesLoading }
+        XCTAssertEqual(model.selectedSeasonID, "season-2")
+        XCTAssertEqual(model.previewEpisode?.id, target.id)
+        await model.shutdown()
+    }
+
+    func testEpisodeRestartRejectsChangedSeriesAccountAndCancelledPage() async throws {
+        for scenario in ["other-series", "other-account", "left-page"] {
+            var launches = 0
+            let (model, _) = makeModel(launch: { _, _, _, _, _ in launches += 1 })
+            let summary = item("e1", type: "Episode", ticks: 140_000_000)
+            var fresh = summary
+            fresh["MediaSources"] = [["Id": "cut"]]
+            if scenario == "other-series" { fresh["SeriesId"] = "wrong-series" }
+            BrowseProtocol.handler = { _ in .init(body: fresh, delay: 0.1) }
+            model.requestEpisodePlayback(try decode(summary), fromBeginning: true)
+            try await Task.sleep(for: .milliseconds(20))
+            if scenario == "other-account" { model.saved.connections[0].userID = "replacement" }
+            if scenario == "left-page" { model.page = "library" }
+            try await wait { model.resumeLoadingID == nil }
+            try await Task.sleep(for: .milliseconds(120))
+            XCTAssertEqual(launches, 0, scenario)
+            XCTAssertNil(model.detail, scenario)
+            XCTAssertNil(model.recoveryPrompt, scenario)
+            XCTAssertFalse(model.detailStartsFromBeginning, scenario)
+            if scenario == "other-series" { XCTAssertNotNil(model.errorMessage) }
+            await model.shutdown()
+        }
+    }
+
     func testContinueFocusesActiveVersionRatherThanRestartingWithAutomaticSource() async throws {
         var focused = 0, launches = 0
         let (model, connection) = makeModel(focus: { focused += 1 }, launch: { _, _, _, _, _ in launches += 1 })

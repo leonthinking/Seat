@@ -171,6 +171,7 @@ struct SettingsPageView: View {
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
+            Divider().padding(.bottom, 8)
             if let error = model.preferencesError {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(.red)
@@ -180,14 +181,14 @@ struct SettingsPageView: View {
                     .accessibilityIdentifier("settings-save-error")
             }
             HStack {
-                Text("设置仅保存在此 Mac 上。")
+                Text("这些默认设置仅保存在此 Mac 上。")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("恢复此页默认") {
                     _ = model.updateApplicationPreferences(page.restoringDefaults(in: model.applicationPreferences))
                 }
                 .accessibilityIdentifier("settings-reset-\(page.rawValue)")
-                .help("仅恢复本页设置，保留服务器、观看进度和单片偏好")
+                .help("仅恢复本页设置，保留服务器、观看进度、本剧跳过设置和各版本的字幕与音轨选择")
             }
             .padding(.horizontal, 20).padding(.bottom, 16)
         }
@@ -207,18 +208,20 @@ struct SettingsPageView: View {
             } header: {
                 Text("启动")
             } footer: {
-                Text("可恢复上次的首页、分类、继续观看、最近添加或片库；不恢复影片详情、搜索和滚动位置。来源或片库不可用时返回首页。")
+                Text("可恢复首页、分类、继续观看、我的收藏、最近添加或片库。详情、搜索和滚动位置不会恢复。服务器或片库不可用时返回首页。")
             }
             Section {
-                Toggle("显示首页推荐轮播", isOn: preference(\.showHomeRecommendations))
+                Toggle("显示片库精选", isOn: preference(\.showHomeRecommendations))
                     .accessibilityIdentifier("settings-show-home-recommendations")
-                Toggle("自动轮播", isOn: preference(\.autoRotateHomeRecommendations))
+                Toggle("自动轮播精选", isOn: preference(\.autoRotateHomeRecommendations))
                     .disabled(!model.applicationPreferences.showHomeRecommendations)
                     .accessibilityIdentifier("settings-auto-rotate-home-recommendations")
+                Toggle("显示最近添加", isOn: preference(\.showRecentlyAdded))
+                    .accessibilityIdentifier("settings-show-recent")
             } header: {
-                Text("首页推荐")
+                Text("首页内容").accessibilityIdentifier("settings-home-content")
             } footer: {
-                Text("点按推荐封面可查看详情。要手动切换推荐，可以在封面上左右滑动，或右键点按封面选择上一部、下一部。")
+                Text("立即更新首页。片库精选和最近添加跟随首页所选片库。关闭自动轮播后，仍可在封面上左右滑动或用右键菜单切换。")
             }
             Section {
                 Picker("默认片库排序", selection: preference(\.defaultLibrarySort)) {
@@ -227,12 +230,10 @@ struct SettingsPageView: View {
                 Picker("海报大小", selection: preference(\.posterSize)) {
                     ForEach(PosterSize.allCases, id: \.self) { Text($0.label).tag($0) }
                 }.accessibilityIdentifier("settings-poster-size")
-                Toggle("首页显示最近添加", isOn: preference(\.showRecentlyAdded))
-                    .accessibilityIdentifier("settings-show-recent")
             } header: {
-                Text("浏览")
+                Text("片库").accessibilityIdentifier("settings-library")
             } footer: {
-                Text("默认排序用于新打开的片库。海报大小和首页内容立即更新，继续观看和媒体库入口始终保留。")
+                Text("默认排序用于新打开的片库。海报大小立即生效。")
             }
             Section {
                 Toggle("隐藏未看单集简介", isOn: preference(\.hideUnwatchedEpisodeOverview))
@@ -258,7 +259,7 @@ struct SettingsPageView: View {
             } header: {
                 Text("开始播放")
             } footer: {
-                Text("回看只用于新开影片时的续播，从头播放和连续选集不受影响。片头跳过优先；开始播放后正常同步进度。")
+                Text("开启音量记忆后，新播放窗口沿用上次的音量和静音状态。回看只在新开窗口续播时生效，跳过片头优先。从头播放和连续选集不受影响。")
             }
             Section {
                 Toggle("自动播放下一集", isOn: preference(\.autoPlayNextEpisode))
@@ -266,7 +267,7 @@ struct SettingsPageView: View {
             } header: {
                 Text("连续播放")
             } footer: {
-                Text("下次开始新的播放时生效。当前播放和连续选集沿用本次选择。")
+                Text("下次新开剧集播放窗口时生效。播放器里的“本次自动连播”只影响当前窗口，切换单集时沿用。")
             }
             Section {
                 Toggle("最小化播放窗口时暂停", isOn: preference(\.pauseWhenMinimized))
@@ -306,7 +307,7 @@ struct SettingsPageView: View {
             } header: {
                 Text("窗口")
             } footer: {
-                Text("普通播放窗口居中打开，宽度取当前屏幕可用宽度的 90%。高度放不下时按影片比例缩小。连续选集保留当前窗口。")
+                Text("新窗口默认按可用宽度的 90% 居中，高度不足时等比缩小。连续选集沿用当前窗口。")
             }
             if LocalPlaybackEngine.isAvailable {
                 Section {
@@ -321,7 +322,7 @@ struct SettingsPageView: View {
                 } header: {
                     Text("控制栏")
                 } footer: {
-                    Text("普通窗口和全屏播放共用此设置。暂停或操作控件时，控制栏保持显示。兼容播放使用系统控制栏。")
+                    Text("本地播放和全屏立即生效，暂停或操作时保持显示。兼容播放使用系统控制栏。")
                 }
             }
         }
@@ -345,7 +346,7 @@ struct SettingsPageView: View {
             } header: {
                 Text("语言选择")
             } footer: {
-                Text("下次开始新的本地播放时生效。单片选择优先；没有匹配语言时使用媒体默认。可在播放器的字幕、音轨菜单中重新跟随应用偏好。")
+                Text("下次新开本地播放窗口时生效。影片或单集当前版本的手动选择优先。可在播放器的字幕、音轨菜单中选择“跟随应用默认”。没有匹配语言时使用媒体默认。")
             }
             Section {
                 Picker("默认字号", selection: preference(\.subtitleFontSize)) {
@@ -361,7 +362,7 @@ struct SettingsPageView: View {
             } header: {
                 Text("文字外观")
             } footer: {
-                Text("仅用于本地播放器的文字字幕，图片字幕不支持字号和样式调整。单片字幕外观仍会保留。")
+                Text("下次新开本地播放窗口时生效。仅适用于文字字幕。已为某一版本调整的字号和样式会保留，可在“字幕设置”中恢复应用默认。")
             }
         }
     }

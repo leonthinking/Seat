@@ -304,7 +304,7 @@ public struct MediaServerClient: Sendable {
         }
         if let mediaSourceID { query["MediaSourceId"] = mediaSourceID }
         let info: PlaybackInfo = try await decode(path: ["Items", item.id, "PlaybackInfo"], method: "POST", query: query, body: connection.compatibilityMode ? [:] : ["DeviceProfile": local ? Self.localDecoderProfile : Self.deviceProfile])
-        let candidates = info.mediaSources.filter { $0.requiresOpening != true && Self.validPlaybackIdentifier($0.id) && (mediaSourceID == nil || $0.id == mediaSourceID) }
+        let candidates = info.mediaSources.filter { Self.isPlaybackCandidate($0) && (mediaSourceID == nil || $0.id == mediaSourceID) }
         guard !candidates.isEmpty, info.errorCode == nil, let playSessionID = info.playSessionID, Self.validPlaybackIdentifier(playSessionID) else { throw local ? MediaServerError.unsupportedLocalMedia : MediaServerError.unsupportedMedia }
         let playable: (MediaSource) -> Bool = local ? Self.canPlayLocally : Self.canPlayDirectly
         if connection.compatibilityMode {
@@ -433,7 +433,12 @@ public struct MediaServerClient: Sendable {
         return !video.isEmpty && video.allSatisfy { $0.codec?.lowercased() == "h264" && ($0.bitDepth ?? 8) <= 8 } && audio.allSatisfy { $0.codec?.lowercased() == "aac" }
     }
 
-    private static func validPlaybackIdentifier(_ value: String) -> Bool {
+    /// Only structural requirements are known before PlaybackInfo negotiation.
+    public static func isPlaybackCandidate(_ source: MediaSource) -> Bool {
+        source.requiresOpening != true && validPlaybackIdentifier(source.id)
+    }
+
+    public static func validPlaybackIdentifier(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 256 && value.utf8.allSatisfy {
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
         }

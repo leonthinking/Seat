@@ -159,8 +159,15 @@ final class ApplicationModel: ObservableObject {
     @Published var total = 0
     @Published var errorMessage: String?
     @Published var detail: MediaItem? {
-        didSet { if detail?.id != oldValue?.id { endToolbarRefresh() } }
+        didSet {
+            if detail?.id != oldValue?.id {
+                if detailStartsFromBeginning { detailStartsFromBeginning = false }
+                endToolbarRefresh()
+            }
+        }
     }
+    // A restart that needs a version choice belongs to this visit alone.
+    @Published private(set) var detailStartsFromBeginning = false
     @Published var detailLoading = false
     private var detailMetadataID: String?
     var isLoadingPresentedDetailMetadata: Bool {
@@ -1303,11 +1310,14 @@ final class ApplicationModel: ObservableObject {
     func setPlayed(_ item: MediaItem, played: Bool) { changeUserState(item, action: .played(played)) }
     private func changeUserState(_ item: MediaItem, action: MediaUserStateAction) {
         guard let connection, !terminating, !revokingConnections.contains(connection.id), !userStateBusy, !userStateNeedsRefresh,
-              !detailLoading, detail?.id == item.id else { return }
+              !detailLoading, let current = detail,
+              Self.matchesItemIdentity(item, response: current, sequence: detailEpisodeSequence) else { return }
         switch action {
         case .favorite: guard canFavorite(item) else { return }
         case .played: guard canSetPlayed(item), canEditPlayedState else { return }
         }
+        // Capture the validated episode identity before navigation can change the visible sequence.
+        let seriesID = item.type == "Episode" ? (item.seriesID ?? current.seriesID ?? detailEpisodeSequence?.seriesID) : nil
         userStateBusy = true; userStateError = nil; userStateConnectionID = connection.id
         if case .played = action { changingPlayedAccount = (connection.serverID, connection.userID) }
         userStateTask = Task {
@@ -1326,7 +1336,7 @@ final class ApplicationModel: ObservableObject {
                       !revokingConnections.contains(connection.id) else { return }
                 if case .played = action { guard canEditPlayedState else { return } }
                 let intent = PendingUserState(connectionID: connection.id, serverID: connection.serverID, userID: connection.userID,
-                    itemID: item.id, itemType: item.type, action: action, affectedIDs: affectedIDs)
+                    itemID: item.id, itemType: item.type, seriesID: seriesID, action: action, affectedIDs: affectedIDs)
                 submittedIntentID = intent.id
                 var candidate = saved
                 candidate.pendingUserStates.append(intent)
@@ -1342,7 +1352,7 @@ final class ApplicationModel: ObservableObject {
                 guard try reconcileUserState(full, connection: connection, expectedIntentID: intent.id) else { return }
                 guard !terminating, let selected = self.connection,
                       selected.serverID == connection.serverID, selected.userID == connection.userID else { return }
-                if selected.id == connection.id, detail?.id == item.id { detail = full }
+                if selected.id == connection.id { applyDetailReadback(full, for: item) }
                 // Replace every read started before the mutation with authoritative state.
                 refresh()
             } catch {
@@ -1369,6 +1379,9 @@ final class ApplicationModel: ObservableObject {
         guard pending.itemID == full.id, pending.itemType == full.type,
               full.userData.playedKnown, full.userData.isFavoriteKnown, full.userData.playbackPositionKnown,
               full.userData.playbackPositionTicks >= 0 else { throw MediaUserStateError.outcomeUncertain }
+        if pending.itemType == "Episode", let expected = pending.seriesID, let actual = full.seriesID, expected != actual {
+            throw MediaUserStateError.outcomeUncertain
+        }
         var candidate = saved
         candidate.pendingUserStates.removeAll { $0.id == expectedIntentID && $0.serverID == connection.serverID && $0.userID == connection.userID }
         if case .played(let desired) = pending.action, full.userData.played == desired {
@@ -1391,6 +1404,9 @@ final class ApplicationModel: ObservableObject {
         if reconciled, saved.selectedID == connection.id { userStateError = nil }
     }
     func showDetail(_ item: MediaItem) {
+        showDetail(item, preflighted: false)
+    }
+    private func showDetail(_ item: MediaItem, preflighted: Bool) {
         guard !terminating, canBrowseCurrentMedia else { return }
         if detail?.id != item.id { recordBrowserDeparture() }
         cancelResumeWatching()
@@ -1403,7 +1419,8 @@ final class ApplicationModel: ObservableObject {
             detailOriginPage = page
         }
         openDetail(item, preferredSeasonID: preserveSeason, episodeContext: existingContext,
-                   presentation: detail?.id == item.id ? seriesPresentation : SeriesPresentation())
+                   presentation: detail?.id == item.id ? seriesPresentation : SeriesPresentation(),
+                   preflighted: preflighted)
     }
     var detailBackTitle: String {
         if seriesPresentation.showsAll && seriesPresentation.returnsToPreview { return "返回剧集" }
@@ -1436,17 +1453,21 @@ final class ApplicationModel: ObservableObject {
             page = origin
         }
     }
-    private func openDetail(_ item: MediaItem, preferredSeasonID: String?, episodeContext: EpisodeSequence?, presentation: SeriesPresentation = SeriesPresentation()) {
+    private func openDetail(_ item: MediaItem, preferredSeasonID: String?, episodeContext: EpisodeSequence?,
+                            presentation: SeriesPresentation = SeriesPresentation(), preflighted: Bool = false) {
         guard !terminating else { return }
         endToolbarRefresh()
         detailTask?.cancel(); detailTask = nil
         let existingContext = episodeContext
         detailEpisodeSequence = item.type == "Episode" && existingContext?.orderedEpisodes.contains(where: { $0.id == item.id }) == true ? existingContext : nil
-        detailMetadataID = item.id
-        detail = item; detailLoading = true
+        detailMetadataID = preflighted ? nil : item.id
+        detail = item; detailLoading = !preflighted
         let requestID = UUID(); detailGeneration = requestID
         resetSeries()
         seriesPresentation = presentation
+        // Only a validated, just-fetched playback choice can bypass enrichment.
+        // A second response missing versions must not erase that choice.
+        if preflighted { return }
         guard let connection else { detailLoading = false; return }
         if item.type == "Series" { loadSeries(item.id, connection: connection, preferredSeasonID: preferredSeasonID) }
         detailTask = Task {
@@ -1457,8 +1478,10 @@ final class ApplicationModel: ObservableObject {
                 let full = try await client(for: connection).item(id: item.id)
                 try Task.checkCancellation()
                 guard !terminating, detailGeneration == requestID, saved.selectedID == connection.id else { return }
-                guard full.id == item.id else { throw MediaServerError.invalidResponse }
-                detail = full; detailLoading = false
+                guard applyDetailReadback(full, for: item) else {
+                    throw MediaServerError.invalidResponse
+                }
+                detailLoading = false
             } catch is CancellationError { }
             catch {
                 guard !terminating, detailGeneration == requestID, saved.selectedID == connection.id else { return }
@@ -1506,7 +1529,10 @@ final class ApplicationModel: ObservableObject {
     var previewEpisode: MediaItem? {
         episodes.first { $0.id == seriesPresentation.selectedEpisodeID }
     }
-    var seriesPlaybackCandidate: MediaItem? { previewEpisode ?? displayedSequence?.resumeCandidate }
+    // The series header follows the complete sequence even while the shelf
+    // previews a different episode or is filtered to another season.
+    var seriesResumeCandidate: MediaItem? { displayedSequence?.resumeCandidate }
+    var seriesPlaybackCandidate: MediaItem? { previewEpisode ?? seriesResumeCandidate }
 
     func showAllEpisodes() {
         guard detail?.type == "Series", !seriesPresentation.showsAll else { return }
@@ -1517,6 +1543,10 @@ final class ApplicationModel: ObservableObject {
 
     func selectEpisodeBatch(_ index: Int) {
         guard index >= 0, !episodes.isEmpty, index <= (episodes.count - 1) / 10 else { return }
+        if let selected = seriesPresentation.selectedEpisodeID,
+           !episodes.dropFirst(index * 10).prefix(10).contains(where: { $0.id == selected }) {
+            seriesPresentation.selectedEpisodeID = nil
+        }
         seriesPresentation.batch = index
     }
 
@@ -1580,10 +1610,10 @@ final class ApplicationModel: ObservableObject {
     }
     /// Resolve a browser resume intent without taking ownership of the current
     /// playback session. Only a definite target/version may replace that session.
-    func resumeWatching(_ item: MediaItem) {
+    func resumeWatching(_ item: MediaItem, fromBeginning: Bool = false) {
         guard let connection, canBrowseCurrentMedia, !terminating, !userStateBusy, !userStateNeedsRefresh else { return }
         cancelResumeWatching()
-        if let active = player, active.isActive, active.connection.id == connection.id,
+        if !fromBeginning, let active = player, active.isActive, active.connection.id == connection.id,
            active.item.id == item.id || (item.type == "Series" && (active.item.seriesID == item.id || active.episodeSequence?.seriesID == item.id)) {
             requestPlayback(active.item, mode: active.requestedMode, mediaSourceID: active.requestedMediaSourceID)
             return
@@ -1612,28 +1642,37 @@ final class ApplicationModel: ObservableObject {
                         return
                     }
                     target = episode; sequence = resolved
-                } else { target = item }
+                } else {
+                    target = item
+                    if item.type == "Episode", let context = displayedSequence ?? detailEpisodeSequence,
+                       context.orderedEpisodes.contains(where: { $0.id == item.id }) {
+                        sequence = context
+                    }
+                }
                 // Summary tiles may omit versions. Inspect fresh metadata before
                 // changing the old playback generation or cancelling its EOF gate.
-                let fresh = try await api.item(id: target.id)
+                let response = try await api.item(id: target.id)
                 try Task.checkCancellation()
                 guard resumeIntentIsCurrent(requestID, connection: connection) else { return }
-                guard fresh.id == target.id, fresh.isPlayable else { throw MediaServerError.invalidResponse }
-                if let sequence {
-                    guard fresh.type == "Episode", fresh.seriesID == nil || fresh.seriesID == sequence.seriesID else { throw MediaServerError.invalidResponse }
+                guard Self.matchesPlaybackTarget(target, response: response, sequence: sequence) else {
+                    displayError("服务器返回的内容与所选条目不符，请刷新后重试。")
+                    return
                 }
-                let sourceIDs = Set(fresh.mediaSources.map(\.id))
-                if sourceIDs.count > 1 {
-                    showDetail(fresh)
-                    if fresh.type == "Episode" { detailEpisodeSequence = sequence }
+                let fresh = Self.preservingKnownVersionChoice(in: response, from: target)
+                // With no declared versions, PlaybackInfo can still negotiate.
+                // With a declared but unusable cut, preserve the active player.
+                if Self.requiresVersionChoice(fresh) {
+                    showDetail(fresh, preflighted: true)
+                    if let sequence { detailEpisodeSequence = sequence }
+                    detailStartsFromBeginning = fromBeginning
                     return
                 }
                 // A sole known edition is explicit even if subsequent server
                 // metadata adds another version; the playback planner must not
                 // silently choose a different timeline.
-                let sourceID = sourceIDs.first
                 let previousPlaybackGeneration = playbackGeneration
-                requestPlayback(fresh, mediaSourceID: sourceID, resolvedSequence: sequence, openingScreen: openingScreen)
+                requestPlayback(fresh, mediaSourceID: fresh.mediaSources.first?.id, fromBeginning: fromBeginning,
+                                resolvedSequence: sequence, openingScreen: openingScreen)
                 if launchingPlayback, playbackGeneration != previousPlaybackGeneration {
                     resumePlaybackIntent = playbackGeneration
                     resumeLoadingID = item.id
@@ -1641,15 +1680,59 @@ final class ApplicationModel: ObservableObject {
             } catch is CancellationError { }
             catch {
                 guard resumeIntentIsCurrent(requestID, connection: connection) else { return }
+                if let denied = error as? MediaServerError,
+                   denied == .httpStatus(401) || denied == .httpStatus(403) {
+                    discardDeniedBrowseHistory(denied)
+                    displayError(denied.localizedDescription)
+                    return
+                }
                 showDetail(item)
-                displayError("暂时无法确认续播内容，请在详情中重试或选择播放资源。\n" + error.localizedDescription)
+                detailStartsFromBeginning = fromBeginning
+                displayError("暂时无法确认播放内容，请在详情中重试或选择播放资源。\n" + error.localizedDescription)
             }
         }
     }
+    private static func requiresVersionChoice(_ item: MediaItem) -> Bool {
+        item.mediaSources.count > 1 || item.mediaSources.first.map(MediaServerClient.isPlaybackCandidate) == false
+    }
+
+    // After identity validation, an omitted source list cannot make a known
+    // ambiguous or unusable version safe to autoplay. Keep all other fresh fields.
+    private static func preservingKnownVersionChoice(in response: MediaItem, from target: MediaItem) -> MediaItem {
+        guard response.isPlayable, response.mediaSources.isEmpty, requiresVersionChoice(target) else { return response }
+        var result = response
+        result.mediaSources = target.mediaSources
+        return result
+    }
+
+    private static func matchesPlaybackTarget(_ target: MediaItem, response: MediaItem, sequence: EpisodeSequence?) -> Bool {
+        response.isPlayable && matchesItemIdentity(target, response: response, sequence: sequence)
+    }
+
+    // A mutation can finish after navigation. Match both its original target and
+    // the visible detail, and carry choices forward from the most recent list.
+    @discardableResult
+    private func applyDetailReadback(_ response: MediaItem, for target: MediaItem) -> Bool {
+        guard let current = detail,
+              Self.matchesItemIdentity(target, response: response, sequence: detailEpisodeSequence, current: current) else {
+            return false
+        }
+        detail = Self.preservingKnownVersionChoice(in: response, from: current)
+        return true
+    }
+
+    private static func matchesItemIdentity(_ target: MediaItem, response: MediaItem, sequence: EpisodeSequence?,
+                                            current: MediaItem? = nil) -> Bool {
+        guard response.id == target.id, response.type == target.type else { return false }
+        if let current, current.id != target.id || current.type != target.type { return false }
+        guard target.type == "Episode" else { return true }
+        let seriesIDs = [sequence?.seriesID, target.seriesID, response.seriesID, current?.seriesID].compactMap { $0 }
+        return Set(seriesIDs).count <= 1
+    }
+
     private func resumeIntentIsCurrent(_ requestID: UUID, connection: ServerConnection) -> Bool {
-        !terminating && !userStateBusy && !userStateBlocksPlayback(for: connection)
-            && resumeGeneration == requestID && saved.selectedID == connection.id
-            && saved.connections.contains(where: { $0.id == connection.id && $0.certificatePin == connection.certificatePin })
+        !terminating && canBrowseCurrentMedia && !userStateBusy && !userStateNeedsRefresh && !userStateBlocksPlayback(for: connection)
+            && resumeGeneration == requestID && self.connection == connection
             && !revokingConnections.contains(connection.id)
     }
     private func clearResumePreflight() {
@@ -1664,7 +1747,7 @@ final class ApplicationModel: ObservableObject {
     }
     func requestEpisodePlayback(_ item: MediaItem, fromBeginning: Bool = false) {
         guard item.type == "Episode" else { return }
-        requestPlayback(item, fromBeginning: fromBeginning)
+        resumeWatching(item, fromBeginning: fromBeginning)
     }
     struct RecoveryPrompt: Identifiable {
         let id = UUID()
@@ -1692,6 +1775,7 @@ final class ApplicationModel: ObservableObject {
     }
     private func playbackIntentIsCurrent(_ requestID: UUID, connection: ServerConnection) -> Bool {
         !terminating && !userStateBlocksPlayback(for: connection) && playbackGeneration == requestID && saved.selectedID == connection.id
+            && (resumePlaybackIntent != requestID || self.connection == connection)
             && saved.connections.contains(where: { $0.id == connection.id && $0.certificatePin == connection.certificatePin })
             && !revokingConnections.contains(connection.id)
     }
@@ -1709,9 +1793,12 @@ final class ApplicationModel: ObservableObject {
         invalidatePlaybackIntent()
         let requestID = playbackGeneration
         let switchID = owner.beginEpisodeSwitch()
+        // Source IDs identify versions of one episode. A restart or retry keeps
+        // its actual version, while a different episode negotiates its own source.
+        let mediaSourceID = target.id == owner.item.id ? (owner.playingMediaSourceID ?? owner.requestedMediaSourceID) : nil
         launchingPlayback = true
         Task {
-            await preparePlayback(target, connection: owner.connection, mode: owner.requestedMode, mediaSourceID: nil,
+            await preparePlayback(target, connection: owner.connection, mode: owner.requestedMode, mediaSourceID: mediaSourceID,
                                   fromBeginning: fromBeginning, sequence: sequence, requestID: requestID,
                                   reuseWindow: true, autoPlayNext: owner.autoPlayNextEpisode,
                                   continuationOwner: owner, manualSwitchID: switchID)
@@ -1727,6 +1814,7 @@ final class ApplicationModel: ObservableObject {
     func requestPlayback(_ item: MediaItem, mode: PlaybackMode = .automatic, mediaSourceID: String? = nil,
                          fromBeginning: Bool = false, resolvedSequence: EpisodeSequence? = nil, openingScreen: NSRect? = nil) {
         guard let connection, canBrowseCurrentMedia, item.isPlayable, !terminating, !userStateBusy, !userStateNeedsRefresh else { return }
+        if detailStartsFromBeginning, detail?.id == item.id { detailStartsFromBeginning = false }
         if !fromBeginning, let active = player, active.isActive,
            active.connection.id == connection.id, active.item.id == item.id,
            active.requestedMode == mode, active.requestedMediaSourceID == mediaSourceID {
@@ -1776,12 +1864,13 @@ final class ApplicationModel: ObservableObject {
             } else if continuationOwner == nil, let previous = player { await previous.stop() }
             guard isCurrent() else { return }
             let api = try client(for: connection)
-            let full = try await api.item(id: item.id)
+            // A shelf restart just fetched the authoritative episode. Unlike a
+            // resume, it never needs the previous player's final stop position.
+            let full: MediaItem
+            if fromBeginning && resumePlaybackIntent == requestID { full = item }
+            else { full = try await api.item(id: item.id) }
             guard isCurrent() else { return }
-            guard full.id == item.id, full.isPlayable else { throw MediaServerError.invalidResponse }
-            if manualSwitchID != nil, let sequence {
-                guard full.type == "Episode", full.seriesID == nil || full.seriesID == sequence.seriesID else { throw MediaServerError.invalidResponse }
-            }
+            guard Self.matchesPlaybackTarget(item, response: full, sequence: sequence) else { throw MediaServerError.invalidResponse }
             var context = sequence
             if full.type == "Episode", context == nil, let seriesID = full.seriesID ?? item.seriesID {
                 // Navigation is optional: a server without a usable series index can still play this episode.
@@ -1793,15 +1882,16 @@ final class ApplicationModel: ObservableObject {
                 } catch { context = nil }
             }
             guard isCurrent() else { return }
-            let remote = fromBeginning || full.userData.played ? 0 : full.userData.playbackPositionTicks
-            if !fromBeginning, let local = recovery(for: full.id, connection: connection), !local.confirmed, abs(local.ticks - remote) > 10_000_000 {
+            let remote = fromBeginning || full.userData.played ? 0 : max(0, full.userData.playbackPositionTicks)
+            let unconfirmed = recovery(for: full.id, connection: connection).flatMap { $0.confirmed ? nil : max(0, $0.ticks) }
+            if !fromBeginning, let local = unconfirmed, abs(local - remote) > 10_000_000 {
                 let prompt = RecoveryPrompt(item: full, connection: connection, mode: mode, mediaSourceID: mediaSourceID,
-                                               remoteTicks: remote, localTicks: local.ticks, generation: requestID,
+                                               remoteTicks: remote, localTicks: local, generation: requestID,
                                                sequence: context, reuseWindow: reuseWindow, autoPlayNext: autoPlayNext,
                                                continuationOwner: continuationOwner, manualSwitchID: manualSwitchID,
                                                playbackDefaults: defaults)
                 if manualSwitchID != nil, let owner = continuationOwner {
-                    owner.episodeRecoveryChoice = EpisodeRecoveryChoice(localTicks: local.ticks, remoteTicks: remote)
+                    owner.episodeRecoveryChoice = EpisodeRecoveryChoice(localTicks: local, remoteTicks: remote)
                     owner.onChooseEpisodeRecovery = { [weak self] local in self?.resolveRecovery(prompt, local: local) }
                     owner.onCancelEpisodeRecovery = { [weak self, weak owner] in
                         guard let self, let owner, self.player === owner,

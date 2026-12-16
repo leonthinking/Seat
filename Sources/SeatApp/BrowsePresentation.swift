@@ -53,10 +53,15 @@ struct PlaybackVersionSelection {
     mutating func select(_ id: String) {
         self.id = id; explicit = !id.isEmpty; invalidated = false; requiresChoice = id.isEmpty
     }
-    mutating func update(sourceIDs: [String]) {
-        if explicit, !sourceIDs.contains(id) { invalidated = true; explicit = false; id = "" }
+    mutating func update(sources: [MediaSource]) {
+        update(sourceIDs: sources.map(\.id)) { id in
+            MediaDetailInformation.versionIndex(id: id, sources: sources) != nil
+        }
+    }
+    mutating func update(sourceIDs: [String], available: (String) -> Bool = MediaServerClient.validPlaybackIdentifier) {
+        if explicit, !sourceIDs.contains(id) || !available(id) { invalidated = true; explicit = false; id = "" }
         if explicit { requiresChoice = false; return }
-        requiresChoice = invalidated || sourceIDs.count > 1
+        requiresChoice = invalidated || sourceIDs.count > 1 || sourceIDs.first.map(available) == false
         id = !requiresChoice && sourceIDs.count == 1 ? sourceIDs[0] : ""
     }
 }

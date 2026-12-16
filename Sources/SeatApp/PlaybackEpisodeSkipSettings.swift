@@ -46,25 +46,19 @@ struct PlaybackEpisodeSkipSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("本剧片头片尾").font(.headline)
-            Text("只应用于这部剧，在本机记住。每项支持 0–1800 秒，0 表示关闭。")
+            Text("此 Mac 为本剧所有单集记住以下设置。每项可设 0–1800 秒，0 表示关闭。")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            durationField("片头时长（秒）", text: $introText)
-            durationField("片尾时长（秒）", text: $outroText)
+            durationField("片头时长（秒）", text: $introText, timing: "下次开始播放时生效。续播位置超过片头时保持不变，手动回退仍可观看片头。")
+            durationField("片尾时长（秒）", text: $outroText, timing: "保存后立即生效。进入片尾时结束本集，开启“本次自动连播”后自动播放可用的下一集。")
             if draft == nil {
                 Text("请输入 0 到 1800 之间的整数秒数。")
                     .font(.caption).foregroundStyle(.orange)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("片头：下次开始播放时生效。超过片头的续播位置保持不变，手动回退可观看片头。")
-                Text("片尾：保存后本次播放即生效。播放进入片尾时结束本集；开启“自动播放下一集”后继续下一集。")
-            }.font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             Divider()
-            Text("当前设置：\(EpisodeSkipSettingsPresentation.summary(controller.seriesSkipSettings))")
+            Text("当前设置 · \(EpisodeSkipSettingsPresentation.summary(controller.seriesSkipSettings))")
                 .font(.caption).foregroundStyle(.secondary)
                 .accessibilityLabel("当前跳过设置，\(EpisodeSkipSettingsPresentation.summary(controller.seriesSkipSettings))")
             if let lastSaved, lastSaved == draft, lastSaved == controller.seriesSkipSettings {
@@ -93,14 +87,19 @@ struct PlaybackEpisodeSkipSettings: View {
         .disabled(!controller.canConfigureSeriesSkip)
     }
 
-    private func durationField(_ title: String, text: Binding<String>) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            TextField(title, text: text)
-                .textFieldStyle(.roundedBorder).monospacedDigit()
-                .multilineTextAlignment(.trailing).frame(width: 90)
-                .accessibilityLabel(title)
+    private func durationField(_ title: String, text: Binding<String>, timing: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                Spacer()
+                TextField(title, text: text)
+                    .textFieldStyle(.roundedBorder).monospacedDigit()
+                    .multilineTextAlignment(.trailing).frame(width: 90)
+                    .accessibilityLabel(title)
+                    .accessibilityHint(timing)
+            }
+            Text(timing).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

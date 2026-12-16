@@ -36,10 +36,12 @@ struct SeatApp: App {
                 .preferredColorScheme(.dark)
                 .tint(SeatStyle.accent)
                 .modifier(MainWindowLayout())
+                .modifier(WindowToolbarAlignment())
                 .onAppear { delegate.model = model; model.refresh() }
         }
         .defaultSize(width: MainWindowGeometry.preferredSize.width, height: MainWindowGeometry.preferredSize.height)
         .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             SeatNavigationCommands()
             CommandGroup(after: .newItem) {

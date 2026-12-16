@@ -138,6 +138,28 @@ final class SettingsViewTests: XCTestCase {
         XCTAssertEqual(reopened.applicationPreferences.seekForwardSeconds, 30)
     }
 
+    func testGeneralSettingsGroupHomeAndLibraryPreferences() async throws {
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        let model = makeModel(storage: SettingsFixtureStorage())
+        // Lay out all sections in one viewport to include every control in the native accessibility tree.
+        let host = makeHost(SettingsPageView(model: model, page: .general)
+            .background(Color(nsColor: .windowBackgroundColor)), size: NSSize(width: 620, height: 900))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.orderFront(nil)
+        try await settle(host.controller.view)
+        let expected = [
+            "settings-home-content", "settings-show-home-recommendations", "settings-auto-rotate-home-recommendations",
+            "settings-show-recent", "settings-library", "settings-library-sort", "settings-poster-size"
+        ]
+        let identifiers = accessibilityIdentifiers(in: host.controller.view)
+        XCTAssertEqual(identifiers.filter(expected.contains), expected)
+        try savePreviewIfRequested(host.controller.view, name: "settings-general-sections")
+    }
+
     func testPageResetPreservesOtherPagesAndSavedPersonalData() throws {
         var saved = SavedApplication()
         let connection = fixtureConnection()
@@ -375,16 +397,16 @@ final class SettingsViewTests: XCTestCase {
         (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrollViews(in: $0) }
     }
 
-    private func accessibilityIdentifiers(in view: NSView) -> Set<String> {
+    private func accessibilityIdentifiers(in view: NSView) -> [String] {
         var visited: Set<ObjectIdentifier> = []
-        var identifiers: Set<String> = []
+        var identifiers: [String] = []
         func walk(_ element: NSObject) {
             guard visited.insert(ObjectIdentifier(element)).inserted else { return }
             // SwiftUI exposes hosted accessibility nodes through AppKit selectors.
             // Some of those nodes do not declare NSAccessibilityProtocol conformance.
             if element.responds(to: NSSelectorFromString("accessibilityIdentifier")),
                let identifier = element.value(forKey: "accessibilityIdentifier") as? String {
-                identifiers.insert(identifier)
+                if !identifiers.contains(identifier) { identifiers.append(identifier) }
             }
             if element.responds(to: NSSelectorFromString("accessibilityChildren")),
                let children = element.value(forKey: "accessibilityChildren") as? [NSObject] {

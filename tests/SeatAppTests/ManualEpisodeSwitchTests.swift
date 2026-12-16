@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import XCTest
 import SeatCore
+import SeatPlayback
 @testable import SeatApp
 
 private final class ManualSwitchStorage: ApplicationPersisting {
@@ -59,7 +60,7 @@ final class ManualEpisodeSwitchTests: XCTestCase {
     private func decode(_ body: [String: Any]) throws -> MediaItem {
         try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: body))
     }
-    private func fixture(defaults: ApplicationPreferences = .init(),
+    private func fixture(defaults: ApplicationPreferences = .init(), requestedSource: String? = nil,
                          launch: ((MediaItem, ServerConnection, PlaybackMode, String?, Int64) async -> Void)? = nil)
         throws -> (ApplicationModel, NativePlaybackController) {
         let connection = ServerConnection(kind: .emby, name: "Test", baseURL: URL(string: "https://example.test")!,
@@ -74,7 +75,7 @@ final class ManualEpisodeSwitchTests: XCTestCase {
                                      playbackLauncher: launch)
         let first = try decode(json("e1", ticks: 100_000_000))
         let controller = NativePlaybackController(item: first, connection: connection, client: try model.client(for: connection),
-                                                   applicationPreferences: defaults) { _, _ in true }
+                                                   mediaSourceID: requestedSource, applicationPreferences: defaults) { _, _ in true }
         controller.episodeSequence = EpisodeSequence(seriesID: "show", episodes: [
             first, try decode(json("e2", episode: 2, ticks: 20_000_000)), try decode(json("e3", episode: 3))
         ])
@@ -125,6 +126,27 @@ final class ManualEpisodeSwitchTests: XCTestCase {
         XCTAssertEqual(launches, [Launch(id: "e1", ticks: 0)])
         XCTAssertNil(owner.episodeRecoveryChoice)
         XCTAssertNil(model.recoveryPrompt)
+    }
+
+    func testRestartKeepsThePlayingVersionOnlyForTheSameEpisode() async throws {
+        for target in ["e1", "e2"] {
+            var sources: [String?] = []
+            let (model, owner) = try fixture(requestedSource: "cut-a") { item, _, _, source, ticks in
+                XCTAssertEqual(item.id, target)
+                XCTAssertEqual(ticks, 0)
+                sources.append(source)
+            }
+            let engine = try LocalPlaybackEngine()
+            defer { engine.shutdown() }
+            await owner.restorePreferences(engine: engine, mediaSourceID: "cut-b")
+            XCTAssertEqual(owner.playingMediaSourceID, "cut-b")
+            var fresh = json(target, episode: target == "e1" ? 1 : 2, ticks: 450_000_000)
+            fresh["MediaSources"] = [["Id": "cut-a"], ["Id": "cut-b"]]
+            ManualSwitchProtocol.handler = { _ in .init(body: fresh) }
+            model.requestEpisodeSwitch(to: target, from: owner, fromBeginning: true)
+            try await waitUntil("The selected episode starts from the beginning") { !model.launchingPlayback }
+            XCTAssertEqual(sources, [target == "e1" ? "cut-b" : nil])
+        }
     }
 
     func testWatchedEpisodeStartsAtBeginningInsteadOfStaleEndPosition() async throws {
@@ -235,7 +257,10 @@ final class ManualEpisodeSwitchTests: XCTestCase {
 
     func testFailedCurrentEpisodeCanBeRetried() async throws {
         var launches: [Launch] = []
-        let (model, owner) = try fixture { item, _, _, _, ticks in launches.append(Launch(id: item.id, ticks: ticks)) }
+        let (model, owner) = try fixture(requestedSource: "chosen-cut") { item, _, _, source, ticks in
+            XCTAssertEqual(source, "chosen-cut", "Retry keeps the request when the player failed before negotiating a version")
+            launches.append(Launch(id: item.id, ticks: ticks))
+        }
         owner.errorMessage = "Test playback failure"
         let fresh = json("e1", ticks: 460_000_000)
         ManualSwitchProtocol.handler = { _ in .init(body: fresh) }

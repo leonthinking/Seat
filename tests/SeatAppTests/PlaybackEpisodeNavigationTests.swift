@@ -3,6 +3,22 @@ import SeatCore
 @testable import SeatApp
 
 final class PlaybackEpisodeNavigationTests: XCTestCase {
+    func testPlaybackSeasonLabelsUseOnlyUnambiguousSeasonMetadata() throws {
+        let episode = try item(#"{"Id":"episode","Name":"归来","Type":"Episode","SeasonId":"season","IndexNumber":1,"SeriesId":"show"}"#)
+        let season = try item(#"{"Id":"season","Name":"第二季","Type":"Season","IndexNumber":2,"SeriesId":"show"}"#)
+        var conflict = season
+        conflict.indexNumber = 5
+        var unrelated = conflict
+        unrelated.seriesID = "other"
+        func label(_ seasons: [MediaItem]) -> String {
+            let sequence = EpisodeSequence(seriesID: "show", episodes: [episode], seasons: seasons)
+            return EpisodeNavigationPresentation(for: episode, in: sequence).number(episode)
+        }
+        XCTAssertEqual(label([unrelated, season]), "第 2 季 · 第 1 集")
+        XCTAssertEqual(label([season, conflict]), "第 1 集", "Picker deduplication must not conceal a conflicting season number")
+        XCTAssertEqual(label([unrelated]), "第 1 集")
+    }
+
     func testOpeningPickerSelectsCurrentSeasonUsingResolvedMembership() throws {
         let special = try item(#"{"Id":"special","Type":"Season","Name":"Specials","IndexNumber":0,"SeriesId":"series"}"#)
         let season = try item(#"{"Id":"season-one","Type":"Season","Name":"Season 1","IndexNumber":1,"SeriesId":"series"}"#)

@@ -1,4 +1,5 @@
 import SwiftUI
+import SeatCore
 import SeatPlayback
 
 enum PlaybackTimeLabel {
@@ -46,6 +47,28 @@ enum PlaybackTrackLabel {
         if external { parts.append("外挂") }
         if forced { parts.append("强制") }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// Language defaults are captured at the start of a playback session, including
+/// when returning to them after a manual choice in the same window.
+struct PlaybackTrackMenuPresentation {
+    let scope: String
+    let defaults: ApplicationPreferences
+
+    init(item: MediaItem, defaults: ApplicationPreferences) {
+        scope = item.type == "Episode" ? "本集当前版本" : "本片当前版本"
+        self.defaults = defaults
+    }
+
+    var audioDefault: String {
+        "跟随应用默认（\(defaults.preferredAudioLanguage?.label ?? "媒体默认")）"
+    }
+
+    var subtitleDefault: String {
+        let choice = defaults.subtitleMode == .preferredLanguage
+            ? defaults.preferredSubtitleLanguage.label : defaults.subtitleMode.label
+        return "跟随应用默认（\(choice)）"
     }
 }
 
@@ -187,6 +210,7 @@ private struct PlaybackActionLayout: Layout {
 struct LocalPlaybackControls: View {
     @ObservedObject var controller: NativePlaybackController
     @ObservedObject var interaction: PlaybackInteractionController
+    var availableWidth: CGFloat = .infinity
     var materialPolicy: SeatMaterialPolicy? = nil
     @State private var showingSubtitleSettings = false
     @State private var showingVolume = false
@@ -197,6 +221,9 @@ struct LocalPlaybackControls: View {
     @State private var scrubPosition: Double?
     private var position: Double { scrubPosition ?? controller.manualSeekTarget ?? controller.elapsedSeconds }
     private var hasDuration: Bool { controller.durationSeconds.isFinite && controller.durationSeconds > 0 }
+    private var trackMenu: PlaybackTrackMenuPresentation {
+        PlaybackTrackMenuPresentation(item: controller.item, defaults: controller.playbackDefaults)
+    }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -239,16 +266,12 @@ struct LocalPlaybackControls: View {
         }
         .help("展开完整播控栏")
         .popover(isPresented: $showingCompactOptions) {
-            VStack(spacing: 12) {
-                expandedControls
-                if controller.item.type == "Episode" {
-                    Divider()
-                    PlaybackEpisodeNavigation(controller: controller, interaction: interaction, showsTransport: false)
-                }
-            }
-            .buttonStyle(.plain).menuStyle(.button).menuIndicator(.hidden)
-            .padding(14).frame(width: 360)
-            .preferredColorScheme(.dark)
+            // The header owns the episode picker and any pending resume choice,
+            // even when both the dock and header use their compact presentation.
+            expandedControls
+                .buttonStyle(.plain).menuStyle(.button).menuIndicator(.hidden)
+                .padding(14).frame(width: 360)
+                .preferredColorScheme(.dark)
         }
     }
 
@@ -267,6 +290,7 @@ struct LocalPlaybackControls: View {
                 HStack(spacing: 4) {
                     subtitleMenu
                     audioMenu
+                    Divider().frame(height: 18).accessibilityHidden(true)
                     settingsMenu
                     Button { interaction.toggleFullScreen() } label: {
                         toolbarIcon(fullScreenTitle, symbol: interaction.isFullScreen
@@ -327,12 +351,13 @@ struct LocalPlaybackControls: View {
     }
 
     private var transportControls: some View {
-        HStack(spacing: 5) {
-            if controller.item.type == "Episode" { episodeStep(previous: true) }
+        let steps = controller.episodeNavigation
+        return HStack(spacing: 5) {
+            if steps.hasAdjacentEpisode { episodeStep(steps.previous, previous: true) }
             seekButton(.backward)
             playPauseButton
             seekButton(.forward)
-            if controller.item.type == "Episode" { episodeStep(previous: false) }
+            if steps.hasAdjacentEpisode { episodeStep(steps.next, previous: false) }
         }
     }
 
@@ -383,12 +408,15 @@ struct LocalPlaybackControls: View {
                     }
                 }.disabled(!controller.canSeek)
             }
-            aspectMenu
-            Button("窗口适配画面") { controller.fitWindowToVideo() }
-                .disabled(!controller.canFitWindowToVideo || interaction.isFullScreen)
-            Button(interaction.controlsAtTop ? "将播控栏移到底部" : "将播控栏移到顶部") {
-                interaction.controlsAtTop.toggle()
-                interaction.activity()
+            if controller.localEngine != nil { aspectMenu }
+            Section("当前窗口") {
+                if !interaction.isFullScreen, controller.canFitWindowToVideo {
+                    Button("窗口适配画面") { controller.fitWindowToVideo() }
+                }
+                Button(interaction.controlsAtTop ? "将播控栏移到底部" : "将播控栏移到顶部") {
+                    interaction.controlsAtTop.toggle()
+                    interaction.activity()
+                }
             }
             Divider()
             Button("播放帮助与键盘快捷键") { showingKeyboardHelp = true }
@@ -421,15 +449,18 @@ struct LocalPlaybackControls: View {
         .disabled(engine == nil || changingAspect)
     }
 
-    private func episodeStep(previous: Bool) -> some View {
-        let target = previous ? controller.episodeSequence?.previous(before: controller.item.id)
-                              : controller.episodeSequence?.next(after: controller.item.id)
+    @ViewBuilder private func episodeStep(_ target: MediaItem?, previous: Bool) -> some View {
         let title = previous ? "上一集" : "下一集"
-        return Button {
-            if let target { controller.selectEpisode(id: target.id) }
-        } label: { toolbarIcon(title, symbol: previous ? "backward.end.fill" : "forward.end.fill") }
-        .disabled(!controller.canSelectEpisode || target == nil)
-        .help(title)
+        if let target {
+            Button { controller.selectEpisode(id: target.id) } label: {
+                toolbarIcon(title, symbol: previous ? "backward.end.fill" : "forward.end.fill")
+            }
+            .disabled(!controller.canSelectEpisode)
+            .help("\(title) · \(controller.episodeNavigation.number(target))")
+        } else {
+            // Leave the play button centered at either end of a series.
+            Color.clear.frame(width: 34, height: 34).allowsHitTesting(false).accessibilityHidden(true)
+        }
     }
 
     private func seekButton(_ direction: PlaybackSeekDirection) -> some View {
@@ -448,9 +479,17 @@ struct LocalPlaybackControls: View {
     }
 
     private func trackMenuLabel(_ title: String, symbol: String) -> some View {
-        Label(title, systemImage: symbol).labelStyle(.titleAndIcon)
+        // Keep the two readable names and a 34-point target. Omitting just the
+        // icons lets the track and volume groups share a row in a portrait window.
+        Group {
+            if availableWidth < 380 && !showingCompactOptions {
+                Text(title)
+            } else {
+                Label(title, systemImage: symbol).labelStyle(.titleAndIcon)
+            }
+        }
             .font(.system(size: 13, weight: .medium))
-            .padding(.horizontal, 4).frame(minHeight: 34).contentShape(Rectangle())
+            .padding(.horizontal, 4).frame(minWidth: 34, minHeight: 34).contentShape(Rectangle())
             .accessibilityElement(children: .ignore).accessibilityLabel(title)
     }
     private func rateLabel(_ rate: Double) -> String { String(format: "%g×", rate) }
@@ -475,32 +514,37 @@ struct LocalPlaybackControls: View {
     }
     private var audioMenu: some View {
         Menu {
-            Button { Task { await controller.useApplicationAudioSelection() } } label: {
-                trackLabel("按应用偏好选择", selected: controller.followsApplicationAudio)
+            Section("\(trackMenu.scope) · 在此 Mac 记住选择") {
+                Button { Task { await controller.useApplicationAudioSelection() } } label: {
+                    trackLabel(trackMenu.audioDefault, selected: controller.followsApplicationAudio)
+                }
             }
-            Divider()
             if controller.audioTracks.isEmpty { Text("没有可用音轨") }
-            ForEach(controller.audioTracks) { track in
-                Button { Task { await controller.selectAudioTrack(track.id) } } label: {
-                    trackLabel(PlaybackTrackLabel.text(track), selected: controller.selectedAudioTrackID == track.id)
+            else {
+                Section("可用音轨") {
+                    ForEach(controller.audioTracks) { track in
+                        Button { Task { await controller.selectAudioTrack(track.id) } } label: {
+                            trackLabel(PlaybackTrackLabel.text(track), selected: controller.selectedAudioTrackID == track.id)
+                        }
+                    }
                 }
             }
         } label: { trackMenuLabel("音轨", symbol: "waveform") }
         .fixedSize().disabled(controller.changingTrack)
         .background(SeatSidebarGeometry(id: "音轨"))
-        .help("音轨")
+        .help("音轨 · \(trackMenu.scope)的选择会保存在此 Mac 上")
     }
     private var subtitleMenu: some View {
         Menu {
-            Button { Task { await controller.useApplicationSubtitleSelection() } } label: {
-                trackLabel("按应用偏好选择", selected: controller.followsApplicationSubtitle)
+            Section("\(trackMenu.scope) · 在此 Mac 记住选择") {
+                Button { Task { await controller.useApplicationSubtitleSelection() } } label: {
+                    trackLabel(trackMenu.subtitleDefault, selected: controller.followsApplicationSubtitle)
+                }
             }
-            Divider()
-            Button { Task { await controller.selectSubtitleTrack(nil) } } label: {
-                trackLabel("关闭字幕", selected: controller.selectedSubtitleTrackID == nil)
-            }
-            if !controller.subtitleTracks.isEmpty {
-                Divider()
+            Section("可用字幕") {
+                Button { Task { await controller.selectSubtitleTrack(nil) } } label: {
+                    trackLabel("关闭字幕", selected: controller.selectedSubtitleTrackID == nil)
+                }
                 ForEach(controller.subtitleTracks) { track in
                     Button { Task { await controller.selectSubtitleTrack(track.id) } } label: {
                         trackLabel(PlaybackTrackLabel.text(track), selected: controller.selectedSubtitleTrackID == track.id)
@@ -508,7 +552,6 @@ struct LocalPlaybackControls: View {
                 }
             }
             if !controller.serverSubtitles.isEmpty {
-                Divider()
                 Section("服务器外挂字幕") {
                     ForEach(controller.serverSubtitles) { subtitle in
                         Button { Task { await controller.selectServerSubtitle(subtitle) } } label: {
@@ -523,7 +566,7 @@ struct LocalPlaybackControls: View {
         } label: { trackMenuLabel("字幕", symbol: "captions.bubble") }
         .fixedSize().disabled(controller.changingTrack)
         .background(SeatSidebarGeometry(id: "字幕"))
-        .help("字幕")
+        .help("字幕 · \(trackMenu.scope)的选择会保存在此 Mac 上")
         .popover(isPresented: $showingSubtitleSettings, arrowEdge: .bottom) {
             SubtitleSettingsPanel(controller: controller)
         }
@@ -542,9 +585,12 @@ private struct SubtitleSettingsPanel: View {
             HStack {
                 Text("字幕设置").font(.headline)
                 Spacer()
-                Button("外观使用应用默认") { Task { await controller.useApplicationSubtitleDefaults() } }
+                Button("恢复默认外观") { Task { await controller.useApplicationSubtitleDefaults() } }
                     .help("字号和样式改为继承应用默认，保留时间偏移与音轨、字幕选择。")
             }
+            let scope = PlaybackTrackMenuPresentation(item: controller.item, defaults: controller.playbackDefaults).scope
+            Text("\(scope) · 调整立即生效，并在此 Mac 上记住。")
+                .font(.caption).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("字幕时间")
@@ -589,7 +635,7 @@ private struct SubtitleSettingsPanel: View {
                      : "保留原样式时按比例缩放；其他样式会覆盖 ASS 的字体和颜色。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.disabled(controller.selectedSubtitleIsBitmap)
-            Text("手动调整会为这部影片记住；“外观使用应用默认”只恢复字号和样式的继承。").font(.caption).foregroundStyle(.secondary)
+            Text("恢复默认外观会沿用打开窗口时的默认字号和样式，保留时间偏移及字幕、音轨选择。").font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let message = controller.trackMessage {
                 Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)

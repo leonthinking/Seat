@@ -93,7 +93,7 @@ struct ToolbarGoMenu: View {
             .accessibilityLabel("前往")
         }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
-        .navigationControlGlass()
+        .toolbarMenuSurface()
         .accessibilityLabel("前往")
         .accessibilityValue(model.detail?.name ?? BrowseDestination(rawValue: model.page)?.title ?? "")
         .help("前往常用页面、片库、管理服务器或设置")
@@ -136,18 +136,21 @@ struct HomeToolbarLibraryPicker: View {
                     }
                     .disabled(model.selectedLibrary == nil)
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text(title).lineLimit(1).truncationMode(.middle)
-                        Image(systemName: "chevron.up.chevron.down").font(.caption.bold()).accessibilityHidden(true)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).accessibilityHidden(true)
                     }
-                    .padding(.horizontal, 13).frame(height: 36)
+                    .padding(.horizontal, 12).frame(height: 36)
+                    // Use the current title's ideal width, capped for long
+                    // library names. Extra window space belongs to the spacer.
                     .frame(maxWidth: maxWidth)
+                    .fixedSize(horizontal: true, vertical: false)
                     .contentShape(Capsule())
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(title)
                 }
                 .menuStyle(.button).menuIndicator(.hidden)
-                .navigationControlGlass()
+                .toolbarMenuSurface()
                 .accessibilityLabel("当前片库")
                 .accessibilityValue(titles[model.selectedLibraryID] ?? "选择片库")
                 .accessibilityHint("切换首页片库，同步更新片库精选和最近添加")
@@ -161,12 +164,23 @@ struct HomeToolbarLibraryPicker: View {
                         .padding(.horizontal, 13).frame(height: 36).contentShape(Capsule())
                 }
                 .disabled(model.libraryListPending)
-                .navigationControlGlass()
+                .toolbarMenuSurface()
                 .help(model.libraryListPending ? "正在读取片库…" : "重新登录以选择片库")
             }
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("toolbar-library")
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func toolbarMenuSurface() -> some View {
+        if #available(macOS 26, *) {
+            navigationControlGlass()
+        } else {
+            modifier(ToolbarCapsuleBackground())
+        }
     }
 }
 

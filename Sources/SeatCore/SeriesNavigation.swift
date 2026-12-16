@@ -12,8 +12,9 @@ public struct EpisodeSequence: Sendable {
     public let orderedEpisodes: [MediaItem]
     /// Season picker entries: unique actual IDs, ordered by valid season number.
     public let displaySeasons: [MediaItem]
-    // Keep the original metadata so display deduplication cannot hide ambiguous season mappings.
-    private let seasons: [MediaItem]
+    // The player needs all matching season records, including conflicting
+    // duplicates that are deliberately hidden from the season picker.
+    package let seasons: [MediaItem]
     private let coordinates: [String: Coordinate]
     private let duplicateIDs: Set<String>
 

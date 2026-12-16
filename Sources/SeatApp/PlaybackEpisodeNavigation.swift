@@ -1,7 +1,24 @@
 import SwiftUI
 import SeatCore
 
-enum EpisodeNavigationPresentation {
+struct EpisodeNavigationPresentation {
+    let previous: MediaItem?
+    let next: MediaItem?
+    private let seasonsByID: [String: [MediaItem]]
+
+    init(for item: MediaItem, in sequence: EpisodeSequence?) {
+        previous = item.type == "Episode" ? sequence?.previous(before: item.id) : nil
+        next = item.type == "Episode" ? sequence?.next(after: item.id) : nil
+        seasonsByID = Dictionary(grouping: sequence?.seasons ?? [], by: \.id)
+    }
+
+    var hasAdjacentEpisode: Bool { previous != nil || next != nil }
+
+    func number(_ item: MediaItem) -> String {
+        let seasons = (item.seasonID ?? item.parentID).flatMap { seasonsByID[$0] } ?? []
+        return EpisodeDisplay.number(item, seasons: seasons)
+    }
+
     static func episodes(in sequence: EpisodeSequence, selectedSeasonID: String) -> [MediaItem] {
         guard !selectedSeasonID.isEmpty,
               sequence.displaySeasons.contains(where: { $0.id == selectedSeasonID }) else {
@@ -39,57 +56,60 @@ struct PlaybackEpisodeNavigation: View {
     private let skipSettingsOwner = "episode-skip-settings"
 
     var body: some View {
+        let hasEpisodes = controller.episodeSequence?.orderedEpisodes.isEmpty == false
+        let steps = controller.episodeNavigation
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if showsTransport {
-                    Button {
-                        if let previous = controller.episodeSequence?.previous(before: controller.item.id) {
-                            select(previous)
+            if hasEpisodes || controller.supportsSeriesSkip {
+                HStack(spacing: 10) {
+                    if hasEpisodes {
+                        if showsTransport, let previous = steps.previous {
+                            episodeButton(previous, title: "上一集", symbol: "backward.end.fill")
                         }
-                    } label: {
-                        Label("上一集", systemImage: "backward.end.fill")
-                    }
-                    .disabled(!controller.canSelectEpisode || controller.episodeSequence?.previous(before: controller.item.id) == nil)
-                    .help("保存当前集进度，播放上一集")
-                    .accessibilityLabel("上一集")
-                }
-
-                Button { showingEpisodes.toggle() } label: {
-                    Label("选集", systemImage: "list.bullet")
-                }
-                .disabled(!controller.canSelectEpisode)
-                .accessibilityLabel("播放器内选集")
-                .popover(isPresented: $showingEpisodes, arrowEdge: .bottom) {
-                    if let sequence = controller.episodeSequence { episodePicker(sequence) }
-                }
-
-                if showsTransport {
-                    Button {
-                        if let next = controller.episodeSequence?.next(after: controller.item.id) {
-                            select(next)
+                        Button { showingEpisodes.toggle() } label: {
+                            episodeLabel("选集", symbol: "list.bullet")
                         }
-                    } label: {
-                        Label("下一集", systemImage: "forward.end.fill")
+                        .disabled(!controller.canSelectEpisode)
+                        .accessibilityLabel("播放器内选集")
+                        .help("选集，当前为\(steps.number(controller.item))")
+                        .popover(isPresented: $showingEpisodes, arrowEdge: .bottom) {
+                            if let sequence = controller.episodeSequence { episodePicker(sequence) }
+                        }
+                        if showsTransport, let next = steps.next {
+                            episodeButton(next, title: "下一集", symbol: "forward.end.fill")
+                        }
                     }
-                    .disabled(!controller.canSelectEpisode || controller.episodeSequence?.next(after: controller.item.id) == nil)
-                    .help("保存当前集进度，播放下一集")
-                    .accessibilityLabel("下一集")
+                    if controller.supportsSeriesSkip {
+                        if hasEpisodes { Divider().frame(height: 16).opacity(0.35) }
+                        Button { showingSkipSettings.toggle() } label: {
+                            episodeLabel("本剧片头片尾", symbol: "forward.frame")
+                        }
+                        .disabled(!controller.canConfigureSeriesSkip)
+                        .help("此 Mac 记住本剧设置。片头下次播放生效，片尾保存后生效。")
+                        .accessibilityLabel("本剧片头片尾设置")
+                        .popover(isPresented: $showingSkipSettings, arrowEdge: .bottom) {
+                            PlaybackEpisodeSkipSettings(controller: controller)
+                        }
+                    }
+                    if let next = steps.next {
+                        Divider().frame(height: 16).opacity(0.35)
+                        HStack(spacing: 6) {
+                            // A switch rendered over video can omit its implicit caption.
+                            // Keep the visible title and the native switch's accessible name explicit.
+                            Text("本次自动连播")
+                                .foregroundStyle(.white)
+                                .background(SeatSidebarGeometry(id: "player-autoplay-caption"))
+                                .accessibilityHidden(true)
+                            Toggle("本次自动连播", isOn: $controller.autoPlayNextEpisode)
+                                .labelsHidden().toggleStyle(.switch)
+                                .accessibilityLabel("本次自动连播")
+                                .disabled(controller.switchingEpisode)
+                        }
+                        .help("本集结束后自动播放\(steps.number(next))。仅本次播放和连续选集生效。")
+                    }
                 }
-
-                Button { showingSkipSettings.toggle() } label: {
-                    Label("片头片尾", systemImage: "forward.frame")
-                }
-                .disabled(!controller.canConfigureSeriesSkip)
-                .help("为这部剧设置跳过片头和片尾的时长")
-                .accessibilityLabel("片头片尾设置")
-                .popover(isPresented: $showingSkipSettings, arrowEdge: .bottom) {
-                    PlaybackEpisodeSkipSettings(controller: controller)
-                }
-
-                Spacer(minLength: 0)
-                Toggle("自动播放下一集", isOn: $controller.autoPlayNextEpisode)
-                    .toggleStyle(.checkbox).font(.caption)
-            }.controlSize(.small).buttonStyle(.borderless)
+                .font(.system(size: 13, weight: .medium))
+                .controlSize(.small).buttonStyle(.plain)
+            }
 
             if controller.switchingEpisode {
                 HStack(spacing: 8) {
@@ -99,7 +119,7 @@ struct PlaybackEpisodeNavigation: View {
                 }
             }
 
-            if controller.episodeSequence == nil {
+            if !hasEpisodes {
                 Text("暂时没有完整分集列表，请返回剧集详情重新加载。")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -124,6 +144,21 @@ struct PlaybackEpisodeNavigation: View {
             interaction.setPopoverOpen(false, owner: recoveryOwner)
             interaction.setPopoverOpen(false, owner: skipSettingsOwner)
         }
+    }
+
+    private func episodeLabel(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .foregroundStyle(.white)
+            .frame(minHeight: 28).contentShape(Rectangle())
+    }
+
+    private func episodeButton(_ episode: MediaItem, title: String, symbol: String) -> some View {
+        Button { select(episode) } label: {
+            episodeLabel(title, symbol: symbol)
+        }
+        .disabled(!controller.canSelectEpisode)
+        .help("保存当前集进度，播放\(controller.episodeNavigation.number(episode))")
+        .accessibilityLabel(title)
     }
 
     private func episodePicker(_ sequence: EpisodeSequence) -> some View {
@@ -164,30 +199,35 @@ struct PlaybackEpisodeNavigation: View {
 
     private func episodeRow(_ episode: MediaItem) -> some View {
         let current = episode.id == controller.item.id
+        let number = controller.episodeNavigation.number(episode)
+        let title = EpisodeDisplay.distinctTitle(episode, number: number)
+        let description = [number, title].compactMap { $0 }.joined(separator: "，")
         return HStack(spacing: 10) {
             Button { select(episode) } label: {
                 HStack(spacing: 10) {
                     Image(systemName: current ? "play.circle.fill" : "play.circle")
                         .font(.system(size: 20)).foregroundStyle(current ? Color.accentColor : Color.secondary)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(episode.name.isEmpty ? EpisodeDisplay.number(episode) : episode.name)
+                        Text(title ?? number)
                             .font(.system(size: 13, weight: .medium)).lineLimit(1)
-                        HStack(spacing: 7) {
-                            Text(EpisodeDisplay.number(episode))
-                            if current { Text("当前集").foregroundStyle(Color.accentColor) }
-                        }.font(.caption).foregroundStyle(.secondary)
+                        if title != nil || current {
+                            HStack(spacing: 7) {
+                                if title != nil { Text(number) }
+                                if current { Text("当前集").foregroundStyle(Color.accentColor) }
+                            }.font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled((current && controller.isActive) || !controller.canSelectEpisode)
-            .accessibilityLabel("\(EpisodeDisplay.number(episode))，\(episode.name)，\(current ? "当前集" : "播放本集")")
+            .accessibilityLabel("\(description)，\(current ? "当前集" : "播放本集")")
 
             Button("从头播放") { select(episode, fromBeginning: true) }
                 .buttonStyle(.borderless).font(.caption)
                 .disabled(!controller.canSelectEpisode)
-                .accessibilityLabel("\(EpisodeDisplay.number(episode))，\(episode.name)，从头播放")
+                .accessibilityLabel("\(description)，从头播放")
         }
         .padding(.horizontal, 10).padding(.vertical, 10)
         .background(current ? Color.accentColor.opacity(0.12) : Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))

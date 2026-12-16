@@ -11,7 +11,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         let controller = try makeController()
         for width: CGFloat in [280, 320, 350, 390, 480, 500, 700, 1024, 1600, 2560] {
             var frames: [String: CGRect] = [:]
-            let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController())
+            let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(), availableWidth: width)
                 .frame(width: width, height: 220)
                 .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
             let host = NSHostingController(rootView: root)
@@ -35,6 +35,9 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(dock.minX, 0)
             XCTAssertLessThanOrEqual(dock.maxX, width)
             XCTAssertFalse(leading.intersects(trailing), "Side controls overlap at width \(width)")
+            if width >= 320 {
+                XCTAssertEqual(leading.midY, trailing.midY, accuracy: 1, "The compact track labels keep utility controls on one row")
+            }
             if width >= 700 {
                 XCTAssertEqual(leading.midY, transport.midY, accuracy: 1)
                 XCTAssertLessThan(leading.maxX, transport.minX)
@@ -141,6 +144,226 @@ final class PlaybackChromeLayoutTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(frame.height, 32, "\(title) must be easy to click")
             }
             XCTAssertGreaterThan(try XCTUnwrap(actions["播放"]).height, try XCTUnwrap(actions[forward]).height)
+        }
+    }
+
+    @MainActor
+    func testEpisodeOptionsStayReachableAcrossWidthsAndEngines() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        for (type, local) in [("Movie", true), ("Episode", true), ("Movie", false), ("Episode", false)] {
+            let controller = try makeController(type: type)
+            if local {
+                let engine = try LocalPlaybackEngine()
+                await controller.restorePreferences(engine: engine, mediaSourceID: "fixture")
+            }
+            controller.preparing = false
+            let owner = PlaybackWindowController(controller: controller, onClosing: { _ in }, onClose: { _ in })
+            let window = try XCTUnwrap(owner.window)
+            defer {
+                owner.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+                window.delegate = nil
+                window.close()
+                controller.localEngine?.shutdown()
+            }
+            window.minSize = NSSize(width: 1, height: 1)
+            window.orderFront(nil)
+            let view = try XCTUnwrap(window.contentView)
+            let engineName = local ? "local" : "system"
+            let episodeOptions = ["播放器内选集", "本剧片头片尾设置", "本次自动连播"]
+            for width in [1000, 320, 175] {
+                window.setContentSize(NSSize(width: width, height: 540))
+                view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(80))
+                let nodes = snapshot(view)
+                let prefix = "player-\(engineName)-\(type)-\(width)"
+                try savePreviewIfRequested(view, name: prefix)
+                let compact = nodes.filter { $0.name == "分集控制" }
+                let localMenu = nodes.filter { $0.name == "更多播放选项" }
+                XCTAssertEqual(localMenu.count, local ? 1 : 0, prefix)
+                if type == "Movie" {
+                    for title in episodeOptions + ["分集控制", "上一集", "下一集"] {
+                        XCTAssertFalse(nodes.contains { $0.name == title }, "\(prefix) should not show \(title)")
+                    }
+                    continue
+                }
+                var visible = nodes
+                if width == 1000 { XCTAssertTrue(compact.isEmpty, prefix) }
+                if width == 175 { XCTAssertEqual(compact.count, 1, prefix) }
+                if let opener = compact.first?.element {
+                    let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+                    XCTAssertTrue((opener as AnyObject).accessibilityPerformPress?() == true)
+                    visible += try await popoverNodes(after: before, containing: "播放器内选集")
+                }
+                for title in episodeOptions {
+                    XCTAssertEqual(visible.filter { $0.name == title }.count, 1, "\(prefix) should show one \(title)")
+                }
+                for title in ["上一集", "下一集"] {
+                    // Only the compact local dock puts transport in a second popover.
+                    XCTAssertEqual(visible.filter { $0.name == title }.count, local && width == 175 ? 0 : 1, prefix)
+                }
+                if let opener = compact.first?.element {
+                    _ = (opener as AnyObject).accessibilityPerformPress?()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testAutoplayCaptionIsLegibleAndItsSwitchChangesOnlyThisWindow() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        let controller = try makeController()
+        controller.preparing = false
+        var frames: [String: CGRect] = [:]
+        let root = PlaybackEpisodeHeader(controller: controller, interaction: PlaybackInteractionController())
+            .frame(width: 700, height: 80)
+            .background(Color.black)
+            .background(SeatSidebarGeometry(id: "episode-stage"))
+            .preferredColorScheme(.dark)
+            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.contentViewController = nil; window.close() }
+        window.orderFront(nil)
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        let origin = try XCTUnwrap(frames["episode-stage"]).origin
+        let caption = try XCTUnwrap(frames["player-autoplay-caption"]).offsetBy(dx: -origin.x, dy: -origin.y)
+        let bitmap = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
+        host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
+        let contrast = try renderedContrast(bitmap, in: caption, viewSize: host.view.bounds.size)
+        XCTAssertGreaterThan(contrast, 4.5, "The visible caption must be legible independently of the native switch")
+        let switches = snapshot(host.view).filter { $0.name == "本次自动连播" }
+        XCTAssertEqual(switches.map(\.role), [NSAccessibility.Role.checkBox.rawValue])
+        let toggle = try XCTUnwrap(switches.first?.element)
+        let original = controller.autoPlayNextEpisode
+        _ = (toggle as AnyObject).accessibilityPerformPress?()
+        XCTAssertEqual(controller.autoPlayNextEpisode, !original)
+        XCTAssertEqual(controller.playbackDefaults.autoPlayNextEpisode, original)
+        try savePreviewIfRequested(host.view, name: "player-autoplay")
+    }
+
+    @MainActor
+    func testEpisodeActionsReflectAvailableSequenceAndSeriesIdentity() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        let controller = try makeController()
+        controller.preparing = false
+        controller.episodeSequence = nil
+        controller.configureSeriesSkip(nil)
+        let host = NSHostingController(rootView: PlaybackEpisodeNavigation(
+            controller: controller, interaction: PlaybackInteractionController()).frame(width: 650))
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.contentViewController = nil; window.close() }
+        window.orderFront(nil)
+
+        func actions() async throws -> Set<String> {
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+            let names = Set(snapshot(host.view).map(\.name))
+            return names.intersection(["上一集", "下一集", "播放器内选集", "本剧片头片尾设置", "本次自动连播"])
+        }
+        var available = try await actions()
+        XCTAssertTrue(available.isEmpty)
+        controller.configureSeriesSkip(.init(load: { .init() }, save: { _ in }))
+        available = try await actions()
+        XCTAssertEqual(available, ["本剧片头片尾设置"])
+        var previous = controller.item
+        previous.id = "previous"
+        previous.indexNumber = 1
+        controller.episodeSequence = EpisodeSequence(seriesID: "fixture", episodes: [previous, controller.item])
+        available = try await actions()
+        XCTAssertEqual(available, ["上一集", "播放器内选集", "本剧片头片尾设置"])
+        previous.indexNumber = 3
+        controller.episodeSequence = EpisodeSequence(seriesID: "fixture", episodes: [controller.item, previous])
+        available = try await actions()
+        XCTAssertEqual(available, ["下一集", "播放器内选集", "本剧片头片尾设置", "本次自动连播"])
+    }
+
+    @MainActor
+    func testSeasonIDDisambiguatesIdenticalTitlesInEpisodePickerAndPlaybackInformation() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        let seasons = try JSONDecoder().decode([MediaItem].self, from: Data(#"""
+            [{"Id":"s1","Name":"春","Type":"Season","IndexNumber":1,"SeriesId":"show"},
+             {"Id":"s2","Name":"夏","Type":"Season","IndexNumber":2,"SeriesId":"show"}]
+            """#.utf8))
+        let episodes = try JSONDecoder().decode([MediaItem].self, from: Data(#"""
+            [{"Id":"e1","Name":"归来","Type":"Episode","SeasonId":"s1","IndexNumber":1,"SeriesId":"show"},
+             {"Id":"e2","Name":"归来","Type":"Episode","SeasonId":"s2","IndexNumber":1,"SeriesId":"show"},
+             {"Id":"e3","Name":"第 2 集","Type":"Episode","SeasonId":"s1","IndexNumber":2,"SeriesId":"show"},
+             {"Id":"e4","Name":"","Type":"Episode","SeasonId":"s2","IndexNumber":2,"SeriesId":"show"}]
+            """#.utf8))
+        // If the playing item is absent from the server's episode list the
+        // picker opens on all seasons. Its own SeasonId is still authoritative.
+        var playing = episodes[1]
+        playing.id = "playing"
+        playing.indexNumber = 3
+        let connection = try makeController().connection
+        let controller = NativePlaybackController(item: playing, connection: connection,
+            client: MediaServerClient(connection: connection, token: "", deviceID: "fixture")) { _, _ in true }
+        controller.episodeSequence = EpisodeSequence(seriesID: "show", episodes: episodes, seasons: seasons)
+        controller.preparing = false
+        let interaction = PlaybackInteractionController()
+        let root = VStack {
+            PlaybackInformationView(controller: controller, interaction: interaction)
+            PlaybackEpisodeNavigation(controller: controller, interaction: interaction)
+        }.frame(width: 560, height: 400)
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.contentViewController = nil; window.close() }
+        window.orderFront(nil)
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        let nodes = snapshot(host.view)
+        XCTAssertEqual(nodes.filter { $0.name == "当前集" }.map(\.value), ["第 2 季 · 第 3 集"])
+        let opener = try XCTUnwrap(nodes.first { $0.name == "播放器内选集" }?.element)
+        let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        XCTAssertTrue((opener as AnyObject).accessibilityPerformPress?() == true)
+        let choices = try await popoverNodes(after: before, containing: "第 1 季 · 第 1 集，归来，播放本集")
+        for season in [1, 2] {
+            for action in ["播放本集", "从头播放"] {
+                let expected = "第 \(season) 季 · 第 1 集，归来，\(action)"
+                XCTAssertEqual(choices.filter { $0.name == expected && $0.role == NSAccessibility.Role.button.rawValue }.count, 1, expected)
+                let numbered = "第 \(season) 季 · 第 2 集，\(action)"
+                XCTAssertEqual(choices.filter { $0.name == numbered && $0.role == NSAccessibility.Role.button.rawValue }.count, 1,
+                               "A duplicate or empty title must leave just the coordinates and action: \(numbered)")
+            }
+        }
+    }
+
+    @MainActor
+    func testPlaybackInformationUsesTheEffectiveVersion() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        let sources = try JSONDecoder().decode([MediaSource].self, from: Data(#"""
+            [{"Id":"first","Name":"影院版"},
+             {"Id":"second","Name":"加长版","MediaStreams":[{"Type":"Video","Width":3840,"Height":2160}]}]
+            """#.utf8))
+        let cases: [(String, String?)] = [("second", "版本 2 · 加长版 · 3840 × 2160"), ("missing", nil)]
+        for (loaded, expected) in cases {
+            let controller = try makeController(sources: sources, requestedSource: "first")
+            XCTAssertNil(controller.playingMediaSourceID, "The requested version is not evidence of playback")
+            let engine = try LocalPlaybackEngine()
+            defer { engine.shutdown() }
+            await controller.restorePreferences(engine: engine, mediaSourceID: loaded)
+            controller.preparing = false
+            let host = NSHostingController(rootView: PlaybackInformationView(
+                controller: controller, interaction: PlaybackInteractionController()))
+            let window = NSWindow(contentViewController: host)
+            window.isReleasedWhenClosed = false
+            defer { window.contentViewController = nil; window.close() }
+            window.orderFront(nil)
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+            let nodes = snapshot(host.view)
+            XCTAssertEqual(nodes.filter { $0.name == "当前版本" }.map(\.value), [expected].compactMap { $0 })
+            XCTAssertEqual(nodes.filter { $0.name == "当前集" }.map(\.value), [EpisodeDisplay.number(controller.item)])
+            try savePreviewIfRequested(host.view, name: "player-info-\(loaded)")
         }
     }
 
@@ -698,11 +921,35 @@ final class PlaybackChromeLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func makeController(type: String = "Episode", save: @escaping (Int64, Bool) -> Bool = { _, _ in true }) throws -> NativePlaybackController {
-        let item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"fixture","Name":"Test title","Type":"\#(type)","IndexNumber":2,"ParentIndexNumber":1}"#.utf8))
+    private func savePreviewIfRequested(_ view: NSView, name: String) throws {
+        guard let directory = ProcessInfo.processInfo.environment["SEATSIX_UI_PREVIEW_DIRECTORY"], directory.hasPrefix("/") else { return }
+        let url = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try data.write(to: url.appendingPathComponent("\(name).png"))
+    }
+
+    @MainActor
+    private func makeController(type: String = "Episode", sources: [MediaSource] = [], requestedSource: String? = nil,
+                                save: @escaping (Int64, Bool) -> Bool = { _, _ in true }) throws -> NativePlaybackController {
+        var item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"fixture","Name":"Test title","Type":"\#(type)","IndexNumber":2,"ParentIndexNumber":1}"#.utf8))
+        item.mediaSources = sources
         let connection = ServerConnection(kind: .emby, name: "Test", baseURL: URL(string: "https://example.test")!,
                                           serverID: "server", userID: "user", username: "test")
-        return NativePlaybackController(item: item, connection: connection,
-            client: MediaServerClient(connection: connection, token: "", deviceID: "fixture"), save: save)
+        let controller = NativePlaybackController(item: item, connection: connection,
+            client: MediaServerClient(connection: connection, token: "", deviceID: "fixture"), mediaSourceID: requestedSource, save: save)
+        if type == "Episode" {
+            var previous = item
+            previous.id = "previous"
+            previous.indexNumber = 1
+            var next = item
+            next.id = "next"
+            next.indexNumber = 3
+            controller.episodeSequence = EpisodeSequence(seriesID: "fixture", episodes: [previous, item, next])
+            controller.configureSeriesSkip(.init(load: { .init() }, save: { _ in }))
+        }
+        return controller
     }
 }

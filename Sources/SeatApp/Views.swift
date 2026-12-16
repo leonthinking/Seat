@@ -249,7 +249,7 @@ struct SeatRootView: View {
                     Color.clear.frame(width: paneWidth, height: window.size.height)
                         .background(SeatSidebarGeometry(id: "sidebar-pane"))
                         .allowsHitTesting(false).accessibilityHidden(true)
-                    toolbar(paneWidth: paneWidth, windowWidth: window.size.width)
+                    toolbar(paneWidth: paneWidth, windowSize: window.size)
                 }
             }
         }
@@ -497,7 +497,10 @@ struct SeatRootView: View {
 
     private var showsHomeLibraryPicker: Bool { model.connection != nil && model.detail == nil && model.page == "home" }
     private var showsSearchToolbar: Bool { searchPage != nil && model.detail == nil }
-    private var onLightDetailArtwork: Bool { lightDetailTitleID != nil && lightDetailTitleID == model.detail?.id }
+    private var onLightToolbarArtwork: Bool {
+        if let detail = model.detail { return lightDetailTitleID == detail.id }
+        return homeAtmosphereIsVisible && sidebarTone == .light
+    }
 
     private var toolbarTitle: String {
         if let item = model.detail { return item.name }
@@ -509,8 +512,9 @@ struct SeatRootView: View {
         return route.title
     }
 
-    private func toolbar(paneWidth: CGFloat, windowWidth: CGFloat) -> some View {
+    private func toolbar(paneWidth: CGFloat, windowSize: CGSize) -> some View {
         // Preserve the history buttons and a usable search field on compact displays.
+        let windowWidth = windowSize.width
         let leadingInset: CGFloat = 94
         let sourceLimit = min(200, max(80, windowWidth / 2 - leadingInset - 220))
         let expandedWidth = SidebarLayout.effectiveWidth(preferredWidth: model.sidebarPreferences.sidebarWidth,
@@ -518,83 +522,79 @@ struct SeatRootView: View {
         let leading = SidebarToolbarLeadingLayout(paneWidth: paneWidth, expandedPaneWidth: expandedWidth,
                                                  leadingInset: leadingInset, collapsed: sidebarCollapsed,
                                                  trackingOpenDivider: navigationGeometry.tracksOpenDivider)
-        return ZStack {
-            HStack(spacing: 8) {
-                leading {
-                    SeatSidebarToggle(collapsed: sidebarCollapsed || expandedWidth == 0, toggle: toggleSidebar)
-                        .disabled(expandedWidth == 0)
-                        .environment(\.colorScheme, (paneWidth < leadingInset + 18 ? onLightDetailArtwork : sidebarTone == .light)
-                                     ? .light : .dark)
-                        .background { if toolbarOverBrowseArtwork { toolbarControlShadow.opacity(leading.sourceReveal) } }
-                        .focused($toolbarFocused)
-                    HStack(spacing: 8) {
-                        if model.connection != nil, windowWidth >= 720 {
-                            ToolbarSourcePicker(model: model, maxWidth: sourceLimit)
-                                .focused($toolbarFocused)
-                                .background {
-                                    if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-source") }
-                                }
-                        }
-                        ToolbarGoMenu(model: model, includesServers: windowWidth < 720)
+        let lightArtwork = onLightToolbarArtwork
+        return HStack(spacing: 12) {
+            leading {
+                SeatSidebarToggle(collapsed: sidebarCollapsed || expandedWidth == 0, toggle: toggleSidebar)
+                    .disabled(expandedWidth == 0)
+                    .environment(\.colorScheme, (paneWidth < leadingInset + 18 ? lightArtwork : sidebarTone == .light)
+                                 ? .light : .dark)
+                    .focused($toolbarFocused)
+                HStack(spacing: 8) {
+                    if model.connection != nil, windowWidth >= 720 {
+                        ToolbarSourcePicker(model: model, maxWidth: sourceLimit)
                             .focused($toolbarFocused)
                             .background {
-                                if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-go") }
+                                if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-source") }
                             }
                     }
-                    .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
-                    .opacity(leading.sourceReveal)
-                    .disabled(!leading.sourceIsAvailable)
-                    .allowsHitTesting(leading.sourceIsAvailable)
-                    .accessibilityHidden(!leading.sourceIsAvailable)
-                }
-                .clipped()
-                .onHover { leadingHovered = $0 }
-                // Divider drags keep the source hidden and follow the user's width
-                // before AppKit commits the new preference on mouse-up.
-                .onChange(of: sidebarCollapsed, initial: true) { _, collapsed in
-                    if collapsed { navigationGeometry.tracksOpenDivider = false }
-                }
-                .onChange(of: !sidebarCollapsed && abs(paneWidth - expandedWidth) < 0.5, initial: true) { _, atOpenEdge in
-                    if atOpenEdge { navigationGeometry.tracksOpenDivider = true }
-                }
-
-                if model.canNavigateBack || model.canNavigateForward {
-                    historyControls
-                        .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
-                }
-                if !showsSearchToolbar {
-                    let title = toolbarTitle
-                    Text(title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .lineLimit(1).truncationMode(.middle)
-                        .accessibilityLabel(title).help(title)
-                        .foregroundStyle(onLightDetailArtwork ? Color.black.opacity(0.88) : SeatChrome.primaryText)
-                        .shadow(color: model.detail != nil || toolbarOverBrowseArtwork
-                                ? (onLightDetailArtwork ? Color.white : Color.black).opacity(0.85) : .clear, radius: 1.5)
-                        .background(SeatSidebarGeometry(id: "toolbar-title"))
-                }
-                if showsHomeLibraryPicker {
-                    HomeToolbarLibraryPicker(model: model, maxWidth: min(260, max(148, windowWidth - 600)))
-                        .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
-                        .onHover { libraryPickerHovered = $0 }
-                        .onDisappear { libraryPickerHovered = false }
+                    ToolbarGoMenu(model: model, includesServers: windowWidth < 720)
                         .focused($toolbarFocused)
-                        .background(SeatSidebarGeometry(id: "toolbar-library"))
+                        .background {
+                            if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-go") }
+                        }
                 }
-                Spacer(minLength: 8)
-                HStack(spacing: 8) {
-                    if showsSearchToolbar {
-                        searchToolbar
-                    } else {
+                .opacity(leading.sourceReveal)
+                .disabled(!leading.sourceIsAvailable)
+                .allowsHitTesting(leading.sourceIsAvailable)
+                .accessibilityHidden(!leading.sourceIsAvailable)
+            }
+            .clipped()
+            .onHover { leadingHovered = $0 }
+            // Divider drags keep the source hidden and follow the user's width
+            // before AppKit commits the new preference on mouse-up.
+            .onChange(of: sidebarCollapsed, initial: true) { _, collapsed in
+                if collapsed { navigationGeometry.tracksOpenDivider = false }
+            }
+            .onChange(of: !sidebarCollapsed && abs(paneWidth - expandedWidth) < 0.5, initial: true) { _, atOpenEdge in
+                if atOpenEdge { navigationGeometry.tracksOpenDivider = true }
+            }
+
+            if model.canNavigateBack || model.canNavigateForward {
+                historyControls
+            }
+            if !showsSearchToolbar {
+                let title = toolbarTitle
+                Text(title)
+                    .font(.title3.weight(.semibold))
+                    .lineLimit(1).truncationMode(.middle)
+                    .accessibilityLabel(title).help(title)
+                    .foregroundStyle(.primary)
+                    .shadow(color: model.detail != nil || toolbarOverBrowseArtwork
+                            ? (lightArtwork ? Color.white : Color.black).opacity(0.5) : .clear, radius: 1.5)
+                    .background(SeatSidebarGeometry(id: "toolbar-title"))
+            }
+            if showsHomeLibraryPicker {
+                HomeToolbarLibraryPicker(model: model, maxWidth: min(260, max(148, windowWidth - 600)))
+                    .onHover { libraryPickerHovered = $0 }
+                    .onDisappear { libraryPickerHovered = false }
+                    .focused($toolbarFocused)
+                    .background(SeatSidebarGeometry(id: "toolbar-library"))
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                if showsSearchToolbar {
+                    searchToolbar
+                } else {
+                    let inlineSearch = model.page == "library" && model.detail == nil && model.connection != nil
+                    ToolbarIconGroup {
                         toolbarButton("刷新媒体库", symbol: "arrow.clockwise", action: model.refreshFromToolbar)
                             .disabled(model.connection == nil || model.isToolbarRefreshing || model.userStateBusy)
                             .focused($toolbarFocused)
-                            .accessibilityLabel("刷新媒体库").help("刷新媒体库（⌘R）")
+                            .help("刷新媒体库（⌘R）")
                             .accessibilityIdentifier("toolbar-refresh")
                             .background(SeatSidebarGeometry(id: "toolbar-refresh"))
-                        if model.page == "library", model.detail == nil, model.connection != nil {
-                            librarySearchField
-                        } else {
+                        if !inlineSearch {
                             toolbarButton(searchActionTitle, symbol: "magnifyingglass", action: requestSearch)
                                 .disabled(!navigation.canSearch(model: model))
                                 .focused($toolbarFocused)
@@ -603,36 +603,46 @@ struct SeatRootView: View {
                                 .background(SeatSidebarGeometry(id: "toolbar-search"))
                         }
                     }
+                    if inlineSearch { librarySearchField }
                 }
-                .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
-                .onHover { trailingHovered = $0 }
             }
-            .padding(.leading, leadingInset)
-            .padding(.trailing, 8)
-
+            .onHover { trailingHovered = $0 }
         }
+        .padding(.leading, leadingInset)
+        .padding(.trailing, 12)
         .frame(maxWidth: .infinity)
-        .modifier(WindowToolbarAlignment())
+        // Center in the reserved row even when the compact system title bar
+        // places the window buttons closer to the top than our controls fit.
+        .frame(height: SeatSidebarMetrics.titlebarHeight)
         .background {
             if let item = model.detail, scrolledDetailID == item.id {
                 Rectangle().fill(.regularMaterial)
                     .padding(.leading, paneWidth)
                     .allowsHitTesting(false).accessibilityHidden(true)
-            } else if homeAtmosphereIsVisible {
-                LinearGradient(colors: [.black.opacity(0.38 * Double(leading.sourceReveal)), .clear], startPoint: .top, endPoint: .bottom)
+            } else if homeAtmosphereIsVisible, lightArtwork, let field = recommendationField {
+                // The poster below the glass can be much darker than the
+                // sidebar. Continue its prepared light field behind the ink
+                // and feather it into the picture before the row ends.
+                Image(nsImage: field.image).resizable().interpolation(.high).scaledToFill()
+                    .frame(width: windowWidth, height: windowSize.height, alignment: .leading)
+                    .frame(width: windowWidth, height: SeatSidebarMetrics.titlebarHeight, alignment: .top)
+                    .clipped()
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .white, location: 0),
+                            .init(color: .white.opacity(0.75), location: 0.5),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                        .padding(.leading, paneWidth)
+                    }
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
         .disabled(!navigationAllowed)
         .foregroundStyle(.primary)
         .tint(nil)
-        .environment(\.colorScheme, onLightDetailArtwork ? .light : .dark)
+        .environment(\.colorScheme, lightArtwork ? .light : .dark)
         .background(SeatSidebarGeometry(id: "navigation-toolbar"))
-    }
-
-    private var toolbarControlShadow: some View {
-        Capsule().fill(.black.opacity(0.78)).blur(radius: 5)
-            .allowsHitTesting(false).accessibilityHidden(true)
     }
 
     private var searchActionTitle: String {
@@ -680,12 +690,10 @@ struct SeatRootView: View {
     }
 
     private var historyControls: some View {
-        HStack(spacing: 8) {
+        ToolbarIconGroup {
             if model.canNavigateBack { historyBack }
             if model.canNavigateForward { historyForward }
         }
-        .labelStyle(.iconOnly)
-        .fixedSize()
         .background(SeatSidebarGeometry(id: "toolbar-history"))
     }
 
@@ -708,9 +716,10 @@ struct SeatRootView: View {
     private func toolbarButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             NavigationToolbarIcon(symbol: symbol)
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel(title)
-        .navigationIconButton()
         .frame(width: 36, height: 36)
     }
 
@@ -735,7 +744,7 @@ struct SeatRootView: View {
                     .buttonStyle(.plain).foregroundStyle(SeatChrome.secondaryText)
                     .accessibilityLabel("清除搜索关键词").help("清除搜索关键词，保留筛选条件")
             }
-        }.padding(.horizontal, 11).frame(width: 240, height: 34)
+        }.padding(.horizontal, 11).frame(minWidth: 120, idealWidth: 240, maxWidth: 240).frame(height: 34)
             .modifier(ToolbarCapsuleBackground())
             .background(SeatSidebarGeometry(id: "toolbar-search"))
     }
@@ -1713,16 +1722,17 @@ private struct ContinueCard: View {
 
 /// The native pull-down owns the whole glass surface, its focus ring and its menu.
 private struct DetailPlaybackMenu: NSViewRepresentable {
-    var restart: () -> Void
+    let title: String
+    let action: () -> Void
     @Environment(\.isEnabled) private var isEnabled
 
     final class Coordinator: NSObject {
-        var restart: () -> Void
-        init(restart: @escaping () -> Void) { self.restart = restart }
-        @objc func playFromBeginning(_ sender: NSMenuItem) { restart() }
+        var action: () -> Void
+        init(action: @escaping () -> Void) { self.action = action }
+        @objc func play(_ sender: NSMenuItem) { action() }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(restart: restart) }
+    func makeCoordinator() -> Coordinator { Coordinator(action: action) }
 
     func makeNSView(context: Context) -> NSPopUpButton {
         let button = NSPopUpButton(frame: .zero, pullsDown: true)
@@ -1740,7 +1750,7 @@ private struct DetailPlaybackMenu: NSViewRepresentable {
         let name = "更多播放操作"
         let face = menu.addItem(withTitle: name, action: nil, keyEquivalent: "")
         face.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: name)
-        let item = menu.addItem(withTitle: "从头播放", action: #selector(Coordinator.playFromBeginning(_:)), keyEquivalent: "")
+        let item = menu.addItem(withTitle: title, action: #selector(Coordinator.play(_:)), keyEquivalent: "")
         item.target = context.coordinator
         button.menu = menu
         button.toolTip = name
@@ -1750,8 +1760,29 @@ private struct DetailPlaybackMenu: NSViewRepresentable {
     }
 
     func updateNSView(_ button: NSPopUpButton, context: Context) {
-        context.coordinator.restart = restart
+        context.coordinator.action = action
+        button.itemArray.last?.title = title
         button.isEnabled = isEnabled
+    }
+}
+
+struct DetailVersionMenuLabel: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "film.stack").fixedSize().accessibilityHidden(true)
+            Text(title).lineLimit(1).truncationMode(.middle)
+            Image(systemName: "chevron.down").font(.caption.weight(.bold))
+                .fixedSize().accessibilityHidden(true)
+        }
+        .padding(.horizontal, 13)
+        .frame(height: 34)
+        .frame(maxWidth: 320)
+        .fixedSize(horizontal: true, vertical: false)
+        .contentShape(Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
     }
 }
 
@@ -1765,7 +1796,14 @@ private struct MediaDetailView: View {
         model.detail?.id == item.id && HomeArtworkScope(model: model) == presentationScope
     }
     @State private var versionSelection = PlaybackVersionSelection()
-    private var selectedSourceID: String { versionSelection.id }
+    // Render the current response immediately, including the frame before
+    // onChange persists a lost explicit selection for future refreshes.
+    private var currentVersion: PlaybackVersionSelection {
+        var selection = versionSelection
+        selection.update(sources: item.mediaSources)
+        return selection
+    }
+    private var selectedSourceID: String { currentVersion.id }
     @State private var mode: PlaybackMode = .automatic
     private var detailScope: String { "\(model.connection?.id.uuidString ?? "")|\(item.id)" }
     private var overviewExpanded: Bool {
@@ -1784,10 +1822,16 @@ private struct MediaDetailView: View {
         let played: Bool
         let connectionID: UUID?
     }
-    private var source: MediaSource? {
-        item.mediaSources.first { $0.id == selectedSourceID }
+    private var sourceIndex: Int? {
+        MediaDetailInformation.versionIndex(id: selectedSourceID, sources: item.mediaSources)
     }
-    private var needsVersionChoice: Bool { versionSelection.requiresChoice }
+    private var source: MediaSource? { sourceIndex.map { item.mediaSources[$0] } }
+    private var needsVersionChoice: Bool {
+        currentVersion.requiresChoice || (!item.mediaSources.isEmpty && sourceIndex == nil)
+    }
+    private var hasSelectableVersion: Bool {
+        item.mediaSources.contains { MediaDetailInformation.versionIndex(id: $0.id, sources: item.mediaSources) != nil }
+    }
     private var heroImage: NSImage? {
         artwork.appearance.hasArtwork ? artwork.landscape : nil
     }
@@ -1882,24 +1926,8 @@ private struct MediaDetailView: View {
     }
 
     private func cinematicInfo(width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            heading(width: width, cinematic: true)
-            if width >= 800 {
-                HStack(alignment: .top, spacing: 32) {
-                    VStack(alignment: .leading, spacing: 9) { playbackActions; userStateActions }
-                        .frame(width: min(248, width * 0.24), alignment: .leading)
-                    VStack(alignment: .leading, spacing: 9) { metadata; overview }
-                        .frame(maxWidth: 960, alignment: .leading)
-                }
-            } else {
-                metadata
-                playbackActions
-                userStateActions
-                overview
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(SeatSidebarGeometry(id: "detail-hero-info"))
+        headerContent(width: width, cinematic: true)
+            .background(SeatSidebarGeometry(id: "detail-hero-info"))
     }
 
     private func compactHeader(width: CGFloat) -> some View {
@@ -1913,29 +1941,42 @@ private struct MediaDetailView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .shelfRefreshRegion(cornerRadius: 10)
                 .accessibilityLabel("\(item.name) 海报")
-            VStack(alignment: .leading, spacing: 14) {
-                heading(width: width, cinematic: false)
-                metadata
-                playbackActions
-                userStateActions
-                overview
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            headerContent(width: width, cinematic: false)
         }
     }
 
+    private func headerContent(width: CGFloat, cinematic: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            heading(width: width, cinematic: cinematic)
+            metadata
+            playbackActions
+            userStateActions
+            MediaOverviewView(connection: model.connection, item: item,
+                              hideUnwatched: model.applicationPreferences.hideUnwatchedEpisodeOverview,
+                              expanded: Binding(get: { overviewExpanded }, set: { overviewExpanded = $0 }),
+                              isLoading: model.isLoadingPresentedDetailMetadata)
+                .frame(maxWidth: 800, alignment: .leading)
+                .shelfRefreshRegion()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func heading(width: CGFloat, cinematic: Bool) -> some View {
-        let title = Text(item.name)
+        let number = item.type == "Episode" ? EpisodeDisplay.number(item) : nil
+        let titleIsNumber = number.map { EpisodeDisplay.distinctTitle(item, number: $0) == nil } ?? false
+        let heading = titleIsNumber ? number ?? item.name : item.name
+        let context = [item.seriesName, titleIsNumber ? nil : number].compactMap { $0 }.joined(separator: " · ")
+        let title = Text(heading)
             .font(.system(size: cinematic && width >= 800 ? 42 : 33, weight: .bold))
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
         return VStack(alignment: .leading, spacing: 5) {
-            if item.type == "Episode" {
-                Text([item.seriesName, EpisodeDisplay.number(item)].compactMap { $0 }.joined(separator: " · "))
+            if item.type == "Episode", !context.isEmpty {
+                Text(context)
                     .font(.headline).foregroundStyle(headerAppearance.secondaryText)
             }
             Group {
-                if cinematic, !item.artworkSources(for: .logo).isEmpty {
+                if cinematic, !titleIsNumber, !item.artworkSources(for: .logo).isEmpty {
                     // Keep the wrapped text's footprint when a title treatment arrives from the server.
                     ZStack(alignment: .bottomLeading) {
                         title.opacity(artwork.logo == nil ? 1 : 0)
@@ -1959,71 +2000,58 @@ private struct MediaDetailView: View {
         }
     }
 
-    private var metadata: some View {
-        let facts: [String] = [
-            item.communityRating.map { "★ " + $0.formatted(.number.precision(.fractionLength(1))) },
-            item.premiereDate?.formatted(.iso8601.year().month().day().dateSeparator(.dash)) ?? item.productionYear.map(String.init),
-            item.officialRating,
-            item.durationSeconds > 0 ? "\(Int(item.durationSeconds / 60)) 分钟" : nil,
-            item.genres.isEmpty ? nil : item.genres.joined(separator: " · "),
-            item.userData.played ? "已观看" : nil,
-            item.userData.isFavorite ? "已收藏" : nil
-        ].compactMap { $0 }.filter { !$0.isEmpty }
-        let size = source?.size.flatMap { $0 > 0 ? ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) : nil }
-        let video = source?.mediaStreams?.first { $0.type == "Video" }
-        let technical = [size, video?.displayTitle ?? video?.codec?.uppercased()].compactMap { $0 }.filter { !$0.isEmpty }
-        return VStack(alignment: .leading, spacing: 5) {
-            if !facts.isEmpty {
-                Text(facts.joined(separator: "   ·   ")).font(.system(size: 13, weight: .semibold))
-            } else if model.isLoadingPresentedDetailMetadata {
-                DetailPlaceholderLine(width: 128, font: .system(size: 13))
-            }
-            if !technical.isEmpty {
-                Text(technical.joined(separator: "   ·   ")).font(.caption).foregroundStyle(headerAppearance.secondaryText)
-            }
+    @ViewBuilder private var metadata: some View {
+        let facts = MediaDetailInformation.headline(item)
+        if !facts.isEmpty {
+            Text(facts.joined(separator: "   ·   "))
+                .font(.system(size: 13, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+        } else if model.isLoadingPresentedDetailMetadata {
+            DetailPlaceholderLine(width: 128, font: .system(size: 13))
         }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    @ViewBuilder private var overview: some View {
-        if let preview = model.previewEpisode {
-            Text(EpisodeDisplay.number(preview) + " · " + preview.name).font(.headline)
-        }
-        MediaOverviewView(connection: model.connection, item: model.previewEpisode ?? item,
-                          hideUnwatched: model.applicationPreferences.hideUnwatchedEpisodeOverview,
-                          expanded: Binding(get: { overviewExpanded }, set: { overviewExpanded = $0 }),
-                          isLoading: model.isLoadingPresentedDetailMetadata && model.previewEpisode == nil)
-            .shelfRefreshRegion()
     }
 
     @ViewBuilder private var playbackActions: some View {
         if item.isPlayable {
-            HStack(spacing: 12) {
-                Button { play(fromBeginning: false) } label: {
-                    Label(BrowsePresentation.playbackTitle(item), systemImage: "play.fill")
-                }.seatGlassButton(prominent: true).buttonBorderShape(.capsule).controlSize(.large)
-                    .accessibilityIdentifier("detail-primary-play")
-                    .background(SeatSidebarGeometry(id: "detail-primary-play"))
-                    .shelfRefreshRegion()
-                if !item.userData.played && item.userData.playbackPositionTicks > 0 {
-                    DetailPlaybackMenu { play(fromBeginning: true) }
-                        .frame(width: 32, height: 32)
-                        .background(SeatSidebarGeometry(id: "detail-more-playback"))
+            let restart = model.detailStartsFromBeginning && item.type == "Episode"
+            VStack(alignment: .leading, spacing: 8) {
+                if (needsVersionChoice || item.mediaSources.count > 1) && hasSelectableVersion {
+                    versionMenu
                 }
-                if model.launchingPlayback || model.detailLoading { ProgressView().controlSize(.small) }
-            }.disabled(model.launchingPlayback || model.detailLoading || model.userStateBusy || model.userStateNeedsRefresh || needsVersionChoice)
-            if needsVersionChoice {
-                Text("请在下方确认播放版本，避免不同版本使用同一续播位置。").font(.caption).foregroundStyle(headerAppearance.accentText)
+                HStack(spacing: 12) {
+                    Button { play(fromBeginning: restart) } label: {
+                        Label(restart ? "从头播放" : BrowsePresentation.playbackTitle(item), systemImage: "play.fill")
+                    }.seatGlassButton(prominent: true).buttonBorderShape(.capsule).controlSize(.large)
+                        .accessibilityIdentifier("detail-primary-play")
+                        .background(SeatSidebarGeometry(id: "detail-primary-play"))
+                        .shelfRefreshRegion()
+                        .disabled(needsVersionChoice)
+                    if !item.userData.played && item.userData.playbackPositionTicks > 0 {
+                        DetailPlaybackMenu(title: restart ? "继续播放" : "从头播放") { play(fromBeginning: !restart) }
+                            .frame(width: 32, height: 32)
+                            .background(SeatSidebarGeometry(id: "detail-more-playback"))
+                            .disabled(needsVersionChoice)
+                    }
+                    if model.connection?.compatibilityMode != true { playbackModeMenu }
+                    if model.launchingPlayback || model.detailLoading { ProgressView().controlSize(.small) }
+                }
+                .disabled(model.launchingPlayback || model.detailLoading || model.userStateBusy || model.userStateNeedsRefresh)
+                playbackNotes
             }
         } else if item.type == "Series" {
-            if let candidate = model.seriesPlaybackCandidate {
+            if let candidate = model.seriesResumeCandidate {
+                let title = seriesPlayTitle(candidate)
+                let name = EpisodeDisplay.distinctTitle(candidate, number: EpisodeDisplay.number(candidate, seasons: model.seasons))
                 Button { model.resumeWatching(candidate) } label: {
-                    Label(BrowsePresentation.playbackTitle(candidate), systemImage: "play.fill")
+                    Label(title, systemImage: "play.fill")
                 }.seatGlassButton(prominent: true).buttonBorderShape(.capsule).controlSize(.large)
                     .accessibilityIdentifier("detail-primary-play")
+                    .accessibilityLabel(["整剧播放", title, name].compactMap { $0 }.joined(separator: "，"))
                     .background(SeatSidebarGeometry(id: "detail-primary-play"))
                     .shelfRefreshRegion()
                     .disabled(model.launchingPlayback || model.resumeLoadingID != nil || model.seriesLoading || model.userStateBusy || model.userStateNeedsRefresh)
+                Text(["整剧播放", name].compactMap { $0 }.joined(separator: " · "))
+                    .font(.callout).foregroundStyle(headerAppearance.secondaryText)
                 if model.resumeLoadingID != nil { ProgressView("正在确认播放资源…").controlSize(.small) }
             } else if model.seriesLoading {
                 RoundedRectangle(cornerRadius: 8).fill(headerAppearance.placeholderFill)
@@ -2032,87 +2060,105 @@ private struct MediaDetailView: View {
             } else {
                 Text("请在下方选择分集播放。").font(.callout).foregroundStyle(headerAppearance.secondaryText)
             }
-            Text("每集分别保存观看进度，可在播放器中设置自动连播。")
-                .font(.system(size: 12)).foregroundStyle(headerAppearance.secondaryText)
+        }
+    }
+
+    private func seriesPlayTitle(_ candidate: MediaItem) -> String {
+        var display = candidate
+        display.parentIndexNumber = EpisodeDisplay.seasonNumber(candidate, seasons: model.seasons)
+        return BrowsePresentation.playbackTitle(display)
+    }
+
+    private var versionMenu: some View {
+        let selected = sourceIndex
+        let title = selected.map { "版本 \($0 + 1) · " + MediaDetailInformation.versionTitle(item.mediaSources[$0]) }
+            ?? "请选择播放版本"
+        return Menu {
+            ForEach(Array(item.mediaSources.enumerated()), id: \.offset) { index, option in
+                let available = MediaDetailInformation.versionIndex(id: option.id, sources: item.mediaSources) != nil
+                let text = MediaDetailInformation.versionOption(option, index: index) + (available ? "" : " · 不可用")
+                Button { versionSelection.select(option.id) } label: {
+                    if selected == index { Label(text, systemImage: "checkmark") }
+                    else { Text(text) }
+                }
+                .disabled(!available)
+            }
+        } label: {
+            DetailVersionMenuLabel(title: title)
+        }
+        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
+        .modifier(ToolbarCapsuleBackground())
+        .disabled(model.launchingPlayback || model.detailLoading)
+        .accessibilityLabel("播放版本")
+        .accessibilityValue(title)
+        .accessibilityHint("选择要播放的版本")
+        .accessibilityIdentifier("detail-version-menu")
+        .help(title)
+        .background(SeatSidebarGeometry(id: "detail-version-menu"))
+        .shelfRefreshRegion()
+    }
+
+    private var playbackModeMenu: some View {
+        let automatic = LocalPlaybackEngine.isAvailable ? "本地原画（无需转码）" : "自动（优先直放，按需转码）"
+        let compatible = "兼容播放（服务器转码）"
+        let selected = mode == .automatic ? automatic : compatible
+        return Menu {
+            Picker("播放方式", selection: $mode) {
+                Text(automatic).tag(PlaybackMode.automatic)
+                Text(compatible).tag(PlaybackMode.compatible)
+            }.pickerStyle(.inline)
+        } label: {
+            Label(mode == .automatic ? (LocalPlaybackEngine.isAvailable ? "本地原画" : "自动") : "兼容播放",
+                  systemImage: "slider.horizontal.3")
+        }
+        .menuStyle(.button)
+        .help("播放方式，\(selected)")
+        .accessibilityLabel("播放方式")
+        .accessibilityValue(selected)
+        .accessibilityIdentifier("detail-playback-options")
+    }
+
+    @ViewBuilder private var playbackNotes: some View {
+        if needsVersionChoice && !hasSelectableVersion {
+            HStack {
+                Text(item.mediaSources.isEmpty ? "之前选择的版本已不可用。" : "服务器提供的版本标识无效、重复或需要额外的打开步骤。")
+                Button("重新读取") { model.showDetail(item) }.buttonStyle(.link).disabled(model.detailLoading)
+            }.font(.caption).foregroundStyle(headerAppearance.warningText)
+        } else if needsVersionChoice {
+            Text(item.mediaSources.count == 1
+                 ? "之前选择的版本已不可用，请确认剩余版本再播放。"
+                 : "各版本共用本机续播位置，请先确认播放版本。")
+                .font(.caption).foregroundStyle(headerAppearance.accentText)
+        } else if item.mediaSources.isEmpty && (!model.detailLoading || model.isToolbarRefreshing) {
+            // Keep the existing note's space while the refresh skeleton covers the header.
+            Text("播放时将向服务器确认可用资源。").font(.caption).foregroundStyle(headerAppearance.secondaryText)
+        }
+        if model.connection?.compatibilityMode == true {
+            Label(LocalPlaybackEngine.isAvailable
+                  ? "仅支持原画直放，在 Mac 本地解码 MKV、HEVC 等常见格式。"
+                  : "仅支持原画直放。请选择 H.264 视频和 AAC 音频的 MP4、M4V 或 MOV 版本。",
+                  systemImage: "info.circle")
+                .font(.caption).foregroundStyle(headerAppearance.secondaryText)
         }
     }
 
     @ViewBuilder private var detailSections: some View {
         if item.type == "Series" {
             SeriesEpisodesView(model: model, series: item)
-        } else if item.isPlayable {
-            let compactOptions = showsCinematicHeader && !needsVersionChoice && !resourcesExpanded && item.mediaSources.count <= 1
-            if item.type == "Episode", item.seriesID != nil {
-                DetailEntryButton(model: model, item: item, kind: "episode-series", showsSeries: true,
-                                  accessibilityName: "查看全部分集", appearance: .action) { Text("查看全部分集") }
-            }
-            DisclosureGroup(isExpanded: Binding(get: { resourcesExpanded }, set: { resourcesExpanded = $0 })) {
-                VStack(alignment: .leading, spacing: 17) {
-                    if item.mediaSources.isEmpty {
-                        if model.isLoadingPresentedDetailMetadata {
-                            VStack(alignment: .leading, spacing: 8) {
-                                DetailPlaceholderLine(width: 240, font: .callout)
-                                DetailPlaceholderLine(width: 156, font: .caption)
-                            }
-                            .accessibilityElement(children: .ignore).accessibilityLabel("正在获取播放资源")
-                        } else {
-                            Text("将在播放时向服务器确认可用资源。").font(.system(size: 12)).foregroundStyle(artwork.appearance.secondaryText)
-                        }
-                    } else {
-                        Picker("版本", selection: Binding(get: { selectedSourceID }, set: { versionSelection.select($0) })) {
-                            if needsVersionChoice || item.mediaSources.count > 1 { Text("请选择播放版本").tag("") }
-                            ForEach(item.mediaSources) { source in Text(source.name ?? source.container?.uppercased() ?? "媒体资源").tag(source.id) }
-                        }.frame(maxWidth: 460)
-                        if let source {
-                            HStack(spacing: 18) {
-                                if let container = source.container { Text(container.uppercased()) }
-                                ForEach(Array((source.mediaStreams ?? []).filter { $0.type == "Video" || $0.type == "Audio" }.prefix(3).enumerated()), id: \.offset) { _, stream in
-                                    Text(stream.displayTitle ?? stream.codec?.uppercased() ?? "未知编码").lineLimit(1)
-                                }
-                            }.font(.system(size: 11)).foregroundStyle(artwork.appearance.secondaryText)
-                        }
-                    }
-                    if model.connection?.compatibilityMode == true {
-                        Label(LocalPlaybackEngine.isAvailable
-                              ? "在 Mac 本地解码 MKV、HEVC 等常见格式，无需服务器转码。"
-                              : "此来源仅支持原画直放。请选择 H.264 视频和 AAC 音频的 MP4、M4V 或 MOV 版本。",
-                              systemImage: "info.circle")
-                            .font(.system(size: 11)).foregroundStyle(artwork.appearance.secondaryText)
-                    } else {
-                        Picker("播放方式", selection: $mode) {
-                            Text(LocalPlaybackEngine.isAvailable ? "本地原画（无需转码）" : "自动（优先直放，按需转码）").tag(PlaybackMode.automatic)
-                            Text("兼容播放（服务器转码）").tag(PlaybackMode.compatible)
-                        }.frame(maxWidth: 460)
-                    }
-                }.padding(.top, 16)
-            } label: {
-                HStack {
-                    Label("版本与播放设置", systemImage: "slider.horizontal.3").font(.system(size: 14, weight: .medium))
-                    Spacer()
-                    if !compactOptions {
-                        Text(source?.name ?? source?.container?.uppercased() ?? (needsVersionChoice ? "请选择版本" : "自动选择可用资源"))
-                            .font(.caption).foregroundStyle(artwork.appearance.secondaryText).lineLimit(1)
-                    }
-                }
-            }
-                .padding(.horizontal, compactOptions ? 2 : 22)
-                .padding(.vertical, compactOptions ? 5 : 22)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background {
-                    if !compactOptions { RoundedRectangle(cornerRadius: 14).fill(artwork.appearance.panelFill) }
-                }
-                .shelfRefreshRegion(cornerRadius: 14, isBackdrop: !compactOptions)
-                .accessibilityIdentifier("detail-playback-options")
+        } else if item.type == "Episode", item.seriesID != nil {
+            DetailEntryButton(model: model, item: item, kind: "episode-series", showsSeries: true,
+                              accessibilityName: "查看全部分集", appearance: .action) { Text("查看全部分集") }
         }
         if !model.seriesPresentation.showsAll {
-            let metadataItem = model.previewEpisode ?? item
-            let selectedSource = model.previewEpisode == nil ? source :
-                (metadataItem.mediaSources.count == 1 ? metadataItem.mediaSources.first : nil)
+            // Credits and dates always belong to the item named in the header.
+            // Preview-only information lives within the episode shelf.
             MediaDetailInformationView(model: model, people: item.people,
-                streams: MediaDetailInformation.streams(item: metadataItem, source: selectedSource),
+                streams: needsVersionChoice ? [] : MediaDetailInformation.streams(item: item, source: source),
                 awaitsCredits: model.isLoadingPresentedDetailMetadata,
-                awaitsStreams: model.isLoadingPresentedDetailMetadata && model.previewEpisode == nil
-                    && metadataItem.isPlayable && !needsVersionChoice)
+                awaitsStreams: model.isLoadingPresentedDetailMetadata && item.isPlayable && !needsVersionChoice,
+                details: MediaDetailInformation.details(item: item, source: source),
+                detailsTitle: item.type == "Series" ? "整剧资料" : "详细资料与媒体参数",
+                expanded: Binding(get: { resourcesExpanded }, set: { resourcesExpanded = $0 }))
         }
     }
 
@@ -2186,6 +2232,12 @@ private struct MediaDetailView: View {
                 Text("请先关闭此服务器的播放窗口，再修改观看状态。")
                     .font(.system(size: 10)).foregroundStyle(headerAppearance.secondaryText)
             } else if !model.detailLoading && !model.canFavorite(item) && !model.canSetPlayed(item) {
+                if item.userData.played || item.userData.isFavorite {
+                    HStack {
+                        if item.userData.isFavorite { Label("已收藏", systemImage: "heart.fill") }
+                        if item.userData.played { Label("已看", systemImage: "checkmark.circle") }
+                    }.font(.caption)
+                }
                 Text("此服务器暂不支持修改该条目的收藏和观看状态。")
                     .font(.system(size: 10)).foregroundStyle(headerAppearance.secondaryText)
             }
@@ -2199,20 +2251,21 @@ private struct MediaDetailView: View {
     }
 
     private func playedChangeMessage(_ change: PlayedChangeConfirmation) -> String {
-        let scope = change.item.type == "Series" ? "整部剧集及其分集" : "《\(change.item.name)》"
+        let isSeries = change.item.type == "Series"
+        let scope = isSeries ? "整部《\(change.item.name)》及其分集" : "《\(change.item.name)》"
         if change.played {
-            return "将\(scope)标记为已看，并同步到服务器。将改变观看状态，服务器可能调整续播位置。"
+            return "将\(scope)标记为已看，并同步到服务器。服务器可能调整续播位置。"
         }
-        return "将\(scope)标记为未看，并同步到服务器。该条目的续播位置将被清除。"
+        let effect = isSeries ? "整剧及各集的续播位置将被清除。" : "该条目的续播位置将被清除。"
+        return "将\(scope)标记为未看，并同步到服务器。\(effect)"
     }
 
     private func play(fromBeginning: Bool) {
-        guard !needsVersionChoice else { resourcesExpanded = true; return }
+        guard isCurrentPresentation, !needsVersionChoice, model.detail?.mediaSources == item.mediaSources else { return }
         model.requestPlayback(item, mode: model.connection?.compatibilityMode == true ? .automatic : mode, mediaSourceID: selectedSourceID.isEmpty ? nil : selectedSourceID, fromBeginning: fromBeginning)
     }
 
     private func updateSourceSelection() {
-        versionSelection.update(sourceIDs: item.mediaSources.map(\.id))
-        if needsVersionChoice { resourcesExpanded = true }
+        versionSelection.update(sources: item.mediaSources)
     }
 }
