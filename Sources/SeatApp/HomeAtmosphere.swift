@@ -65,7 +65,7 @@ struct HomeArtworkSnapshot: Equatable {
         // The request also lists fallback images which may never have been
         // displayed. Identify the picture by the bounded thumbnail we sampled.
         let imageID = ImageID(scope: scope, itemID: itemID, size: backdrop.size, pixels: SHA256.hash(data: pixels as Data))
-        let appearance = DetailArtworkAppearance.readableField(from: blurredBackground, maximumDimension: 64, liftShadows: true)
+        let appearance = DetailArtworkAppearance.heroField(from: blurredBackground)
         let samples = appearance.colorField.flatMap { ArtworkColorSamples(image: $0, maximumDimension: 12) }
         let sidebar = appearance.colorField.map {
             HomeSidebarField(image: $0, tone: appearance.tone, samples: samples)
@@ -87,25 +87,38 @@ struct HomeArtworkSnapshot: Equatable {
     }
 }
 
+/// Match the sharp picture's horizontal crop. Extend its colours below
+/// the fold, keeping the same vertical origin on Home and Detail.
+struct FilmHeroField: View {
+    static let reach: CGFloat = 390
+    let field: NSImage
+    let size: CGSize
+    let canvasHeight: CGFloat
+
+    var body: some View {
+        let width = max(size.width, canvasHeight * field.size.width / field.size.height)
+        let height = max(canvasHeight, size.width * field.size.height / field.size.width)
+        Image(nsImage: field).resizable().interpolation(.high)
+            .frame(width: width, height: max(size.height, height + Self.reach))
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .clipped()
+    }
+}
+
 /// The hero and the shelves use the same coordinate system. Preserve the
 /// horizontal crop of the sharp image and spread its lower colours down
 /// through the first row, then ease into a matching light or dark canvas.
 struct HomeArtworkWash: View {
     let appearance: DetailArtworkAppearance
     let heroSize: CGSize
+    let canvasHeight: CGFloat
 
     var body: some View {
         let canvas = appearance.isLight ? Color(white: 0.94) : Color(red: 0.10, green: 0.11, blue: 0.14)
         (appearance.hasArtwork ? canvas : SeatStyle.background).overlay(alignment: .top) {
             if let field = appearance.colorField {
-                let width = max(heroSize.width, heroSize.height * field.size.width / field.size.height)
-                let height = max(heroSize.height, heroSize.width * field.size.height / field.size.width)
-                let reach: CGFloat = 390
-                let extent = heroSize.height + reach
-                Image(nsImage: field).resizable().interpolation(.high)
-                    .frame(width: width, height: height + reach)
-                    .frame(width: heroSize.width, height: extent)
-                    .clipped()
+                let extent = heroSize.height + FilmHeroField.reach
+                FilmHeroField(field: field, size: CGSize(width: heroSize.width, height: extent), canvasHeight: canvasHeight)
                     .mask {
                         LinearGradient(stops: [
                             .init(color: .white, location: (heroSize.height + 96) / extent),
@@ -381,6 +394,7 @@ struct HomeShelfArtworkKey: PreferenceKey {
 /// and switch ink once, when the incoming picture becomes dominant.
 struct HomeShelfWash: View, Animatable {
     let heroSize: CGSize
+    let canvasHeight: CGFloat
     var artwork: HomeShelfArtwork
     let inkChanged: (HomeArtworkSnapshot?) -> Void
 
@@ -390,9 +404,9 @@ struct HomeShelfWash: View, Animatable {
     }
 
     var body: some View {
-        HomeArtworkWash(appearance: artwork.outgoing?.homeAppearance ?? .neutral, heroSize: heroSize)
+        HomeArtworkWash(appearance: artwork.outgoing?.homeAppearance ?? .neutral, heroSize: heroSize, canvasHeight: canvasHeight)
             .overlay {
-                HomeArtworkWash(appearance: artwork.incoming?.homeAppearance ?? .neutral, heroSize: heroSize)
+                HomeArtworkWash(appearance: artwork.incoming?.homeAppearance ?? .neutral, heroSize: heroSize, canvasHeight: canvasHeight)
                     // Fade the prepared surface once, including its canvas.
                     .compositingGroup()
                     .opacity(artwork.progress)
@@ -472,6 +486,9 @@ struct ArtworkColorSamples: Equatable {
     private let height: Int
     let pixels: [SeatChromeRGB]
     let hasVisiblePixels: Bool
+
+    /// The toolbar text sits toward the leading edge of the top row.
+    var toolbarSample: SeatChromeRGB { pixels[width / 8] }
 
     // Approximate the leading heading on the field stretched through the
     // first row. Sample once per loaded image, never during interpolation.

@@ -1,8 +1,22 @@
 import SwiftUI
 
-struct LightDetailTitleKey: PreferenceKey {
-    static let defaultValue: String? = nil
-    static func reduce(value: inout String?, nextValue: () -> String?) {
+/// Transfer ink and backing together, including a transition to no artwork.
+/// The retained window palette may belong to a previous presentation.
+struct ArtworkToolbarStyle: Equatable {
+    let itemID: String
+    let isLight: Bool
+    let tint: Color?
+
+    init(itemID: String, appearance: DetailArtworkAppearance) {
+        self.itemID = itemID
+        isLight = appearance.isLight
+        tint = appearance.toolbarTint
+    }
+}
+
+struct DetailToolbarStyleKey: PreferenceKey {
+    static let defaultValue: ArtworkToolbarStyle? = nil
+    static func reduce(value: inout ArtworkToolbarStyle?, nextValue: () -> ArtworkToolbarStyle?) {
         if let next = nextValue() { value = next }
     }
 }

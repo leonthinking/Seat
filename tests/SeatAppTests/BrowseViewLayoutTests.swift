@@ -734,6 +734,244 @@ final class BrowseViewLayoutTests: XCTestCase {
         }
     }
 
+    private func assertArtworkToolbarIcons(_ bitmap: NSBitmapImageRep, size: NSSize, frames: [String: CGRect],
+                                           collapsed: Bool, light: Bool, context: String) throws {
+        var keys = ["toolbar-refresh", "toolbar-search"]
+        if collapsed {
+            keys.append("sidebar-toggle")
+            if frames["toolbar-history"] != nil { keys.append("toolbar-history") }
+        }
+        for key in keys {
+            let frame = try XCTUnwrap(frames[key], key)
+            let icon = CGRect(x: frame.minX + 7, y: frame.midY - 11, width: 22, height: 22)
+            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: icon, viewSize: size, darkGlyphs: light), 3,
+                                        "\(context) \(key) \(frame)")
+        }
+    }
+
+    /// The same sky and two small landmarks are served at both requested widths.
+    /// Uniform images miss the vertical jump introduced by a centered aspect fill.
+    @MainActor
+    func testSameBackdropKeepsTopAndCloudLandmarksWhenOpeningAndReturning() async throws {
+        for (windowWidth, windowHeight, sourceWidth, collapsed) in [
+            (1607, 978, 640, false), (1607, 978, 640, true),
+            (930, 650, 640, false), (1607, 978, 860, false)
+        ] {
+            let size = NSSize(width: windowWidth, height: windowHeight)
+            let scenario = "\(windowWidth)-\(sourceWidth)-\(collapsed)"
+            let source = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: sourceWidth, pixelsHigh: 360,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: source)
+            NSColor(srgbRed: 0.45, green: 0.78, blue: 1, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: sourceWidth, height: 360).fill()
+            NSColor.red.setFill()
+            NSRect(x: sourceWidth * 61 / 100 - 7, y: 330, width: 14, height: 14).fill()
+            NSColor.green.setFill()
+            NSRect(x: sourceWidth * 72 / 100 - 8, y: 269, width: 16, height: 16).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            let fixture = makeAPIFixture()
+            defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+            let model = fixture.model
+            var preferences = model.applicationPreferences
+            preferences.autoRotateHomeRecommendations = false
+            preferences.sidebarCollapsed = collapsed
+            XCTAssertTrue(model.updateApplicationPreferences(preferences))
+            fixture.server.configureArtwork(try XCTUnwrap(source.representation(using: .png, properties: [:])))
+            var artwork: HomeArtworkSnapshot?
+            var frames: [String: CGRect] = [:]
+            let host = makeHost(model: model, size: size, artworkReport: { artwork = $0 }, sidebarReport: { frames = $0 })
+            defer { host.window.contentViewController = nil; host.window.close() }
+            let view = host.controller.view
+            model.refresh()
+            try await waitUntil("Load the recommendation") { artwork != nil && model.homeContentReady }
+            try await settle(view)
+            let film = try XCTUnwrap(model.homeRecommendations.first { $0.id == artwork?.itemID })
+            let input = try XCTUnwrap(heroInput(in: view))
+            let frame = input.convert(input.bounds, to: view)
+            XCTAssertEqual(frame.height, windowWidth == 1607 ? 676 : 440, accuracy: 1,
+                           "The first row cannot be pushed down to make room for the picture")
+
+            func landmarks(_ name: String) throws -> [CGRect] {
+                try savePreviewIfRequested(view, name: "landmarks-\(scenario)-\(name)")
+                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, collapsed: collapsed, light: true,
+                                              context: "\(scenario) \(name)")
+                let pixels = try sRGBPixels(bitmap)
+                let sx = CGFloat(bitmap.pixelsWide) / size.width
+                let sy = CGFloat(bitmap.pixelsHigh) / size.height
+                var markers = [CGRect.null, CGRect.null]
+                let area = CGRect(x: frame.midX, y: 0, width: frame.width * 0.5 - 20,
+                                  height: 0.34 * frame.height).intersection(view.bounds)
+                guard !area.isEmpty else { XCTFail("Missing scan area for \(scenario)"); return markers }
+                for y in 0..<Int(area.maxY) {
+                    for x in Int(area.minX)..<Int(area.maxX) {
+                        let offset = (Int(CGFloat(y) * sy) * bitmap.pixelsWide + Int(CGFloat(x) * sx)) * 4
+                        let r = pixels[offset], g = pixels[offset + 1], b = pixels[offset + 2]
+                        guard b < 100, max(r, g) > 190, min(r, g) < 100 else { continue }
+                        let i = r > g ? 0 : 1
+                        markers[i] = markers[i].union(CGRect(x: x, y: y, width: 1, height: 1))
+                    }
+                }
+                for marker in markers {
+                    XCTAssertGreaterThan(marker.height, 10, "\(scenario) \(name) must preserve both coloured landmarks")
+                }
+                return markers
+            }
+            let home = try landmarks("home")
+            if windowWidth == 1607, sourceWidth == 640, !home[0].isNull {
+                // Both wide views could otherwise agree on the same wrong
+                // crop. The red marker is 23 source pixels below the top.
+                XCTAssertEqual(home[0].midY, frame.width * 23 / 640, accuracy: 2)
+            }
+            for visit in 1...(collapsed ? 2 : 1) {
+                model.showDetail(film)
+                try await waitUntil("Both resolutions are loaded") {
+                    !model.detailLoading && frames["detail-cinematic-hero"] != nil
+                        && fixture.server.artworkRequestCount(.backdrop, itemID: film.id) >= 2
+                }
+                try await settleNavigationChange(view)
+                let detail = try landmarks("detail")
+                model.goBackFromDetail()
+                try await settleNavigationChange(view)
+                let returned = try landmarks("return")
+                for (initial, (opened, restored)) in zip(home, zip(detail, returned)) {
+                    guard !initial.isNull, !opened.isNull, !restored.isNull else { continue }
+                    XCTAssertEqual(initial.midX, opened.midX, accuracy: 2, "\(scenario), visit \(visit)")
+                    XCTAssertEqual(initial.midY, opened.midY, accuracy: 2, "\(scenario), visit \(visit)")
+                    XCTAssertEqual(initial.midX, restored.midX, accuracy: 2, "\(scenario), visit \(visit)")
+                    XCTAssertEqual(initial.midY, restored.midY, accuracy: 2, "\(scenario), visit \(visit)")
+                }
+            }
+            XCTAssertEqual(fixture.server.artworkRequestCount(.backdrop, itemID: film.id), 2,
+                           "Reopening a warm image must not trigger a new request")
+            XCTAssertEqual(fixture.server.unexpectedPaths, [])
+        }
+    }
+
+    @MainActor
+    func testDetailProtectsCopyLocallyWithoutDarkeningTheWholeArtwork() async throws {
+        for light in [true, false] {
+            let fixture = makeAPIFixture()
+            defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+            let model = fixture.model
+            model.selectedLibraryID = "movies"
+            let id = "contrast-\(light)"
+            let source = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 360,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: source)
+            (light ? NSColor.white : NSColor.black).setFill()
+            NSRect(x: 0, y: 0, width: 640, height: 360).fill()
+            // Opposite-tone patches behind the actual toolbar title and film title.
+            (light ? NSColor.black : NSColor.white).setFill()
+            NSRect(x: 0, y: 330, width: 230, height: 30).fill()
+            NSRect(x: 560, y: 330, width: 80, height: 30).fill()
+            NSRect(x: 0, y: 68, width: 150, height: 80).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            var row = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: false)
+            row["Overview"] = String(repeating: "在山里的朋友一起踏上旅程。", count: 24)
+            if light {
+                row["ImageTags"] = ["Logo": id]
+                let logo = NSImage(size: NSSize(width: 240, height: 60), flipped: false) { _ in
+                    NSColor.white.setFill()
+                    NSRect(x: 4, y: 4, width: 180, height: 48).fill()
+                    return true
+                }
+                fixture.server.configureArtwork(try XCTUnwrap(logo.tiffRepresentation), itemID: id, delay: 0, type: .logo)
+            }
+            let item = try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: row))
+            fixture.server.configureArtwork(try XCTUnwrap(source.representation(using: .png, properties: [:])), itemID: id, delay: 0)
+            let detail = row
+            BrowseLayoutURLProtocol.handler = { request in
+                if request.url?.path == "/Users/fixture-user/Items/" + id { return .init(body: detail) }
+                return fixture.server.reply(to: request)
+            }
+            var frames: [String: CGRect] = [:]
+            let size = NSSize(width: 1607, height: 978)
+            let host = makeHost(model: model, size: size, sidebarReport: { frames = $0 })
+            defer { host.window.contentViewController = nil; host.window.close() }
+            let view = host.controller.view
+            model.navigate(to: "recent")
+            model.showDetail(item)
+            try await waitUntil("Load the high-contrast film") {
+                !model.detailLoading && fixture.server.artworkRequestCount(.backdrop, itemID: id) > 0
+                    && frames["detail-hero-title"] != nil
+            }
+            try await settleNavigationChange(view)
+            try savePreviewIfRequested(view, name: id)
+            let pane = try XCTUnwrap(frames["content"])
+            let title = try XCTUnwrap(frames["detail-hero-title"])
+            let toolbar = try XCTUnwrap(frames["toolbar-title"])
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            XCTAssertNil(frames["detail-hero-logo"], "White title art must give way to text on a light background")
+            try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, collapsed: false, light: light, context: id)
+            for region in [title, toolbar] {
+                XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: region, viewSize: size, darkGlyphs: light),
+                                            4.5, "Preserve legibility over the local opposite tone: \(region)")
+            }
+            for fraction in [0.57, 0.67, 0.78] {
+                let point = CGPoint(x: pane.maxX - 110, y: pane.height * fraction)
+                let color = try renderedColor(bitmap, at: point, viewSize: size)
+                if light {
+                    XCTAssertGreaterThan(min(color.redComponent, color.greenComponent, color.blueComponent), 0.85,
+                                         "A light picture must stay light away from the text at \(point)")
+                } else {
+                    XCTAssertLessThan(max(color.redComponent, color.greenComponent, color.blueComponent), 0.15,
+                                      "A dark picture must stay dark away from the text at \(point)")
+                }
+            }
+            var preferences = model.applicationPreferences
+            preferences.sidebarCollapsed = true
+            XCTAssertTrue(model.updateApplicationPreferences(preferences))
+            try await settleNavigationChange(view)
+            try savePreviewIfRequested(view, name: id + "-collapsed")
+            XCTAssertNotNil(frames["toolbar-history"])
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, collapsed: true, light: light, context: id)
+            XCTAssertEqual(fixture.server.unexpectedPaths, [])
+        }
+    }
+
+    @MainActor
+    func testDetailToolbarTracksVisibleArtworkWhenTheSameFilmLosesItsBackdrop() async throws {
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        model.selectedLibraryID = "movies"
+        let id = "same-film"
+        fixture.server.configureArtwork(try solidArtwork(.white), itemID: id, delay: 0)
+        let size = NSSize(width: 1120, height: 690)
+        var frames: [String: CGRect] = [:]
+        let host = makeHost(model: model, size: size, sidebarReport: { frames = $0 })
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        for hasBackdrop in [true, false] {
+            let row = detailArtworkMovie(id: id, hasBackdrop: hasBackdrop, hasPoster: false)
+            BrowseLayoutURLProtocol.handler = { request in
+                if request.url?.path == "/Users/fixture-user/Items/" + id { return .init(body: row) }
+                return fixture.server.reply(to: request)
+            }
+            let item = try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: row))
+            model.showDetail(item)
+            try await waitUntil("Refresh the same film with a changed image declaration") {
+                !model.detailLoading && model.detail?.id == id && model.windowPalette?.itemID == id
+                    && (frames["detail-cinematic-hero"] != nil) == hasBackdrop
+            }
+            try await settleNavigationChange(view)
+            try savePreviewIfRequested(view, name: "same-film-\(hasBackdrop)")
+            let title = try XCTUnwrap(frames["toolbar-title"])
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: title, viewSize: size, darkGlyphs: hasBackdrop),
+                                        4.5, "The retained window palette must not paint a stale title backing")
+        }
+    }
+
     @MainActor
     func testHomeMissingArtworkPreservesHeaderButClearsShelves() async throws {
         let fixture = makeAPIFixture()
@@ -911,13 +1149,18 @@ final class BrowseViewLayoutTests: XCTestCase {
             let visible = try XCTUnwrap(actions.first {
                 view.bounds.contains($0) && $0.minX > view.bounds.midX && !$0.isEmpty
             }, label)
-            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: visible, viewSize: size), 4.5, label)
             // Same height, immediately left of the action. A per-label black
             // plate gives good text contrast but leaves a visible seam here.
             let gutter = NSRect(x: visible.minX - 16, y: visible.minY, width: 6, height: visible.height)
             let inside = try renderedLuminances(bitmap, in: visible, viewSize: size)
             let outside = try renderedLuminances(bitmap, in: gutter, viewSize: size)
-            XCTAssertEqual(inside[inside.count / 2], outside[outside.count / 2], accuracy: 0.025, label)
+            // CJK strokes can cover over half a tight accessibility frame. Use
+            // the darker quartile inside the button, so a black plate directly
+            // behind its bright text is still caught by the gutter comparison.
+            let backing = inside[inside.count / 4]
+            let glyph = inside[Int(Double(inside.count - 1) * 0.98)]
+            XCTAssertGreaterThanOrEqual((glyph + 0.05) / (backing + 0.05), 4.5, label)
+            XCTAssertEqual(backing, outside[outside.count / 2], accuracy: 0.025, label)
         }
     }
 
@@ -1065,7 +1308,11 @@ final class BrowseViewLayoutTests: XCTestCase {
             if scenario == .brightDetail {
                 let label = CGRect(x: 0, y: 0, width: 44, height: 18)
                 let levels = try renderedLuminances(bitmap, in: label, viewSize: patch.size)
-                let fill = levels[levels.count / 2] + 0.05
+                // Sample the same frame immediately to the right of the four
+                // characters. Their antialiasing changes with the ink colour.
+                let gutter = CGRect(x: 60, y: 0, width: 10, height: 18)
+                let backing = try renderedLuminances(bitmap, in: gutter, viewSize: patch.size)
+                let fill = backing[backing.count / 2] + 0.05
                 let light = (levels[levels.count * 49 / 50] + 0.05) / fill
                 let dark = fill / (levels[levels.count / 50] + 0.05)
                 labelContrast.append(light > dark ? light : -dark)
@@ -1284,9 +1531,10 @@ final class BrowseViewLayoutTests: XCTestCase {
             fixture.server.configureArtwork(try solidArtwork(light ? .white : .black))
             var regions: [ShelfRefreshRegion] = []
             var artwork: HomeArtworkSnapshot?
+            var frames: [String: CGRect] = [:]
             let size = NSSize(width: 930, height: 740)
             let host = makeHost(model: fixture.model, size: size, artworkReport: { artwork = $0 },
-                                shelfReport: { regions = $0 })
+                                sidebarReport: { frames = $0 }, shelfReport: { regions = $0 })
             defer { host.window.contentViewController = nil; host.window.close() }
             let view = host.controller.view
             fixture.model.refresh()
@@ -1309,7 +1557,16 @@ final class BrowseViewLayoutTests: XCTestCase {
             } else {
                 XCTAssertLessThan(max(fill.redComponent, fill.greenComponent, fill.blueComponent), 0.4)
             }
-            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: heading, viewSize: size, darkGlyphs: light), 4.5)
+            // The semibold Chinese glyphs cover over half of the tight 72×21
+            // frame. Include the blank rows immediately above and below so the
+            // median samples the shelf, not the antialiased strokes.
+            let headingAndFill = heading.insetBy(dx: 0, dy: -4)
+            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: headingAndFill, viewSize: size, darkGlyphs: light), 4.5)
+            // The native arrow can stay visible even when the menu text disappears.
+            let picker = try XCTUnwrap(frames["toolbar-library"])
+            let label = CGRect(x: picker.minX + 12, y: picker.midY - 9, width: picker.width - 40, height: 18)
+            XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: label, viewSize: size, darkGlyphs: light), 4.5,
+                                        "The library name must be readable independently of its arrow")
             // On a solid poster the only contrast here comes from the play cue.
             // This host never receives a pointer or keyboard focus.
             let resume = try XCTUnwrap(regions.first { $0.cornerRadius == 10 && abs($0.frame.width - 254) < 1 })
@@ -1720,10 +1977,18 @@ final class BrowseViewLayoutTests: XCTestCase {
             let surrounding = try sample(x: hero.midX + hero.width * 0.055, y: subjectY)
             XCTAssertGreaterThan(subject.redComponent - subject.blueComponent, 0.62, "Preserve the original thin red subject")
             XCTAssertGreaterThan(surrounding.blueComponent - surrounding.redComponent, 0.58, "Preserve the full-color blue field beside it")
+            if size.width == 760 {
+                // The white patch starts beside the first line of the wrapped
+                // title. An abrupt end to the wash exposes a white sliver here.
+                let edge = try sample(x: pane.maxX - 14, y: title.minY + 16)
+                XCTAssertGreaterThan(edge.blueComponent - edge.redComponent, 0.25,
+                                     "Continue the blue field through the narrow right margin")
+            }
             let visibleTitle = title.intersection(view.bounds)
             XCTAssertEqual(visibleTitle, title)
             if !visibleTitle.isEmpty {
-                XCTAssertGreaterThanOrEqual(try renderedContrast(rendered, in: visibleTitle, viewSize: view.bounds.size), 4.5,
+                XCTAssertGreaterThanOrEqual(try renderedContrast(rendered, in: visibleTitle, viewSize: view.bounds.size,
+                                                                 darkGlyphs: true), 4.5,
                                             "Keep the lower title readable even over a white patch of artwork")
             }
             try savePreviewIfRequested(view, name: "cinematic-detail-\(Int(size.width))")

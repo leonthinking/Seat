@@ -105,6 +105,8 @@ final class PosterCache {
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let pixels = data.assumingMemoryBound(to: UInt8.self)
+        // Maintain 4.5:1 against the brightest allowed point of the dark field.
+        let minimumInkLuminance = 4.5 * (DetailArtworkAppearance.maximumDarkLuminance + 0.05) - 0.05
         var transparent = 0, visible = 0, bright = 0
         for index in stride(from: 0, to: width * height * 4, by: 4) {
             let alpha = pixels[index + 3]
@@ -115,7 +117,7 @@ final class PosterCache {
             let color = SeatChromeRGB(red: Double(pixels[index]) / 255,
                                          green: Double(pixels[index + 1]) / 255,
                                          blue: Double(pixels[index + 2]) / 255)
-            if color.relativeLuminance >= 0.32 { bright += 1 }
+            if color.relativeLuminance >= minimumInkLuminance { bright += 1 }
         }
         let minimumArea = width * height / 50
         return transparent >= minimumArea && visible >= minimumArea && bright * 2 >= visible
@@ -130,6 +132,7 @@ struct MediaPoster: View {
     var landscapeContentMode: ContentMode = .fit
     var showsPlaceholder = true
     var reportsHomeArtwork = false
+    var heroCanvasHeight: CGFloat? = nil
     // Preloaded and departing carousel slides keep the same request identity,
     // but only the currently displayed slide may tint the surrounding window.
     var contributesHomeArtwork = true
@@ -169,7 +172,8 @@ struct MediaPoster: View {
         let mayLoad = !reportsHomeArtwork || request.homeAccess != nil
         MediaPosterContent(image: mayLoad && loadedKey == request.key ? image : nil,
                            pending: mayLoad && loadedKey != request.key && model.connection != nil && !item.artworkSources(for: role).isEmpty,
-                           item: item, role: role, landscapeContentMode: landscapeContentMode, showsPlaceholder: showsPlaceholder)
+                           item: item, role: role, landscapeContentMode: landscapeContentMode,
+                           showsPlaceholder: showsPlaceholder, heroCanvasHeight: heroCanvasHeight)
         .task(id: request) {
             guard !Task.isCancelled, request == loadID else { return }
             if loadedKey != request.key || !mayLoad { image = nil; loadedKey = nil }
@@ -200,12 +204,15 @@ struct MediaPosterContent: View {
     var role: MediaArtworkRole = .poster
     var landscapeContentMode: ContentMode = .fit
     var showsPlaceholder = true
+    var heroCanvasHeight: CGFloat? = nil
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
                 LinearGradient(colors: [Color(red: 0.16, green: 0.20, blue: 0.23), SeatStyle.panel], startPoint: .topLeading, endPoint: .bottomTrailing)
-                if let image {
+                if let image, let heroCanvasHeight {
+                    FilmHeroImage(image: image, size: geometry.size, canvasHeight: heroCanvasHeight)
+                } else if let image {
                     Image(nsImage: image).resizable()
                         .aspectRatio(contentMode: role.isLandscape ? landscapeContentMode : .fill)
                         .frame(width: geometry.size.width, height: geometry.size.height).clipped()

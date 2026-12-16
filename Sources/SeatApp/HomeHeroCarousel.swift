@@ -92,6 +92,7 @@ struct HomeHeroCarousel: View {
     let isVisible: Bool
     var toolbarInteracting = false
     var toolbarBottom = SeatSidebarMetrics.titlebarHeight
+    var canvasHeight: CGFloat? = nil
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -150,14 +151,17 @@ struct HomeHeroCarousel: View {
                 // A single continuous mask straddles the old horizontal seam.
                 .padding(.bottom, Self.shelfGap)
                 .mask {
-                    GeometryReader { bounds in
-                        let span = Self.copyBottomInset + Self.shelfGap
+                    VStack(spacing: 0) {
+                        Color.white
+                        // Ease only the ends, where a first step away from
+                        // near-black can become a visible band at 1×.
                         LinearGradient(stops: [
                             .init(color: .white, location: 0),
-                            .init(color: .white.opacity(0.85), location: 0.25),
-                            .init(color: .white.opacity(0.15), location: 0.75),
+                            .init(color: .white.opacity(0.94), location: 0.10),
+                            .init(color: .white.opacity(0.06), location: 0.90),
                             .init(color: .clear, location: 1)
-                        ], startPoint: UnitPoint(x: 0.5, y: 1 - span / max(1, bounds.size.height)), endPoint: .bottom)
+                        ], startPoint: .top, endPoint: .bottom)
+                            .frame(height: Self.copyBottomInset + Self.shelfGap)
                     }
                 }
                 .padding(.bottom, -Self.shelfGap)
@@ -228,12 +232,14 @@ struct HomeHeroCarousel: View {
         let size = geometry.size
         let maskHeight = max(100, size.height)
         return MediaPoster(model: model, item: item, role: .landscape, requestWidth: 1600,
-                           landscapeContentMode: .fill, showsPlaceholder: false, reportsHomeArtwork: true)
+                           showsPlaceholder: false, reportsHomeArtwork: true, heroCanvasHeight: canvasHeight ?? size.height)
             .accessibilityHidden(true)
             .mask {
                 LinearGradient(stops: [
-                    .init(color: .clear, location: 16 / maskHeight),
-                    .init(color: .white, location: 68 / maskHeight)
+                    // Leave the retained window colour intact through the
+                    // eighth point, including subpixel sampling on 1× screens.
+                    .init(color: .clear, location: 10 / maskHeight),
+                    .init(color: .white, location: 16 / maskHeight)
                 ], startPoint: .top, endPoint: .bottom)
             }
             .overlayPreferenceValue(HomeArtworkPreferenceKey.self, alignment: .bottomLeading) { artwork in
@@ -289,7 +295,7 @@ struct HomeHeroCarousel: View {
         .background {
             GeometryReader { copy in
                 let top = size.height - Self.copyBottomInset - copy.size.height
-                HomeArtworkWash(appearance: appearance, heroSize: size)
+                HomeArtworkWash(appearance: appearance, heroSize: size, canvasHeight: canvasHeight ?? size.height)
                     .frame(width: size.width, height: size.height + Self.shelfGap)
                     .mask {
                         HomeHeroFocusMask(copyTop: top, copyRight: inset + copy.size.width)

@@ -6,34 +6,48 @@ struct DetailArtworkAppearance: Equatable {
     let colorField: NSImage?
     let isLight: Bool
     var blurredBackground: NSImage? = nil
+    var toolbarTint: Color? = nil
     var hasArtwork: Bool { colorField != nil }
     static let neutral = Self(colorField: nil, isLight: false)
 
-    static func make(from image: NSImage?) -> Self {
+    static func make(from image: NSImage?, cinematic: Bool = false) -> Self {
         guard let image, let thumbnail = HomeAtmosphereArtwork.thumbnail(from: image) else { return .neutral }
-        var appearance = readableField(from: thumbnail, maximumDimension: 8)
-        if appearance.hasArtwork {
-            appearance.blurredBackground = HomeAtmosphereArtwork.blurredBackground(from: thumbnail)
+        let blur = HomeAtmosphereArtwork.blurredBackground(from: thumbnail)
+        var appearance: Self
+        if cinematic, let blur {
+            appearance = heroField(from: blur)
+        } else {
+            appearance = readableField(from: thumbnail, maximumDimension: 8)
         }
+        if appearance.hasArtwork { appearance.blurredBackground = blur }
         return appearance
     }
 
-    /// Both detail and home use the same contrast guarantees. Home supplies
-    /// the already blurred hero so its broad colour gradients survive here.
+    /// A film's sharp and blurred layers use the same text polarity across pages.
+    static func heroField(from blur: NSImage) -> Self {
+        readableField(from: blur, maximumDimension: 64, liftShadows: true)
+    }
+
     static func readableField(from image: NSImage, maximumDimension: Int, liftShadows: Bool = false) -> Self {
         guard let samples = ArtworkColorSamples(image: image, maximumDimension: maximumDimension),
               samples.hasVisiblePixels else { return .neutral }
         let luminance = samples.pixels.reduce(0) { $0 + $1.relativeLuminance } / Double(samples.pixels.count)
         let isLight = luminance >= 0.19
-        guard let field = samples.image(mapping: { sample in
+        func readable(_ sample: SeatChromeRGB) -> SeatChromeRGB {
             if isLight { return lightBackground(sample) }
             let dark = darkBackground(sample)
             guard liftShadows else { return dark }
             // Gently open near-black areas without washing out saturated tones.
             let floor = 0.095 * max(0, 1 - max(dark.red, dark.green, dark.blue) / 0.32)
             return SeatChromeRGB(red: dark.red + floor, green: dark.green + floor, blue: dark.blue + floor)
-        }) else { return .neutral }
-        return Self(colorField: field, isLight: isLight)
+        }
+        guard let field = samples.image(mapping: readable) else { return .neutral }
+        // Small native toolbar labels need more contrast than the heading,
+        // especially where the picture under the glass is locally white.
+        let top = readable(samples.toolbarSample)
+        let tint = isLight ? top : top.limitingLuminance(to: 0.032)
+        return Self(colorField: field, isLight: isLight,
+                    toolbarTint: Color(.sRGB, red: tint.red, green: tint.green, blue: tint.blue))
     }
 
     func applying(_ policy: HomeAtmospherePolicy) -> Self {
@@ -51,10 +65,12 @@ struct DetailArtworkAppearance: Equatable {
                                 blue: sample.blue + (1 - sample.blue) * white)
     }
 
+    static let maximumDarkLuminance = 0.095
+
     private static func darkBackground(_ sample: SeatChromeRGB) -> SeatChromeRGB {
         // Scaling linear light preserves hue and sets an explicit luminance
         // ceiling for light text across the entire field, including bright patches.
-        sample.limitingLuminance(to: 0.095)
+        sample.limitingLuminance(to: maximumDarkLuminance)
     }
 }
 
@@ -66,11 +82,17 @@ struct DetailArtwork {
     var logo: NSImage? = nil
     var landscapePending = false
 
-    var background: some View {
+    @MainActor var background: some View {
         SeatStyle.background.overlay {
             if let field = appearance.colorField {
-                // Stretch the sampled field to keep both edges visible at any pane size.
-                Image(nsImage: field).resizable().interpolation(.high)
+                if landscape != nil {
+                    GeometryReader { viewport in
+                        FilmHeroField(field: field, size: viewport.size,
+                                      canvasHeight: FilmHeroLayout(viewport: viewport.size).canvasHeight)
+                    }
+                } else {
+                    Image(nsImage: field).resizable().interpolation(.high)
+                }
             }
         }
         .clipped().accessibilityHidden(true).allowsHitTesting(false)
@@ -170,7 +192,10 @@ struct DetailArtworkHost<Content: View>: View {
         let backdrop = landscape?.key == landscapeKey ? landscape : nil
         let hasBackdrop = backdrop?.appearance.hasArtwork == true
         let appearance = ((hasBackdrop ? backdrop?.appearance : portrait?.appearance) ?? .neutral).applying(policy)
-        let logoKey = hasBackdrop && !model.seriesPresentation.showsAll && !item.artworkSources(for: .logo).isEmpty
+        // Server wordmarks are validated for dark surfaces. Use the adaptive
+        // text title on light backdrops without fetching an unused image.
+        let logoKey = hasBackdrop && !appearance.isLight && !model.seriesPresentation.showsAll
+            && !item.artworkSources(for: .logo).isEmpty
             ? MediaPoster.requestKey(model: model, item: item, role: .logo, requestWidth: 600) : nil
         return content(DetailArtwork(poster: portrait?.image,
                                      posterPending: portrait == nil && !item.artworkSources(for: .poster).isEmpty,
@@ -202,7 +227,8 @@ struct DetailArtworkHost<Content: View>: View {
         }
         guard !Task.isCancelled, ownsPresentation,
               MediaPoster.requestKey(model: model, item: item, role: role, requestWidth: width) == key else { return }
-        let loaded = LoadedArtwork(key: key, image: image, appearance: role == .logo ? .neutral : .make(from: image))
+        let appearance: DetailArtworkAppearance = role == .logo ? .neutral : .make(from: image, cinematic: role == .detailBackdrop)
+        let loaded = LoadedArtwork(key: key, image: image, appearance: appearance)
         switch role {
         case .poster: poster = loaded
         case .detailBackdrop, .landscape: landscape = loaded

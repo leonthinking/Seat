@@ -111,6 +111,7 @@ struct ToolbarGoMenu: View {
 struct HomeToolbarLibraryPicker: View {
     @ObservedObject var model: ApplicationModel
     let maxWidth: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Group {
@@ -140,6 +141,7 @@ struct HomeToolbarLibraryPicker: View {
                         Text(title).lineLimit(1).truncationMode(.middle)
                         Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).accessibilityHidden(true)
                     }
+                    .foregroundStyle(colorScheme == .light ? Color.black.opacity(0.93) : .white)
                     .padding(.horizontal, 12).frame(height: 36)
                     // Use the current title's ideal width, capped for long
                     // library names. Extra window space belongs to the spacer.

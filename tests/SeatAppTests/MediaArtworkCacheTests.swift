@@ -200,7 +200,9 @@ final class MediaArtworkCacheTests: XCTestCase {
                 return true
             }.tiffRepresentation)
         }
-        let payloads = try ["title": art(.white, withMargin: true), "dark": art(.black, withMargin: true),
+        let payloads = try ["title": art(.white, withMargin: true), "green": art(.green, withMargin: true),
+                            "gray": art(NSColor(srgbRed: 0.612, green: 0.612, blue: 0.612, alpha: 1), withMargin: true),
+                            "dark": art(.black, withMargin: true),
                             "blank": art(.clear, withMargin: false), "solid": art(.white, withMargin: false),
                             "malformed": Data([0])]
         ArtworkCacheURLProtocol.handler = { request in
@@ -211,7 +213,7 @@ final class MediaArtworkCacheTests: XCTestCase {
         for tag in payloads.keys.sorted() {
             let item = try media(["ImageTags": ["Logo": tag]])
             let result = await cache.load(key: "wordmark", item: item, client: fixture.client, role: .logo)
-            XCTAssertEqual(result != nil, tag == "title", tag)
+            XCTAssertEqual(result != nil, tag == "title" || tag == "green", tag)
         }
     }
 
@@ -220,8 +222,11 @@ final class MediaArtworkCacheTests: XCTestCase {
         let model = ApplicationModel(storage: CreditFixtureStorage(fixture.client.connection),
             credentials: CredentialAccess(read: { _ in "fixture" }, save: { _, _ in }, remove: { _ in }),
             clientFactory: { _, _, _ in fixture.client })
-        let scene = try XCTUnwrap(NSImage(size: NSSize(width: 180, height: 100), flipped: false) { rect in
+        let light = try XCTUnwrap(NSImage(size: NSSize(width: 180, height: 100), flipped: false) { rect in
             NSColor.green.setFill(); rect.fill(); return true
+        }.tiffRepresentation)
+        let scene = try XCTUnwrap(NSImage(size: NSSize(width: 180, height: 100), flipped: false) { rect in
+            NSColor.blue.setFill(); rect.fill(); return true
         }.tiffRepresentation)
         let title = try XCTUnwrap(NSImage(size: NSSize(width: 180, height: 60), flipped: false) { rect in
             NSColor.white.setFill(); rect.insetBy(dx: 16, dy: 9).fill(); return true
@@ -231,6 +236,7 @@ final class MediaArtworkCacheTests: XCTestCase {
             requests.append(request)
             let path = request.url!.path
             if path.contains("/unusable/") { return (404, Data()) }
+            if path.contains("/light/") && !path.hasSuffix("/Logo") { return (200, light) }
             return (200, path.hasSuffix("/Logo") ? title : scene)
         }
         defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
@@ -240,13 +246,14 @@ final class MediaArtworkCacheTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.contentViewController = nil; window.close() }
 
-        for id in ["no-backdrop", "unusable", "no-logo", "reduced", "displayed"] {
+        for id in ["no-backdrop", "unusable", "no-logo", "reduced", "light", "displayed"] {
             let item = try media(["Id": id, "ImageTags": id == "no-logo" ? [:] : ["Logo": "logo-tag"],
                                   "BackdropImageTags": id == "no-backdrop" ? [] : ["scene-tag"]])
             var resolved = false
             let root = DetailArtworkHost(model: model, item: item,
                 policyOverride: HomeAtmospherePolicy(reduceTransparency: id == "reduced", increasedContrast: false, reduceMotion: false)) { art in
                 let ready = !art.landscapePending && (art.logo != nil) == (id == "displayed")
+                    && (id != "light" || art.appearance.isLight)
                 return Color.clear.onChange(of: ready, initial: true) { _, value in resolved = value }
             }
             let host = NSHostingController(rootView: root)
@@ -262,6 +269,7 @@ final class MediaArtworkCacheTests: XCTestCase {
         }
         let paths = requests.values.map { $0.url!.path }
         XCTAssertEqual(paths.filter { $0.hasSuffix("/Logo") }, ["/emby/Items/displayed/Images/Logo"])
+        XCTAssertEqual(paths.filter { $0.contains("/light/") }, ["/emby/Items/light/Images/Backdrop/0"])
         XCTAssertEqual(paths.filter { $0.contains("/displayed/") }, [
             "/emby/Items/displayed/Images/Backdrop/0", "/emby/Items/displayed/Images/Logo"])
         XCTAssertFalse(paths.contains { $0.contains("/reduced/") || $0.contains("/no-backdrop/") })

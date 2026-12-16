@@ -81,7 +81,7 @@ struct SeatRootView: View {
     @StateObject private var detailPresentation = DetailPresentation()
     @State private var homeArtwork: HomeArtworkSnapshot?
     @State private var movingSidebarTone: DetailArtworkTone?
-    @State private var lightDetailTitleID: String?
+    @State private var detailToolbarStyle: ArtworkToolbarStyle?
     @State private var scrolledDetailID: String?
     @StateObject private var libraryKeyboard = LibraryKeyboardNavigation()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -177,7 +177,8 @@ struct SeatRootView: View {
     }
 
     private var rootLayout: some View {
-        GeometryReader { geometry in
+        let toolbarStyle = currentToolbarStyle
+        return GeometryReader { geometry in
         // AppKit can resolve its own appearance inside split items. Pass the
         // window's accessibility settings to both panes before that boundary.
         SeatSidebarSplit(model: model, availableWidth: geometry.size.width,
@@ -229,7 +230,8 @@ struct SeatRootView: View {
                                 .background {
                                     if artwork.appearance.hasArtwork || windowPalette == nil { artwork.background }
                                 }
-                                .preference(key: LightDetailTitleKey.self, value: artwork.appearance.isLight && model.detail?.id == item.id ? item.id : nil)
+                                .preference(key: DetailToolbarStyleKey.self, value: model.detail?.id == item.id
+                                    ? ArtworkToolbarStyle(itemID: item.id, appearance: artwork.appearance) : nil)
                         }
                             .id(String(reflecting: HomeArtworkScope(model: model)) + "|" + item.id)
                             .transition(detailPresentation.motion.transition)
@@ -249,7 +251,7 @@ struct SeatRootView: View {
                     Color.clear.frame(width: paneWidth, height: window.size.height)
                         .background(SeatSidebarGeometry(id: "sidebar-pane"))
                         .allowsHitTesting(false).accessibilityHidden(true)
-                    toolbar(paneWidth: paneWidth, windowSize: window.size)
+                    toolbar(paneWidth: paneWidth, windowSize: window.size, style: toolbarStyle)
                 }
             }
         }
@@ -273,7 +275,7 @@ struct SeatRootView: View {
             if presentationBounds != previous { synchronizeDetail() }
         }
         .onPreferenceChange(DetailSourceFrameKey.self) { navigationGeometry.sourceFrames = $0 }
-        .onPreferenceChange(LightDetailTitleKey.self) { lightDetailTitleID = $0 }
+        .onPreferenceChange(DetailToolbarStyleKey.self) { detailToolbarStyle = $0 }
         .onPreferenceChange(ScrolledDetailKey.self) { scrolledDetailID = $0 }
         .onPreferenceChange(DetailWindowPaletteKey.self) { palette in
             if let palette { model.acceptWindowPalette(palette) }
@@ -497,9 +499,14 @@ struct SeatRootView: View {
 
     private var showsHomeLibraryPicker: Bool { model.connection != nil && model.detail == nil && model.page == "home" }
     private var showsSearchToolbar: Bool { searchPage != nil && model.detail == nil }
-    private var onLightToolbarArtwork: Bool {
-        if let detail = model.detail { return lightDetailTitleID == detail.id }
-        return homeAtmosphereIsVisible && sidebarTone == .light
+    // The controls overlay the current picture. The sidebar can intentionally
+    // keep the last opened film's palette when returning to the same banner.
+    private var currentToolbarStyle: ArtworkToolbarStyle? {
+        if let detail = model.detail {
+            return detailToolbarStyle?.itemID == detail.id ? detailToolbarStyle : nil
+        }
+        guard homeAtmosphereIsVisible, let artwork = validHomeArtwork(homeArtwork) else { return nil }
+        return ArtworkToolbarStyle(itemID: artwork.itemID, appearance: artwork.homeAppearance)
     }
 
     private var toolbarTitle: String {
@@ -512,7 +519,7 @@ struct SeatRootView: View {
         return route.title
     }
 
-    private func toolbar(paneWidth: CGFloat, windowSize: CGSize) -> some View {
+    private func toolbar(paneWidth: CGFloat, windowSize: CGSize, style: ArtworkToolbarStyle?) -> some View {
         // Preserve the history buttons and a usable search field on compact displays.
         let windowWidth = windowSize.width
         let leadingInset: CGFloat = 94
@@ -522,25 +529,32 @@ struct SeatRootView: View {
         let leading = SidebarToolbarLeadingLayout(paneWidth: paneWidth, expandedPaneWidth: expandedWidth,
                                                  leadingInset: leadingInset, collapsed: sidebarCollapsed,
                                                  trackingOpenDivider: navigationGeometry.tracksOpenDivider)
-        let lightArtwork = onLightToolbarArtwork
+        let lightArtwork = style?.isLight == true
+        let toolbarTint = style?.tint ?? Color.black.opacity(0.8)
+        let protectsControls = homeAtmosphereIsVisible || (model.detail != nil && scrolledDetailID == nil)
+        let toggleOverArtwork = paneWidth < leadingInset + 18
         return HStack(spacing: 12) {
             leading {
                 SeatSidebarToggle(collapsed: sidebarCollapsed || expandedWidth == 0, toggle: toggleSidebar)
                     .disabled(expandedWidth == 0)
-                    .environment(\.colorScheme, (paneWidth < leadingInset + 18 ? lightArtwork : sidebarTone == .light)
-                                 ? .light : .dark)
+                    .environment(\.colorScheme, (toggleOverArtwork ? lightArtwork : sidebarTone == .light) ? .light : .dark)
+                    .background {
+                        if protectsControls && toggleOverArtwork { ToolbarTitleBacking(tint: toolbarTint) }
+                    }
                     .focused($toolbarFocused)
                 HStack(spacing: 8) {
                     if model.connection != nil, windowWidth >= 720 {
                         ToolbarSourcePicker(model: model, maxWidth: sourceLimit)
                             .focused($toolbarFocused)
                             .background {
+                                if protectsControls { ToolbarTitleBacking(tint: toolbarTint) }
                                 if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-source") }
                             }
                     }
                     ToolbarGoMenu(model: model, includesServers: windowWidth < 720)
                         .focused($toolbarFocused)
                         .background {
+                            if protectsControls { ToolbarTitleBacking(tint: toolbarTint) }
                             if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-go") }
                         }
                 }
@@ -562,6 +576,9 @@ struct SeatRootView: View {
 
             if model.canNavigateBack || model.canNavigateForward {
                 historyControls
+                    .background {
+                        if protectsControls { ToolbarTitleBacking(tint: toolbarTint) }
+                    }
             }
             if !showsSearchToolbar {
                 let title = toolbarTitle
@@ -572,6 +589,14 @@ struct SeatRootView: View {
                     .foregroundStyle(.primary)
                     .shadow(color: model.detail != nil || toolbarOverBrowseArtwork
                             ? (lightArtwork ? Color.white : Color.black).opacity(0.5) : .clear, radius: 1.5)
+                    .background {
+                        // The artwork directly behind a title can have the opposite
+                        // contrast to the field, even on a mostly light cover.
+                        if protectsControls {
+                            ToolbarTitleBacking(tint: toolbarTint)
+                                .padding(.horizontal, -10).padding(.vertical, -10)
+                        }
+                    }
                     .background(SeatSidebarGeometry(id: "toolbar-title"))
             }
             if showsHomeLibraryPicker {
@@ -579,7 +604,10 @@ struct SeatRootView: View {
                     .onHover { libraryPickerHovered = $0 }
                     .onDisappear { libraryPickerHovered = false }
                     .focused($toolbarFocused)
-                    .background(SeatSidebarGeometry(id: "toolbar-library"))
+                    .background {
+                        if protectsControls { ToolbarTitleBacking(tint: toolbarTint) }
+                        SeatSidebarGeometry(id: "toolbar-library")
+                    }
             }
             Spacer(minLength: 0)
             HStack(spacing: 8) {
@@ -603,6 +631,9 @@ struct SeatRootView: View {
                                 .background(SeatSidebarGeometry(id: "toolbar-search"))
                         }
                     }
+                    .background {
+                        if protectsControls { ToolbarTitleBacking(tint: toolbarTint) }
+                    }
                     if inlineSearch { librarySearchField }
                 }
             }
@@ -618,23 +649,6 @@ struct SeatRootView: View {
             if let item = model.detail, scrolledDetailID == item.id {
                 Rectangle().fill(.regularMaterial)
                     .padding(.leading, paneWidth)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-            } else if homeAtmosphereIsVisible, lightArtwork, let field = recommendationField {
-                // The poster below the glass can be much darker than the
-                // sidebar. Continue its prepared light field behind the ink
-                // and feather it into the picture before the row ends.
-                Image(nsImage: field.image).resizable().interpolation(.high).scaledToFill()
-                    .frame(width: windowWidth, height: windowSize.height, alignment: .leading)
-                    .frame(width: windowWidth, height: SeatSidebarMetrics.titlebarHeight, alignment: .top)
-                    .clipped()
-                    .mask {
-                        LinearGradient(stops: [
-                            .init(color: .white, location: 0),
-                            .init(color: .white.opacity(0.75), location: 0.5),
-                            .init(color: .clear, location: 1)
-                        ], startPoint: .top, endPoint: .bottom)
-                        .padding(.leading, paneWidth)
-                    }
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
@@ -821,7 +835,8 @@ struct SeatRootView: View {
         let libraryName = selectedLibraryTitle
         return GeometryReader { geometry in
             let contentInset: CGFloat = geometry.size.width < 760 ? 24 : 40
-            let heroHeight = HomeHeroCarousel.height(for: geometry.size)
+            let hero = FilmHeroLayout(viewport: geometry.size)
+            let heroHeight = hero.homeHeight
             ScrollView {
                 VStack(alignment: .leading, spacing: HomeHeroCarousel.shelfGap) {
                     if homeHasHero {
@@ -835,7 +850,8 @@ struct SeatRootView: View {
                                                  isVisible: model.page == "home" && model.detail == nil,
                                                  toolbarInteracting: model.isToolbarRefreshing || toolbarFocused || libraryPickerHovered
                                                     || leadingHovered || trailingHovered,
-                                                 toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight)
+                                                 toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight,
+                                                 canvasHeight: hero.canvasHeight)
                             }
                         }
                         .frame(height: heroHeight)
@@ -866,7 +882,8 @@ struct SeatRootView: View {
                         let size = CGSize(width: geometry.size.width, height: heroHeight)
                         let fields = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
                                                       incoming: validHomeArtwork(artwork.incoming), progress: artwork.progress)
-                        HomeShelfWash(heroSize: size, artwork: fields, inkChanged: { homeArtwork = $0 })
+                        HomeShelfWash(heroSize: size, canvasHeight: hero.canvasHeight, artwork: fields,
+                                      inkChanged: { homeArtwork = $0 })
                             .onDisappear { homeArtwork = nil }
                             // Only the wash fills unusually tall windows. Proposing
                             // a minimum document height stretches loading placeholders.
@@ -1837,9 +1854,7 @@ private struct MediaDetailView: View {
     }
     private var showsCinematicHeader: Bool { heroImage != nil || artwork.landscapePending }
 
-    private var headerAppearance: DetailArtworkAppearance {
-        showsCinematicHeader ? DetailArtworkAppearance(colorField: artwork.appearance.colorField, isLight: false) : artwork.appearance
-    }
+    private var headerAppearance: DetailArtworkAppearance { artwork.appearance }
 
     var body: some View {
         // Changing the viewport moves these sections without changing their data.
@@ -1852,15 +1867,12 @@ private struct MediaDetailView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if !model.seriesPresentation.showsAll {
                         if showsCinematicHeader {
-                            DetailCinematicHero(image: heroImage, hasArtwork: artwork.appearance.hasArtwork,
-                                                viewport: viewport.size, inset: inset) {
+                            DetailCinematicHero(image: heroImage, viewport: viewport.size, inset: inset) {
                                 cinematicInfo(width: viewport.size.width)
                                     .opacity(model.isToolbarRefreshing ? 0 : 1)
                             }
-                            .environment(\.detailArtworkAppearance, headerAppearance)
-                            .environment(\.colorScheme, .dark)
-                            .foregroundStyle(.white)
-                            .tint(.white)
+                            .foregroundStyle(headerAppearance.isLight ? Color.black.opacity(0.93) : .white)
+                            .tint(headerAppearance.isLight ? .black : .white)
                         } else {
                             compactHeader(width: viewport.size.width)
                                 .opacity(model.isToolbarRefreshing ? 0 : 1)
@@ -1977,12 +1989,13 @@ private struct MediaDetailView: View {
             }
             Group {
                 if cinematic, !titleIsNumber, !item.artworkSources(for: .logo).isEmpty {
+                    let logo = artwork.logo
                     // Keep the wrapped text's footprint when a title treatment arrives from the server.
                     ZStack(alignment: .bottomLeading) {
-                        title.opacity(artwork.logo == nil ? 1 : 0)
-                            .allowsHitTesting(artwork.logo == nil)
-                            .accessibilityHidden(artwork.logo != nil)
-                        if let logo = artwork.logo {
+                        title.opacity(logo == nil ? 1 : 0)
+                            .allowsHitTesting(logo == nil)
+                            .accessibilityHidden(logo != nil)
+                        if let logo {
                             Image(nsImage: logo).resizable().interpolation(.high).scaledToFit()
                                 .frame(width: min(width * 0.52, 280), height: 62, alignment: .bottomLeading)
                                 .accessibilityLabel(item.name)
