@@ -39,6 +39,23 @@ public enum LibrarySortOrder: String, Codable, CaseIterable, Identifiable, Senda
     public var id: String { rawValue }
 }
 
+/// Keep the same title matching when a list search widens to a directory.
+public struct LibrarySearchTerms: Sendable {
+    private let words: [String]
+
+    public init(_ text: String) {
+        words = LibraryCatalogText.normalized(text).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+
+    public var isEmpty: Bool { words.isEmpty }
+
+    public func matches(_ title: String) -> Bool {
+        if isEmpty { return true }
+        let normalized = LibraryCatalogText.normalized(title)
+        return words.allSatisfy { normalized.contains($0) }
+    }
+}
+
 /// All filters operate on the catalog supplied by the caller, independently of
 /// server-side search/filter support and independently of visible grid pagination.
 public struct LibraryQuery: Equatable, Sendable {
@@ -55,7 +72,7 @@ public struct LibraryQuery: Equatable, Sendable {
     }
 
     public func apply(to items: [MediaItem]) -> [MediaItem] {
-        let terms = LibraryCatalogText.normalized(text).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let terms = LibrarySearchTerms(text)
         let wantedGenre = genre.map(LibraryCatalogText.normalized).flatMap { $0.isEmpty ? nil : $0 }
         return items.filter { item in
             if favoritesOnly && !item.userData.isFavorite { return false }
@@ -64,11 +81,7 @@ public struct LibraryQuery: Equatable, Sendable {
             // Match the app's existing MediaUserData decoding: missing Played is false.
             if watched == .watched && !item.userData.played { return false }
             if watched == .unwatched && item.userData.played { return false }
-            if !terms.isEmpty {
-                let name = LibraryCatalogText.normalized(item.name)
-                if !terms.allSatisfy({ name.contains($0) }) { return false }
-            }
-            return true
+            return terms.matches(item.name)
         }.sorted { left, right in
             if sort == .yearAscending || sort == .yearDescending {
                 if left.productionYear != right.productionYear {

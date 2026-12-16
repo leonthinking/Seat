@@ -17,9 +17,9 @@ struct SeatSidebarLibraryDestination: Identifiable, Equatable {
     let title: String
     let icon: String
 
-    init(_ library: MediaLibrary) {
+    init(_ library: MediaLibrary, title: String) {
         id = library.id
-        title = library.name
+        self.title = title
         switch library.collectionType?.lowercased() {
         case "tvshows": icon = "tv"
         case "movies": icon = "film"
@@ -28,7 +28,7 @@ struct SeatSidebarLibraryDestination: Identifiable, Equatable {
     }
 
     func isSelected(page: String, libraryID: String) -> Bool {
-        page == "library" && libraryID == id
+        BrowseDestination(rawValue: page)?.isLibraryList == true && libraryID == id
     }
 }
 
@@ -165,8 +165,27 @@ private struct SeatSidebarRowSurface<Label: View>: View {
     }
 }
 
+/// Both the visible sidebar and the collapsed Go menu use these same routes.
+struct SeatNavigationEntry: Identifiable {
+    let destination: BrowseDestination
+    let icon: String
+    var id: String { destination.rawValue }
+
+    static let common: [Self] = [
+        .init(destination: .home, icon: "house"),
+        .init(destination: .continuing, icon: "clock.arrow.circlepath"),
+        .init(destination: .favorites, icon: "heart"),
+        .init(destination: .recent, icon: "plus.square.on.square")
+    ]
+    static let types: [Self] = [
+        .init(destination: .movies, icon: "film"),
+        .init(destination: .series, icon: "tv"),
+        .init(destination: .other, icon: "ellipsis.circle")
+    ]
+}
+
 enum SidebarSection {
-    case media, libraries, servers
+    case common, types, libraries
 }
 
 @Observable
@@ -185,7 +204,6 @@ struct SeatSidebar: View {
     private let appearanceOverride: SeatSidebarAppearancePolicy?
     private let width: CGFloat
     @State private var disclosure: SidebarDisclosure
-    @State private var listHeight: CGFloat?
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
@@ -259,31 +277,64 @@ struct SeatSidebar: View {
     }
 
     var libraryDestinations: [SeatSidebarLibraryDestination] {
-        model.libraries.map(SeatSidebarLibraryDestination.init)
+        let titles = model.libraryTitles
+        return model.libraries.map { SeatSidebarLibraryDestination($0, title: titles[$0.id] ?? $0.name) }
     }
 
     private var navigationAndSources: some View {
         let pendingLibraryCount = model.libraries.isEmpty && model.libraryListPending
             ? Set(model.connection?.libraryIDs ?? []).count : 0
-        return VStack(spacing: 0) {
+        return VStack(spacing: SeatSidebarMetrics.rowSpacing) {
+            if let current = model.connection {
+                serverMenu(current)
+            } else {
+                Button {
+                    model.reauthenticate = nil
+                    model.showLogin = true
+                } label: {
+                    rowLabel("添加服务器", icon: "plus")
+                }
+                .buttonStyle(rowStyle(focusID: "add-server"))
+                .focused($focusedRow, equals: "add-server")
+                .focusEffectDisabled()
+                .accessibilityIdentifier("sidebar-add-server")
+                .background(SeatSidebarGeometry(id: "add-server"))
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: SeatSidebarMetrics.rowSpacing) {
-                    groupHeading("媒体库", icon: "play.rectangle", id: "media-header", section: .media)
-                    if disclosure.isExpanded(.media) {
-                        navigation("首页", icon: "house", destination: "home")
-                        navigation("继续观看", icon: "clock.arrow.circlepath", destination: "continuing")
-                        navigation("最近添加", icon: "plus.square.on.square", destination: "recent")
-                        navigation("全部电影", icon: "film", destination: "movies")
-                        navigation("全部剧集", icon: "tv", destination: "series")
-                        navigation("其他视频", icon: "ellipsis.circle", destination: "other")
-                        navigation("浏览片库", icon: "rectangle.stack", destination: "library",
-                                   selected: model.page == "library" && !model.libraries.contains { $0.id == model.selectedLibraryID })
+                    groupHeading("常用", icon: "play.rectangle", id: "media-header", section: .common)
+                    if disclosure.isExpanded(.common) {
+                        ForEach(SeatNavigationEntry.common) { entry in
+                            if entry.destination == .home || model.connection != nil {
+                                navigation(entry.destination.title, icon: entry.icon, destination: entry.id)
+                            }
+                        }
                     }
 
-                    if !model.libraries.isEmpty || pendingLibraryCount > 0 {
-                        groupHeading("服务器片库", icon: "folder", id: "libraries-header", section: .libraries)
+                    if model.connection != nil {
+                        groupHeading("按类型浏览", icon: "square.grid.2x2", id: "types-header", section: .types)
+                        if disclosure.isExpanded(.types) {
+                            ForEach(SeatNavigationEntry.types) { entry in
+                                navigation(entry.destination.title, icon: entry.icon, destination: entry.id)
+                            }
+                        }
+                        groupHeading("我的片库", icon: "folder", id: "libraries-header", section: .libraries)
                         if disclosure.isExpanded(.libraries) {
                             ForEach(libraryDestinations) { library($0) }
+                            if model.libraries.isEmpty && pendingLibraryCount == 0 {
+                                Button {
+                                    model.reauthenticate = model.connection
+                                    model.showLogin = true
+                                } label: {
+                                    rowLabel("选择片库", icon: "folder.badge.plus")
+                                }
+                                .buttonStyle(rowStyle(focusID: "choose-libraries"))
+                                .focused($focusedRow, equals: "choose-libraries")
+                                .focusEffectDisabled()
+                                .help("重新登录以选择片库")
+                                .accessibilityIdentifier("sidebar-choose-libraries")
+                                .background(SeatSidebarGeometry(id: "choose-libraries"))
+                            }
                             ForEach(0..<pendingLibraryCount, id: \.self) { _ in
                                 HStack(spacing: 10) {
                                     RoundedRectangle(cornerRadius: 3).frame(width: SeatSidebarMetrics.iconWidth, height: 14)
@@ -298,35 +349,11 @@ struct SeatSidebar: View {
                         }
                     }
 
-                    groupHeading("影视服务器", icon: "externaldrive", id: "source-header", section: .servers)
-                    if disclosure.isExpanded(.servers) {
-                        ForEach(model.saved.connections) { server($0) }
-                    }
                 }
                 .frame(maxWidth: .infinity)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
             }
-            // Hug short lists. Long lists share the space above the pinned
-            // actions even if a section changes height while scrolled.
-            .frame(maxHeight: listHeight)
-            .layoutPriority(1)
             .accessibilityIdentifier("sidebar-navigation")
             .background(SeatSidebarGeometry(id: "server-scroll"))
-
-            Button {
-                model.reauthenticate = nil
-                model.showLogin = true
-            } label: {
-                rowLabel("添加服务器", icon: "plus")
-            }
-            .buttonStyle(rowStyle(focusID: "add-server"))
-            .focused($focusedRow, equals: "add-server")
-            .focusEffectDisabled()
-            .accessibilityIdentifier("sidebar-add-server")
-            .background(SeatSidebarGeometry(id: "add-server"))
-            .padding(.top, SeatSidebarMetrics.rowSpacing)
-
-            Spacer(minLength: 0)
         }
     }
 
@@ -363,8 +390,8 @@ struct SeatSidebar: View {
         .background(SeatSidebarGeometry(id: id))
     }
 
-    private func navigation(_ title: String, icon: String, destination: String, selected: Bool? = nil) -> some View {
-        let selected = selected ?? (model.page == destination)
+    private func navigation(_ title: String, icon: String, destination: String) -> some View {
+        let selected = model.page == destination
         return Button {
             model.navigate(to: destination)
         } label: {
@@ -397,21 +424,34 @@ struct SeatSidebar: View {
         .background(SeatSidebarGeometry(id: "library-\(destination.id)"))
     }
 
-    private func server(_ connection: ServerConnection) -> some View {
-        let selected = model.connection?.id == connection.id
-        return Button {
-            model.switchConnection(connection.id)
+    private func serverMenu(_ connection: ServerConnection) -> some View {
+        let titles = model.serverTitles
+        let current = titles[connection.id] ?? connection.name
+        return Menu {
+            Picker("服务器", selection: Binding(get: { model.connection?.id ?? connection.id }, set: model.switchConnection)) {
+                ForEach(model.saved.connections) { item in
+                    Text(titles[item.id] ?? item.name).tag(item.id)
+                }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Button("添加服务器", systemImage: "plus") {
+                model.reauthenticate = nil
+                model.showLogin = true
+            }
         } label: {
-            rowLabel(connection.name, icon: nil,
-                     selected: selected, role: .connection, selectionID: "selected-indicator-\(connection.id.uuidString)")
+            rowLabel(current, icon: "externaldrive", selected: true, role: .connection,
+                     selectionID: "selected-indicator-\(connection.id.uuidString)")
         }
-        .buttonStyle(rowStyle(role: .connection, selected: selected, focusID: "server-\(connection.id.uuidString)"))
-        .focused($focusedRow, equals: "server-\(connection.id.uuidString)")
+        .menuStyle(.button).menuIndicator(.hidden)
+        .buttonStyle(rowStyle(role: .connection, selected: true, focusID: "source-header"))
+        .focused($focusedRow, equals: "source-header")
         .focusEffectDisabled()
-        .accessibilityIdentifier("sidebar-server-\(connection.id.uuidString)")
-        .accessibilityLabel(connection.name)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .help("切换到 \(connection.name)")
+        .accessibilityIdentifier("sidebar-source")
+        .accessibilityLabel("切换服务器")
+        .accessibilityValue(current)
+        .help("切换服务器 · \(current)")
+        .background(SeatSidebarGeometry(id: "source-header"))
         .background(SeatSidebarGeometry(id: "server-\(connection.id.uuidString)"))
     }
 
@@ -421,29 +461,30 @@ struct SeatSidebar: View {
               isActive: isActive, policy: appearancePolicy)
     }
 
-    private func rowLabel(_ title: String, icon: String?, selected: Bool = false,
+    private func rowLabel(_ title: String, icon: String, selected: Bool = false,
                           role: SeatSidebarRowRole = .destination, selectionID: String? = nil) -> some View {
         let presentation = SeatSidebarRowPresentation(role: role, selected: selected, hovered: false,
             pressed: false, focused: false, isActive: isActive, policy: appearancePolicy)
         return HStack(spacing: 10) {
-            if let icon {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .regular))
-                    .frame(width: SeatSidebarMetrics.iconWidth)
-                    .foregroundStyle(selected && role == .destination
-                                     ? appearancePolicy.accent.opacity(presentation.accentOpacity)
-                                     : appearancePolicy.secondaryInk)
-                    .accessibilityHidden(true)
-            } else {
-                Color.clear.frame(width: SeatSidebarMetrics.iconWidth, height: 1)
-                    .accessibilityHidden(true)
-            }
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .regular))
+                .frame(width: SeatSidebarMetrics.iconWidth)
+                .foregroundStyle(selected && role == .destination
+                                 ? appearancePolicy.accent.opacity(presentation.accentOpacity)
+                                 : appearancePolicy.secondaryInk)
+                .accessibilityHidden(true)
             Text(title)
                 .font(.system(size: 13, weight: selected && role == .destination ? .medium : .regular))
                 .foregroundStyle(appearancePolicy.ink.opacity(presentation.textOpacity))
                 .lineLimit(1)
-                .truncationMode(.tail)
+                .truncationMode(.middle)
             Spacer(minLength: 0)
+            if role == .connection {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(appearancePolicy.secondaryInk)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, 11)
         .frame(maxWidth: .infinity, alignment: .leading)

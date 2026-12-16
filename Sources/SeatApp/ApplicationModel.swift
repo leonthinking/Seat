@@ -34,7 +34,16 @@ final class ApplicationModel: ObservableObject {
     @Published var libraries: [MediaLibrary] = [] {
         didSet { observeBrowserAccess(libraries.map(\.id)) }
     }
-    @Published var items: [MediaItem] = [] { didSet { catalogFacets = LibraryCatalogFacets(items: items); updateLibraryResults() } }
+    @Published var items: [MediaItem] = [] {
+        didSet {
+            libraryRecentCache = nil
+            librarySearchCache = nil
+            catalogFacets = LibraryCatalogFacets(items: items)
+            updateLibraryResults()
+        }
+    }
+    private var libraryRecentCache: [MediaItem]?
+    private var librarySearchCache: (criteria: LibraryQuery, results: [MediaItem])?
     @Published var continuing: [MediaItem] = []
     @Published private(set) var homeRecommendations: [MediaItem] = []
     private struct HomeRecommendationScope: Equatable {
@@ -64,6 +73,7 @@ final class ApplicationModel: ObservableObject {
         didSet { searchDraft = searchTerm }
     }
     @Published private(set) var searchDraft = ""
+    @Published private(set) var searchSource: BrowseDestination?
     @Published var query = "" { didSet { updateLibraryResults() } }
     @Published var filterYear: Int? { didSet { updateLibraryResults() } }
     @Published var filterGenre: String? { didSet { updateLibraryResults() } }
@@ -103,28 +113,44 @@ final class ApplicationModel: ObservableObject {
     @Published private(set) var catalogFailed = false
     @Published private(set) var serverRecentItems: [MediaItem] = []
     @Published private(set) var serverContinuingItems: [MediaItem] = []
-    @Published private(set) var serverBrowseCatalogItems: [MediaItem] = []
+    @Published private(set) var serverBrowseCatalogItems: [MediaItem] = [] {
+        didSet { serverTypeCache = nil }
+    }
+    private var serverTypeCache: (type: BrowseDestination, items: [MediaItem])?
     @Published private(set) var serverBrowseLibraryIDs: [String] = []
     @Published private(set) var serverBrowseLoading = false
     var serverBrowseContentPending: Bool {
-        hasConfiguredLibraries && (serverBrowseLoading || (isAwaitingInitialCatalogRequest && ServerBrowseFeed.isPage(page)))
+        hasConfiguredLibraries && (serverBrowseLoading || (isAwaitingInitialCatalogRequest && serverFeedPage != nil
+            && !serverBrowseComplete && serverBrowseError == nil))
     }
     @Published private(set) var serverBrowseComplete = false
     @Published private(set) var serverBrowseError: String?
     @Published private(set) var serverBrowseMissingDateCount = 0
     private var serverBrowseTask: Task<Void, Never>?
     private var serverBrowseGeneration = UUID()
+    private var loadedServerPage: String?
+    /// The list and its search share an in-flight feed. Type and date lists
+    /// already read the ordinary catalog, so widening those searches is local.
+    private var serverFeedPage: String? {
+        if page == "searchList" { return searchSource?.isServerBrowse == true ? searchSource?.rawValue : nil }
+        if page == "searchServer", let source = searchSource,
+           [.movies, .series, .other, .recent].contains(source) { return source.rawValue }
+        return ServerBrowseFeed.isPage(page) ? page : nil
+    }
     @Published var page = "home" {
         willSet { if newValue != page { recordBrowserDeparture() } }
         didSet {
-            if page != oldValue { cancelResumeWatching() }
+            if page != oldValue {
+                cancelResumeWatching()
+                endToolbarRefresh()
+                if BrowseDestination(rawValue: page)?.isSearch != true { searchSource = nil }
+            }
             // Selecting the already-visible Home is still an explicit request
             // and must cancel a pending restoration to a different page.
             browsingLocationChanged()
-            if page != oldValue {
-                invalidateServerBrowse()
-                if ServerBrowseFeed.isPage(page) { refreshServerBrowse() }
-            } else if ServerBrowseFeed.isPage(page), !serverBrowseLoading, !serverBrowseComplete {
+            if loadedServerPage != serverFeedPage {
+                if serverFeedPage != nil { refreshServerBrowse() } else { invalidateServerBrowse() }
+            } else if page == oldValue, serverFeedPage != nil, !serverBrowseLoading, !serverBrowseComplete {
                 refreshServerBrowse()
             }
         }
@@ -157,7 +183,8 @@ final class ApplicationModel: ObservableObject {
     private var libraryResponseRevision = 0
     private var latestLibraryResponse: [MediaLibrary]?
     private var homeAccessRevision = 0
-    private enum CatalogScope: Hashable { case views, library(String) }
+    private enum CatalogScope: Hashable { case views, library(String), resume }
+    private var deniedResumeGeneration: UUID?
     private var deniedCatalogScopes: Set<CatalogScope> = []
     var canBrowseCurrentMedia: Bool {
         !deniedCatalogScopes.contains(.views) && !deniedCatalogScopes.contains(.library(selectedLibraryID))
@@ -249,10 +276,10 @@ final class ApplicationModel: ObservableObject {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filterYear != nil || filterGenre != nil || watchFilter != .all || favoritesOnly
     }
     var catalogStatus: String {
-        if catalogComplete { return "完整媒体库 · 共 \(items.count) 项 · 匹配 \(displayedItems.count) 项" }
+        if catalogComplete { return "完整片库 · 共 \(items.count) 项 · 匹配 \(displayedItems.count) 项" }
         if catalogFailed { return "目录未读完 · 已读取 \(items.count) / \(total) 项，当前结果不完整" }
-        if catalogLoading { return total > 0 ? "正在读取完整媒体库 · \(items.count) / \(total) 项" : "正在读取完整媒体库…" }
-        return "尚未读取媒体库"
+        if catalogLoading { return total > 0 ? "正在读取完整片库 · \(items.count) / \(total) 项" : "正在读取完整片库…" }
+        return "尚未读取片库"
     }
     private var currentLibraryQuery: LibraryQuery {
         LibraryQuery(text: query, year: filterYear, genre: filterGenre, watched: watchFilter,
@@ -433,7 +460,7 @@ final class ApplicationModel: ObservableObject {
     private func rememberBrowsingLocation() {
         guard !resolvingBrowsingLocation, let connection, BrowseDestination(rawValue: page)?.isRestorable == true else { return }
         let library = libraries.contains { $0.id == selectedLibraryID } ? selectedLibraryID : nil
-        guard page != "library" || library != nil else { return }
+        guard BrowseDestination(rawValue: page)?.isLibraryList != true || library != nil else { return }
         let location = BrowsingLocation(connection: connection, page: page, libraryID: library)
         guard saved.browsingLocations.first(where: { $0.belongs(to: connection) }) != location else { return }
         var candidate = saved
@@ -456,7 +483,14 @@ final class ApplicationModel: ObservableObject {
         }
         startupResolutionPending = false
         if !available.contains(where: { $0.id == selectedLibraryID }) {
-            if !selectedLibraryID.isEmpty { clearLibraryFilters(); if page == "library" { page = "home" } }
+            if !selectedLibraryID.isEmpty {
+                clearLibraryFilters(resetSearch: serverFeedPage == nil)
+                if BrowseDestination(rawValue: page)?.isLibraryList == true || page == "searchLibrary"
+                    || (page == "searchList" && searchSource?.isLibraryList == true) {
+                    page = "home"
+                }
+                if searchSource?.isLibraryList == true { searchSource = nil }
+            }
             selectedLibraryID = available.first?.id ?? ""
         }
         resolvingBrowsingLocation = false
@@ -671,7 +705,7 @@ final class ApplicationModel: ObservableObject {
         let retainedIDs = retainedScope == nil ? [] : homeRecommendations.map(\.id)
         let requestID = beginCatalogRequest(discoverLibraries: connection != nil, preservingHomeRecommendations: retainedScope != nil)
         guard let connection else { startupResolutionPending = false; page = "home"; loading = false; catalogLoading = false; continuingLoading = false; return }
-        if ServerBrowseFeed.isPage(page) { refreshServerBrowse() }
+        if serverFeedPage != nil { refreshServerBrowse() }
         if let detail { showDetail(detail) }
         browseTask = Task {
             var checkingViews = false
@@ -727,7 +761,7 @@ final class ApplicationModel: ObservableObject {
         do {
             try Task.checkCancellation()
             guard generation == requestID else { return nil }
-            while generation == requestID {
+            while generation == requestID, deniedResumeGeneration != requestID {
                 let revision = homeAccessRevision
                 var recent: [MediaItem] = []
                 var owners: [String: Set<String>] = [:]
@@ -740,6 +774,7 @@ final class ApplicationModel: ObservableObject {
                         guard generation == requestID, revision == homeAccessRevision else { break }
                         let rows = try await api.resumeItems(libraryIDs: [library])
                         try Task.checkCancellation()
+                        guard generation == requestID, deniedResumeGeneration != requestID else { return nil }
                         for item in rows {
                             if owners[item.id] == nil { recent.append(item) }
                             owners[item.id, default: []].insert(library)
@@ -760,7 +795,7 @@ final class ApplicationModel: ObservableObject {
             }
         } catch is CancellationError { }
         catch {
-            guard generation == requestID else { return nil }
+            guard generation == requestID, deniedResumeGeneration != requestID else { return nil }
             resumeReadFailed = true
             // A transport failure leaves the last confirmed rows usable. An
             // explicit access denial must also retire their authorization.
@@ -768,6 +803,9 @@ final class ApplicationModel: ObservableObject {
             if serverError == .httpStatus(401) || serverError == .httpStatus(403) || serverError == .invalidScope {
                 continuingLibrariesByItem = [:]
                 continuing = []
+                if serverFeedPage == "continuing" {
+                    discardDeniedBrowseHistory(error, catalog: .resume)
+                }
             }
             return "继续观看暂时无法加载，媒体库仍可浏览。\n" + error.localizedDescription
         }
@@ -804,6 +842,78 @@ final class ApplicationModel: ObservableObject {
     }
     func searchChanged() { /* Search is local and always includes every fetched page. */ }
 
+    var hasSearchableLibrary: Bool {
+        canBrowseCurrentMedia && !selectedLibraryID.isEmpty && selectedLibrary != nil
+            && connection?.libraryIDs.contains(selectedLibraryID) == true
+    }
+
+    /// An aggregate can finish discovery before the independent Home request.
+    /// Only a verified, still-selected feed can be searched in that interval.
+    var hasSearchableServerFeed: Bool {
+        guard let connection, serverFeedPage != nil, !serverBrowseLibraryIDs.isEmpty else { return false }
+        let ids = Set(serverBrowseLibraryIDs)
+        return ids.isSubset(of: accessibleHistoryLibraries) && ids.isSubset(of: connection.libraryIDs)
+    }
+
+    func openLibraryRecent() {
+        guard hasSearchableLibrary else { return }
+        navigate(to: BrowseDestination.libraryRecent.rawValue)
+    }
+
+    /// A list search uses the same ordering and membership as its source,
+    /// including episodes only fetched by the favorites and resume endpoints.
+    func browseItems(for destination: BrowseDestination) -> [MediaItem] {
+        if destination.isServerBrowse && !hasSearchableServerFeed { return [] }
+        switch destination {
+        case .libraryRecent:
+            guard hasSearchableLibrary else { return [] }
+            if let libraryRecentCache { return libraryRecentCache }
+            let recent = ServerBrowseFeed.recent(items)
+            libraryRecentCache = recent
+            return recent
+        case .favorites: return serverBrowseCatalogItems
+        case .continuing: return serverContinuingItems
+        case .recent: return serverRecentItems
+        case .movies, .series, .other:
+            if let serverTypeCache, serverTypeCache.type == destination { return serverTypeCache.items }
+            let sorted = LibraryQuery().apply(to: serverBrowseCatalogItems.filter { item in
+                if destination == .movies { return item.type == "Movie" }
+                if destination == .series { return item.type == "Series" }
+                return item.type != "Movie" && item.type != "Series" && item.isPlayable
+            })
+            serverTypeCache = (destination, sorted)
+            return sorted
+        default: return []
+        }
+    }
+
+    var searchUsesServerFeed: Bool { serverFeedPage != nil }
+    var searchFeedID: UUID? { searchUsesServerFeed ? serverBrowseGeneration : nil }
+    var searchDirectory: [MediaItem] {
+        if page == "searchServer" { return hasSearchableServerFeed ? serverBrowseCatalogItems : [] }
+        return page == "searchLibrary" && hasSearchableLibrary ? items : []
+    }
+
+    func searchResults(offset: Int = 0) -> [MediaItem] {
+        guard page == "searchList" else {
+            return SearchPresentation.results(searchDirectory, query: searchTerm, offset: offset)
+        }
+        guard let source = searchSource else { return [] }
+        if source == .library {
+            guard hasSearchableLibrary else { return [] }
+            if searchTerm == query { return displayedItems }
+            var criteria = currentLibraryQuery
+            criteria.text = searchTerm
+            if let librarySearchCache, librarySearchCache.criteria == criteria { return librarySearchCache.results }
+            let results = criteria.apply(to: items)
+            librarySearchCache = (criteria, results)
+            return results
+        }
+        let list = browseItems(for: source)
+        if searchTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return list }
+        return SearchPresentation.results(list, query: searchTerm, offset: 0)
+    }
+
     func editSearchDraft(_ value: String) {
         if value.isEmpty {
             searchTerm = ""
@@ -821,6 +931,7 @@ final class ApplicationModel: ObservableObject {
     }
     private func invalidateServerBrowse() {
         endToolbarRefresh()
+        loadedServerPage = nil
         serverBrowseTask?.cancel(); serverBrowseTask = nil; serverBrowseGeneration = UUID()
         serverBrowseLoading = false; serverBrowseComplete = false; serverBrowseError = nil
         serverRecentItems = []; serverContinuingItems = []; serverBrowseCatalogItems = []; serverBrowseMissingDateCount = 0
@@ -834,10 +945,10 @@ final class ApplicationModel: ObservableObject {
 
     private func refreshServerBrowse(verifiedLibraryIDs: [String]?) {
         invalidateServerBrowse()
-        guard ServerBrowseFeed.isPage(page), let connection, !terminating,
+        guard let requestedPage = serverFeedPage, let connection, !terminating,
               !revokingConnections.contains(connection.id) else { return }
         let requestID = serverBrowseGeneration
-        let requestedPage = page
+        loadedServerPage = requestedPage
         if let verifiedLibraryIDs { serverBrowseLibraryIDs = verifiedLibraryIDs }
         serverBrowseLoading = true
         serverBrowseTask = Task {
@@ -853,15 +964,15 @@ final class ApplicationModel: ObservableObject {
                     let response = try await api.libraries().filter { connection.libraryIDs.contains($0.id) }
                     try Task.checkCancellation()
                     guard serverBrowseIsCurrent(requestID, page: requestedPage, connection: connection) else { return }
-                    let available = currentLibraryResponse(response, startingRevision: revision)
+                    let available = currentLibraryResponse(response, startingRevision: revision, aggregate: true)
                     deniedCatalogScopes.remove(.views)
                     checkingCatalog = nil
-                    var seenLibraries: Set<String> = []
-                    serverBrowseLibraryIDs = available.map(\.id).filter { seenLibraries.insert($0).inserted }
+                    serverBrowseLibraryIDs = available.map(\.id)
                     reconcileAggregateAccess(available, libraryIDs: serverBrowseLibraryIDs, connection: connection)
                 }
                 let libraryIDs = serverBrowseLibraryIDs
                 if requestedPage == "continuing", !connection.compatibilityMode {
+                    checkingCatalog = .resume
                     let result = try await api.completeResumeItems(libraryIDs: libraryIDs, maximumItems: ServerBrowseFeed.maximumItems) { [weak self] items in
                         await self?.acceptServerBrowse(items, requestID: requestID, page: requestedPage, connection: connection)
                     }
@@ -907,7 +1018,7 @@ final class ApplicationModel: ObservableObject {
     }
 
     private func serverBrowseIsCurrent(_ requestID: UUID, page requestedPage: String, connection requestedConnection: ServerConnection) -> Bool {
-        serverBrowseGeneration == requestID && page == requestedPage && !terminating
+        serverBrowseGeneration == requestID && serverFeedPage == requestedPage && !terminating
             && !revokingConnections.contains(requestedConnection.id) && connection == requestedConnection
     }
 
@@ -934,7 +1045,7 @@ final class ApplicationModel: ObservableObject {
             DetailLocation(item: $0, seasonID: selectedSeasonID, sequence: displayedSequence ?? detailEpisodeSequence, seriesPresentation: seriesPresentation)
         }
         return BrowseVisit(connection: connection, page: page, libraryID: selectedLibraryID, libraryQuery: currentLibraryQuery,
-                           searchTerm: searchTerm, searchDraft: searchDraft,
+                           searchSource: searchSource, searchTerm: searchTerm, searchDraft: searchDraft,
                            detail: location, parents: detailHistory, detailOriginPage: detailOriginPage)
     }
 
@@ -945,11 +1056,14 @@ final class ApplicationModel: ObservableObject {
 
     // A check started before another Views response was accepted can narrow
     // that evidence, never widen it. A new check may grant access again.
-    private func currentLibraryResponse(_ libraries: [MediaLibrary], startingRevision: Int) -> [MediaLibrary] {
-        var accepted = libraries
+    private func currentLibraryResponse(_ libraries: [MediaLibrary], startingRevision: Int, aggregate: Bool = false) -> [MediaLibrary] {
+        var seen: Set<String> = []
+        var accepted = libraries.filter {
+            !$0.id.isEmpty && seen.insert($0.id).inserted && (!aggregate || !deniedCatalogScopes.contains(.library($0.id)))
+        }
         if startingRevision != libraryResponseRevision, let latestLibraryResponse {
-            let permitted = Set(latestLibraryResponse.map(\.id))
-            accepted.removeAll { !permitted.contains($0.id) }
+            let permitted = Set(accepted.map(\.id))
+            accepted = latestLibraryResponse.filter { permitted.contains($0.id) }
         }
         latestLibraryResponse = accepted
         libraryResponseRevision += 1
@@ -960,16 +1074,13 @@ final class ApplicationModel: ObservableObject {
         // Browsing an aggregate never starts an unrelated home catalog on first
         // launch. If an established selection loses access, discard it now and
         // reuse the normal catalog transition for the first still-accessible library.
-        let hasHomeCatalog = !selectedLibraryID.isEmpty || catalogComplete || catalogFailed
-        if hasHomeCatalog && Set(libraries.map(\.id)) != Set(libraryIDs) {
-            libraries = available
-        } else {
-            observeBrowserAccess(libraryIDs)
-        }
+        let hasHomeCatalog = !selectedLibraryID.isEmpty || catalogComplete
+        if libraries != available { libraries = available }
         guard hasHomeCatalog, !libraryIDs.contains(selectedLibraryID),
               !selectedLibraryID.isEmpty || !available.isEmpty else { return }
         invalidatePlaybackIntent()
-        clearLibraryFilters(resetSearch: page != "searchServer")
+        if searchSource?.isLibraryList == true { searchSource = nil }
+        clearLibraryFilters(resetSearch: BrowseDestination(rawValue: page)?.isSearch != true)
         selectedLibraryID = available.first?.id ?? ""
         loadSelectedCatalog(connection)
     }
@@ -1010,13 +1121,22 @@ final class ApplicationModel: ObservableObject {
         browseHistory = BrowseHistory()
         dismissDetail()
         guard let catalog else { return }
-        deniedCatalogScopes.insert(catalog)
+        if catalog != .resume { deniedCatalogScopes.insert(catalog) }
         // Aggregate lists and resume summaries cannot attribute every item to
         // one library. Discard them when any contributing scope is denied.
         invalidateServerBrowse()
         continuing = []
         resumeReadFailed = true
         switch catalog {
+        case .resume:
+            // The paginated feed doesn't identify the denied library. Retire
+            // both Resume surfaces and any older home request, but keep the
+            // separately authorized ordinary catalogs and picker intact.
+            deniedResumeGeneration = generation
+            continuingLibrariesByItem = [:]
+            continuingLoading = false
+            serverBrowseError = error.localizedDescription
+            return
         case .views: libraries = []
         case .library(let id):
             if libraries.contains(where: { $0.id == id }) {
@@ -1036,7 +1156,7 @@ final class ApplicationModel: ObservableObject {
         catalogComplete = false; catalogFailed = true
         catalogLoading = false; continuingLoading = false; loading = false
         displayError(error.localizedDescription)
-        if ServerBrowseFeed.isPage(page) { serverBrowseError = error.localizedDescription }
+        if serverFeedPage != nil { serverBrowseError = error.localizedDescription }
     }
 
     private var browserNavigationAllowed: Bool {
@@ -1062,7 +1182,10 @@ final class ApplicationModel: ObservableObject {
     /// A sidebar/search click can change the library, dismiss a detail, and
     /// select a page together. Record the visible origin exactly once.
     func navigate(to destination: String, libraryID: String? = nil) {
-        guard BrowseDestination(rawValue: destination) != nil, browserNavigationAllowed else { return }
+        guard let target = BrowseDestination(rawValue: destination), browserNavigationAllowed else { return }
+        let origin = BrowseDestination(rawValue: page)
+        let source = origin?.isSearch == true ? searchSource : origin
+        if target == .searchList, source?.isSearchableList != true { return }
         if let libraryID, !libraries.contains(where: { $0.id == libraryID }) { return }
         if page != destination || detail != nil || (libraryID ?? selectedLibraryID) != selectedLibraryID {
             recordBrowserDeparture()
@@ -1071,6 +1194,7 @@ final class ApplicationModel: ObservableObject {
         defer { applyingBrowserNavigation = false }
         dismissDetail()
         if let libraryID { changeLibrary(libraryID) }
+        if target == .searchList { searchSource = source }
         page = destination
     }
 
@@ -1101,6 +1225,7 @@ final class ApplicationModel: ObservableObject {
             restoringVisitQuery = false
             updateLibraryResults()
         }
+        searchSource = visit.searchSource
         searchTerm = visit.searchTerm
         searchDraft = visit.searchDraft
         if page != visit.page { page = visit.page }
@@ -2021,7 +2146,7 @@ final class ApplicationModel: ObservableObject {
         dismissDetail()
         generation = UUID(); detailGeneration = UUID(); playbackGeneration = UUID()
         resolvingBrowsingLocation = true; startupResolutionPending = false
-        selectedLibraryID = ""; page = "home"
+        selectedLibraryID = ""; page = "home"; clearLibraryFilters()
         libraries = []; items = []; continuing = []; detail = nil; total = 0; catalogComplete = false; catalogFailed = false
         resolvingBrowsingLocation = false
         refresh()

@@ -3,6 +3,17 @@ import SeatCore
 @testable import SeatApp
 
 final class SearchPresentationTests: XCTestCase {
+    func testWidenedSearchMatchesLibraryWordsAndSeriesNamesInSourceOrder() throws {
+        let title = try item("Movie", "Blue Planet East")
+        var episode = try item("Episode", "Finale")
+        episode.seriesName = "Ｂｌｕｅ Mountains Éast"
+        let partial = try item("Movie", "Blue Planet")
+        let query = "  EAST\tblue "
+        let rows = [episode, partial, title]
+        XCTAssertEqual(LibraryQuery(text: query).apply(to: rows), [title])
+        XCTAssertEqual(SearchPresentation.results(rows, query: query, offset: 2), [episode, title])
+    }
+
     func testRecommendationBatchWrapsWithoutDuplicateCardsAndKeepsEveryMatchingResult() throws {
         let items = try (0..<30).map { try item("Movie", "Title \($0)") }
         let first = SearchPresentation.results(items, query: " ", offset: 0)

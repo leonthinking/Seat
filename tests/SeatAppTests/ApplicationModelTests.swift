@@ -790,7 +790,8 @@ final class ApplicationModelTests: XCTestCase {
             if aggregate {
                 model.navigate(to: "movies")
                 try await waitUntil("Aggregate confirmed the original library") { model.serverBrowseComplete }
-                XCTAssertTrue(model.libraries.isEmpty, "The home catalog has not been opened")
+                XCTAssertEqual(model.libraries.map(\.id), ["library"], "Aggregate discovery also populates navigation")
+                XCTAssertTrue(model.selectedLibraryID.isEmpty && model.items.isEmpty, "Discovering the picker must not start Home")
             } else {
                 model.refresh()
                 try await waitUntil("Home confirmed the original library") { model.homeContentReady }
@@ -809,7 +810,7 @@ final class ApplicationModelTests: XCTestCase {
             if aggregate {
                 model.refreshServerBrowse()
                 try await waitUntil("Added library was denied on the aggregate route") { model.serverBrowseError != nil }
-                XCTAssertTrue(model.libraries.isEmpty)
+                XCTAssertEqual(model.libraries.map(\.id), ["library"], "Keep only the still-authorized selection")
             } else {
                 model.refresh()
                 try await waitUntil("Home confirms both libraries") { model.homeContentReady && model.libraries.count == 2 }

@@ -72,9 +72,18 @@ struct HomeHeroCarousel: View {
     static let copyBottomInset: CGFloat = 28
     /// Share the gap with the shelf, stopping before its stationary heading.
     static let shelfGap: CGFloat = 28
+    static let continuingCardWidth: CGFloat = 254
+    static let continuingSpacing: CGFloat = 16
 
-    static func height(for width: CGFloat) -> CGFloat {
-        min(780, max(440, width * 9 / 16))
+    /// Reserve the same room before and after Resume arrives. Keep the cover's
+    /// title and synopsis intact in short windows where the row must scroll.
+    static func height(for viewport: CGSize) -> CGFloat {
+        let heading = shelfGap + 22 + continuingSpacing
+        let image = ceil(continuingCardWidth * 9 / 16)
+        let progressAndCaption: CGFloat = 2 + 16 + 6 + 13 + 28
+        let railAndBottomInsets: CGFloat = 4 + 24
+        let available = viewport.height - heading - image - progressAndCaption - railAndBottomInsets
+        return max(440, min(780, viewport.width * 9 / 16, available))
     }
 
     @ObservedObject var model: ApplicationModel
@@ -110,8 +119,6 @@ struct HomeHeroCarousel: View {
             let currentID = items[index].id
             let renderedIDs = motion.currentID == nil ? [currentID] : motion.renderedIDs(in: ids)
             Rectangle().fill(.clear)
-                .aspectRatio(16 / 9, contentMode: .fit)
-                .frame(minHeight: 440, maxHeight: 780)
                 .overlay {
                     GeometryReader { geometry in
                         let coveredHeight = min(geometry.size.height, max(0, toolbarBottom - geometry.frame(in: .global).minY))
@@ -248,7 +255,7 @@ struct HomeHeroCarousel: View {
         let inset: CGFloat = size.width < 760 ? 24 : 40
         let ink = appearance.isLight ? Color.black.opacity(0.93) : Color.white
         return VStack(alignment: .leading, spacing: 10) {
-            Text("为你推荐 · \(libraryName)")
+            Text("片库精选 · \(libraryName)")
                 .font(.system(size: 12, weight: .semibold)).tracking(0.7)
                 .lineLimit(1)
             Text(item.name)
@@ -274,6 +281,8 @@ struct HomeHeroCarousel: View {
                 Text(overview).font(.system(size: 14)).lineSpacing(4)
                     .lineLimit(2).shelfRefreshRegion()
             }
+            Text("查看详情").font(.system(size: 13, weight: .semibold))
+                .accessibilityHidden(true)
         }
         .foregroundStyle(ink)
         .frame(maxWidth: min(680, size.width * 0.68), alignment: .leading)

@@ -104,21 +104,37 @@ final class ShelfRefreshSkeletonTests: XCTestCase {
 
     @MainActor
     func testColdStartHeroAndRailsReserveTheSameSpaceAsFinalArtwork() {
+        // Measure the two real caption styles. CJK glyphs can add a point
+        // beyond the Latin line height, which accumulates across both rails.
+        let captionSize = CGSize(width: 152, height: 100)
+        let posterCaption = NSHostingController(rootView: VStack(spacing: 8) {
+            Text("合成电影 000").font(.system(size: 12, weight: .medium))
+            Text("90 分钟").font(.system(size: 10))
+        }).sizeThatFits(in: captionSize)
+        let continuingCaption = NSHostingController(rootView: VStack(spacing: 6) {
+            Text("合成电影 000").font(.system(size: 13, weight: .medium))
+            Text("剩余 01:10:00").font(.system(size: 11))
+        }).sizeThatFits(in: captionSize)
         for width in [CGFloat(666), 1000, 1607] {
             let proposal = CGSize(width: width, height: 2000)
-            let hero = NSHostingController(rootView: ShelfRefreshSkeleton(.hero)
-                .frame(width: width).fixedSize(horizontal: false, vertical: true)).sizeThatFits(in: proposal)
-            XCTAssertEqual(hero.height, min(780, max(440, width * 9 / 16)), accuracy: 1)
+            XCTAssertEqual(HomeHeroCarousel.height(for: proposal), min(780, max(440, width * 9 / 16)), accuracy: 1)
+            for height in [CGFloat(650), 978, 2000] {
+                let viewport = CGSize(width: width, height: height)
+                let hero = NSHostingController(rootView: ShelfRefreshSkeleton(.hero)
+                    .frame(height: HomeHeroCarousel.height(for: viewport))).sizeThatFits(in: viewport)
+                XCTAssertEqual(hero.width, width, accuracy: 1)
+                XCTAssertEqual(hero.height, max(440, min(780, width * 9 / 16, height - 302)), accuracy: 1)
+            }
             for poster in PosterSize.allCases {
                 let rail = NSHostingController(rootView: ShelfRefreshSkeleton(.posterRail, posterSize: poster))
                     .sizeThatFits(in: proposal)
-                XCTAssertEqual(rail.height, poster.homeWidth * 2.85 / 2 + 14 + 12 + 16 + 6, accuracy: 2)
+                XCTAssertEqual(rail.height, poster.homeWidth * 2.85 / 2 + 8 + posterCaption.height + 6, accuracy: 1)
                 XCTAssertLessThanOrEqual(rail.width, width + 1)
             }
             let resume = NSHostingController(rootView: ShelfRefreshSkeleton(.continuingRail)).sizeThatFits(in: proposal)
             let previewHeight = CGFloat(254) * 9 / 16
-            let captionAndPadding: CGFloat = 2 + 16 + 6 + 13 + 28 + 4
-            XCTAssertEqual(resume.height, previewHeight + captionAndPadding, accuracy: 2)
+            let captionAndPadding: CGFloat = 2 + continuingCaption.height + 28 + 4
+            XCTAssertEqual(resume.height, previewHeight + captionAndPadding, accuracy: 1)
         }
     }
 

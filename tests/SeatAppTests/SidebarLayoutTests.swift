@@ -14,7 +14,7 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertEqual(SidebarLayout.effectiveWidth(preferredWidth: 320, availableWidth: 1000), 262)
         XCTAssertEqual(SidebarLayout.effectiveWidth(preferredWidth: 320, availableWidth: 1220), 320)
         XCTAssertEqual(SidebarLayout.effectiveWidth(preferredWidth: 192, availableWidth: 1607), 192)
-        for size in [CGFloat.nan, -.infinity, .infinity, -1, 0, 600] {
+        for size in [CGFloat.nan, -.infinity, .infinity, -1, 0, 600, 760, 929] {
             XCTAssertEqual(SidebarLayout.effectiveWidth(preferredWidth: 320, availableWidth: size), 0)
         }
         for bad in [Double.nan, .infinity, -.infinity] {

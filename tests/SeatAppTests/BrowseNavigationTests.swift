@@ -459,7 +459,7 @@ final class BrowseNavigationTests: XCTestCase {
         model.goBackFromDetail()
         try await wait { model.detail?.id == "show" && model.selectedSeasonID == "season-2" && !model.seriesLoading }
         XCTAssertEqual(model.episodes.map(\.id), ["e2"])
-        XCTAssertEqual(model.detailBackTitle, "返回媒体库")
+        XCTAssertEqual(model.detailBackTitle, "返回片库")
         XCTAssertNil(model.detailBackTargetID)
         XCTAssertFalse(model.hasDetailHistory(itemID: "show"))
         model.goBackFromDetail()

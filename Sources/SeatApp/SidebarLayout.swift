@@ -23,8 +23,8 @@ enum SidebarLayout {
     }
 
     static func effectiveWidth(preferredWidth: Double, availableWidth: CGFloat) -> CGFloat {
-        guard availableWidth.isFinite, availableWidth > 0 else { return 0 }
-        return min(normalizedWidth(preferredWidth), max(0, availableWidth - rightContentMin))
+        guard availableWidth.isFinite, availableWidth >= rightContentMin + minWidth else { return 0 }
+        return min(normalizedWidth(preferredWidth), availableWidth - rightContentMin)
     }
 }
 
@@ -91,8 +91,9 @@ private struct SidebarDivider: View {
 
     var body: some View {
         let preferences = model.sidebarPreferences
+        let compact = available < SidebarLayout.rightContentMin + SidebarLayout.minWidth
         NativeSidebarDivider(preferred: preferences.sidebarWidth, available: available,
-            collapsed: preferences.sidebarCollapsed, reduceMotion: reduceMotion, saveWidth: saveWidth)
+            collapsed: compact || preferences.sidebarCollapsed, reduceMotion: reduceMotion, saveWidth: saveWidth)
     }
 }
 

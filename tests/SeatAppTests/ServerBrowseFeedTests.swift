@@ -30,6 +30,202 @@ final class ServerBrowseFeedTests: XCTestCase {
         XCTAssertTrue(predicate(), label)
     }
 
+    func testListSearchKeepsTheOriginalFeedAndOnlyWidensExplicitly() async throws {
+        let fixture = fixture()
+        let model = fixture.model
+        let log = ServerFeedRequestLog()
+        ServerFeedProtocol.handler = { request in
+            log.append(request)
+            let path = request.url!.path
+            if path.hasSuffix("/Views") { return .init(body: ServerFeedFixture.views) }
+            if path.hasSuffix("/Items/movie-from-b") { return .init(body: Self.item("movie-from-b")) }
+            let suffix = "-from-" + (request.serverFeedQuery["ParentId"] ?? "")
+            if path.hasSuffix("/Resume") { return .init(body: Self.page([Self.item("resume" + suffix, type: "Episode")])) }
+            if request.serverFeedQuery["Filters"] == "IsFavorite" {
+                var favorite = Self.item("favorite" + suffix, type: "Episode", favorite: true)
+                favorite["SeriesName"] = "My series"
+                return .init(body: Self.page([favorite]))
+            }
+            return .init(body: Self.page([Self.item("movie" + suffix),
+                                          Self.item("series" + suffix, type: "Series", date: "2026-12-05T10:00:00Z"),
+                                          Self.item("video" + suffix, type: "Video", date: nil)]))
+        }
+        model.libraries = [MediaLibrary(id: "a", name: "A"), MediaLibrary(id: "b", name: "B")]
+        model.selectedLibraryID = "a"
+        let navigation = SeatNavigation()
+        let cases: [(BrowseDestination, [String])] = [
+            (.movies, ["movie-from-b"]), (.series, ["series-from-b"]), (.other, ["video-from-b"]),
+            (.recent, ["series-from-b", "movie-from-b"]), (.favorites, ["favorite-from-b"]), (.continuing, ["resume-from-b"])
+        ]
+        for (source, expected) in cases {
+            model.navigate(to: source.rawValue)
+            try await wait { model.serverBrowseComplete }
+            let original = model.browseItems(for: source)
+            if source == .movies {
+                model.showDetail(try XCTUnwrap(original.last))
+                try await wait { !model.detailLoading }
+            }
+            let requests = log.requests.count
+            XCTAssertTrue(navigation.requestSearch(model: model))
+            XCTAssertEqual(model.searchSource, source)
+            XCTAssertEqual(model.searchResults(), original)
+            XCTAssertTrue(model.serverBrowseComplete)
+            if source == .favorites {
+                model.searchTerm = "My series"
+                XCTAssertEqual(model.searchResults().count, 2, "The original favorite episodes are searchable by series title")
+            }
+            model.searchTerm = "from-b"
+            XCTAssertEqual(model.searchResults().map(\.id), expected)
+            XCTAssertEqual(log.requests.count, requests)
+            model.editSearchDraft("pending")
+            model.navigate(to: "searchServer")
+            try await wait { model.serverBrowseComplete }
+            XCTAssertEqual(model.searchResults().map(\.id), ["movie-from-b", "series-from-b", "video-from-b"])
+            model.searchTerm = "b MOVIE"
+            XCTAssertEqual(model.searchResults().map(\.id), ["movie-from-b"])
+            if source != .favorites && source != .continuing { XCTAssertEqual(log.requests.count, requests) }
+            model.navigateBack()
+            try await wait { model.serverBrowseComplete }
+            XCTAssertEqual(model.searchSource, source)
+            XCTAssertEqual(model.searchResults().map(\.id), expected)
+            XCTAssertEqual(model.searchDraft, "pending")
+            model.cancelSearch()
+            XCTAssertEqual(model.page, source.rawValue)
+            XCTAssertNil(model.searchSource)
+            XCTAssertEqual(model.browseItems(for: source), original)
+            if source == .movies {
+                try await wait { !model.detailLoading }
+                XCTAssertEqual(model.detail?.id, "movie-from-b")
+                model.navigateBack()
+                XCTAssertNil(model.detail)
+            }
+        }
+    }
+
+    func testListSearchContinuesInFlightPagesAndDropsRevokedLibraries() async throws {
+        let fixture = fixture()
+        let model = fixture.model
+        let log = ServerFeedRequestLog()
+        ServerFeedProtocol.handler = { request in
+            log.append(request)
+            if request.url!.path.hasSuffix("/Views") { return .init(body: ServerFeedFixture.views) }
+            let id = request.serverFeedQuery["ParentId"] ?? ""
+            return .init(body: Self.page([Self.item("film-" + id)]), delay: id == "b" ? 0.2 : 0)
+        }
+        model.libraries = [MediaLibrary(id: "a", name: "A"), MediaLibrary(id: "b", name: "B")]
+        model.selectedLibraryID = "a"
+        model.navigate(to: "movies")
+        try await wait { log.requests.contains { $0.serverFeedQuery["ParentId"] == "b" } }
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        model.searchTerm = "film"
+        XCTAssertEqual(model.searchResults().map(\.id), ["film-a"])
+        try await wait { model.serverBrowseComplete }
+        XCTAssertEqual(model.searchResults().map(\.id), ["film-a", "film-b"])
+        XCTAssertEqual(log.requests.compactMap { $0.serverFeedQuery["ParentId"] }, ["a", "b"])
+        let movie = try XCTUnwrap(model.searchResults().last)
+        model.showDetail(movie)
+        model.editSearchDraft("draft")
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        XCTAssertNil(model.detail)
+        XCTAssertEqual(model.searchTerm, "film")
+        XCTAssertEqual(model.searchDraft, "draft")
+        XCTAssertEqual(model.searchSource, .movies)
+        model.libraries = [MediaLibrary(id: "a", name: "A")]
+        XCTAssertTrue(model.searchResults().isEmpty)
+        XCTAssertFalse(model.canNavigateBack)
+        XCTAssertFalse(model.canNavigateForward)
+        try await wait { model.serverBrowseComplete }
+        XCTAssertEqual(model.searchResults().map(\.id), ["film-a"])
+        XCTAssertEqual(model.serverBrowseLibraryIDs, ["a"])
+        model.cancelSearch()
+        XCTAssertEqual(model.page, "home")
+    }
+
+    func testVerifiedListFocusSurvivesOnlyInitialHomeSelectionOnTheSameFeed() async throws {
+        let fixture = fixture()
+        let model = fixture.model
+        let homeStarted = ServerFeedFlag(false)
+        ServerFeedProtocol.handler = { request in
+            if request.url!.path.hasSuffix("/Views") {
+                let home = !homeStarted.value
+                homeStarted.value = true
+                return .init(body: ServerFeedFixture.views, delay: home ? 0.25 : 0)
+            }
+            return .init(body: Self.page([Self.item("film-" + (request.serverFeedQuery["ParentId"] ?? ""))]))
+        }
+        model.refresh()
+        try await wait { homeStarted.value }
+        model.navigate(to: "movies")
+        try await wait { model.serverBrowseComplete }
+        XCTAssertEqual(model.libraries.map(\.id), ["a", "b"])
+        XCTAssertTrue(model.selectedLibraryID.isEmpty)
+        let navigation = SeatNavigation()
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        let request = try XCTUnwrap(navigation.searchRequest)
+        try await wait { model.homeContentReady }
+        XCTAssertEqual(model.selectedLibraryID, "a")
+        navigation.invalidateIfObsolete(model: model)
+        XCTAssertTrue(navigation.consumeSearchRequest(model: model, requestID: request.id))
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        model.selectedLibraryID = "b"
+        navigation.invalidateIfObsolete(model: model)
+        XCTAssertNil(navigation.searchRequest, "An established library change cannot inherit focus")
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        model.refreshServerBrowse()
+        try await wait { model.serverBrowseComplete }
+        XCTAssertFalse(navigation.consumeSearchRequest(model: model), "A different request generation owns the feed")
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        model.navigate(to: "searchServer")
+        XCTAssertFalse(navigation.consumeSearchRequest(model: model), "A scope change cannot inherit list focus")
+    }
+
+    func testAggregateDiscoveryPublishesDeduplicatedPickerWithoutStartingHome() async throws {
+        let fixture = fixture()
+        let model = fixture.model
+        let log = ServerFeedRequestLog()
+        let homeStarted = ServerFeedFlag(false)
+        let renamed = ServerFeedFlag(false)
+        let denyB = ServerFeedFlag(false)
+        ServerFeedProtocol.handler = { request in
+            log.append(request)
+            if request.url!.path.hasSuffix("/Views") {
+                if !homeStarted.value {
+                    homeStarted.value = true
+                    return .init(status: 500, body: [:], delay: 0.25)
+                }
+                let first = renamed.value ? ["b", "a"] : ["a", "b"]
+                let rows = (first + ["a", "unselected"]).map { ["Id": $0, "Name": (renamed.value ? "new-" : "old-") + $0] }
+                return .init(body: ["Items": rows])
+            }
+            let library = request.serverFeedQuery["ParentId"] ?? ""
+            if library == "b" && denyB.value { return .init(status: 403, body: [:]) }
+            return .init(body: Self.page([Self.item("film-" + library)]))
+        }
+        model.refresh()
+        try await wait { homeStarted.value }
+        model.navigate(to: "movies")
+        try await wait { model.serverBrowseComplete }
+        XCTAssertEqual(model.libraries.map(\.name), ["old-a", "old-b"])
+        try await wait { model.catalogFailed }
+        XCTAssertEqual(model.libraries.map(\.id), ["a", "b"])
+        renamed.value = true
+        model.refreshServerBrowse()
+        try await wait { model.serverBrowseComplete }
+        XCTAssertEqual(model.libraries.map(\.name), ["new-b", "new-a"])
+        XCTAssertEqual(model.serverBrowseLibraryIDs, ["b", "a"])
+        XCTAssertTrue(model.selectedLibraryID.isEmpty && model.items.isEmpty)
+        XCTAssertEqual(log.requests.compactMap { $0.serverFeedQuery["ParentId"] }, ["a", "b", "b", "a"])
+        denyB.value = true
+        model.refreshServerBrowse()
+        try await wait { model.serverBrowseError != nil }
+        XCTAssertEqual(model.libraries.map(\.id), ["a"])
+        model.refreshServerBrowse()
+        try await wait { model.serverBrowseComplete }
+        XCTAssertEqual(model.serverBrowseLibraryIDs, ["a"])
+        XCTAssertEqual(model.libraries.map(\.id), ["a"])
+        XCTAssertEqual(model.serverBrowseCatalogItems.map(\.id), ["film-a"])
+    }
+
     func testServerSearchUsesOnlyAuthorizedLibrariesAndRestoresQueryFromDetail() async throws {
         let fixture = fixture()
         let log = ServerFeedRequestLog()
@@ -127,6 +323,14 @@ final class ServerBrowseFeedTests: XCTestCase {
             XCTAssertTrue(requests.allSatisfy { $0["IncludeItemTypes"] == expectedTypes })
             XCTAssertEqual(model.serverBrowseCatalogItems.map(\.id), compatibility
                            ? ["movie-a", "movie-b", "series"] : ["episode", "movie-a", "movie-b", "series", "video"])
+            XCTAssertNil(model.selectedLibrary, "A confirmed favorites feed is searchable before the home catalog is selected")
+            let navigation = SeatNavigation()
+            XCTAssertTrue(navigation.requestSearch(model: model))
+            XCTAssertTrue(navigation.consumeSearchRequest(model: model))
+            model.searchTerm = "episode"
+            XCTAssertEqual(model.searchResults().map(\.id), compatibility ? [] : ["episode"])
+            model.cancelSearch()
+            XCTAssertEqual(model.page, "favorites")
             XCTAssertFalse(model.favoritesOnly)
             XCTAssertEqual(model.query, "only my existing library")
             await fixture.close()
@@ -241,6 +445,67 @@ final class ServerBrowseFeedTests: XCTestCase {
         XCTAssertTrue(fixture.model.continuing.isEmpty, "The full feed must not rewrite the homepage rail")
     }
 
+    func testResumePageDenialRetiresSearchAndInFlightHomeWithoutErasingCatalog() async throws {
+        for status in [401, 403, 500] {
+            let fixture = fixture()
+            let model = fixture.model
+            let fail = ServerFeedFlag(true)
+            let delayedHome = ServerFeedFlag(false)
+            let homeStarted = ServerFeedFlag(false)
+            ServerFeedProtocol.handler = { request in
+                if request.url!.path.hasSuffix("/Views") { return .init(body: ServerFeedFixture.views) }
+                let query = request.serverFeedQuery
+                let library = query["ParentId"] ?? ""
+                guard request.url!.path.hasSuffix("/Resume") else {
+                    return .init(body: Self.page([Self.item("catalog-" + library)]))
+                }
+                guard let offset = query["StartIndex"] else {
+                    if delayedHome.value { homeStarted.value = true }
+                    return .init(body: Self.page([Self.item("home-" + library)]), delay: delayedHome.value ? 0.25 : 0)
+                }
+                if library != "a" { return .init(body: Self.page([])) }
+                if offset == "0" { return .init(body: Self.page([Self.item("first")], total: 2)) }
+                if fail.value { return .init(status: status, body: [:], delay: 0.1) }
+                return .init(body: Self.page([Self.item("second")], offset: 1, total: 2))
+            }
+            model.refresh()
+            try await wait { model.homeContentReady }
+            XCTAssertEqual(model.displayedContinuing.map(\.id), ["home-a", "home-b"])
+            delayedHome.value = true
+            model.refresh()
+            try await wait { homeStarted.value && model.catalogComplete }
+            model.navigate(to: "continuing")
+            try await wait { !model.serverContinuingItems.isEmpty }
+            XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+            model.searchTerm = "first"
+            XCTAssertEqual(model.searchResults().map(\.id), ["first"])
+            try await wait { model.serverBrowseError != nil }
+            if status == 500 {
+                XCTAssertEqual(model.searchResults().map(\.id), ["first"])
+                XCTAssertTrue(model.hasSearchableServerFeed)
+                XCTAssertTrue(model.canNavigateBack)
+            } else {
+                XCTAssertTrue(model.serverContinuingItems.isEmpty && model.searchResults().isEmpty)
+                XCTAssertTrue(model.serverBrowseLibraryIDs.isEmpty)
+                XCTAssertFalse(model.hasSearchableServerFeed)
+                XCTAssertFalse(model.canNavigateBack || model.canNavigateForward)
+                XCTAssertTrue(model.continuingContentFailed && model.displayedContinuing.isEmpty)
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertTrue(model.displayedContinuing.isEmpty, "An older home Resume must not refill denied progress")
+            }
+            XCTAssertEqual(model.items.map(\.id), ["catalog-a"])
+            XCTAssertEqual(model.libraries.map(\.id), ["a", "b"])
+            XCTAssertTrue(model.hasSearchableLibrary)
+            fail.value = false
+            model.refreshServerBrowse()
+            try await wait { model.serverBrowseComplete }
+            XCTAssertNil(model.serverBrowseError)
+            XCTAssertEqual(model.serverContinuingItems.map(\.id), ["first", "second"])
+            XCTAssertEqual(model.searchResults().map(\.id), ["first"])
+            await fixture.close()
+        }
+    }
+
     func testPartialFailureKeepsAcceptedDataAndRetryReplacesItWithCompleteResults() async throws {
         let fixture = fixture()
         let failure = ServerFeedFlag(true)
@@ -306,7 +571,7 @@ final class ServerBrowseFeedTests: XCTestCase {
     }
 
     func testEachServerRouteRestoresAtStartupAndDetailReturnsToItsNamedOrigin() async throws {
-        for (route, title) in [("continuing", "返回继续观看"), ("recent", "返回最近添加"), ("favorites", "返回收藏"), ("movies", "返回电影"), ("series", "返回剧集"), ("other", "返回其他")] {
+        for (route, title) in [("continuing", "返回继续观看"), ("recent", "返回最近添加"), ("favorites", "返回我的收藏"), ("movies", "返回全部电影"), ("series", "返回全部剧集"), ("other", "返回其他视频")] {
             let fixture = fixture(restoredPage: route)
             ServerFeedProtocol.handler = { request in
                 if request.url!.path.hasSuffix("/Views") { return .init(body: ServerFeedFixture.views) }

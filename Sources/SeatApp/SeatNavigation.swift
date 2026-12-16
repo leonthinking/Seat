@@ -6,6 +6,20 @@ import SwiftUI
 struct LibrarySearchRequest: Equatable, Identifiable {
     let id: UUID
     let scope: HomeArtworkScope
+    let page: String
+    let source: BrowseDestination?
+    let feedID: UUID?
+
+    @MainActor func stillApplies(to model: ApplicationModel) -> Bool {
+        guard model.page == page, model.searchSource == source, model.searchFeedID == feedID,
+              let current = HomeArtworkScope(model: model, requiresLibrary: false) else { return false }
+        if scope == current { return true }
+        // An independently discovered home selection doesn't change an
+        // already verified aggregate. A replacement selection still does.
+        return scope.libraryID.isEmpty && feedID != nil && scope.sharesArtworkAccess(with: current)
+            && model.hasSearchableServerFeed && model.hasSearchableLibrary
+            && model.serverBrowseLibraryIDs.contains(current.libraryID)
+    }
 }
 
 @MainActor
@@ -13,10 +27,7 @@ final class SeatNavigation: ObservableObject {
     @Published private(set) var searchRequest: LibrarySearchRequest?
 
     func canSearch(model: ApplicationModel) -> Bool {
-        guard model.canBrowseCurrentMedia, let connection = model.connection,
-              !model.selectedLibraryID.isEmpty,
-              connection.libraryIDs.contains(model.selectedLibraryID),
-              model.selectedLibrary != nil else { return false }
+        guard model.hasSearchableLibrary || model.hasSearchableServerFeed else { return false }
         return !model.showLogin && model.recoveryPrompt == nil && !model.launchingPlayback
     }
 
@@ -24,18 +35,22 @@ final class SeatNavigation: ObservableObject {
     /// catalog, clear filters, or change the selected server/library.
     @discardableResult
     func requestSearch(model: ApplicationModel) -> Bool {
-        guard canSearch(model: model), let scope = HomeArtworkScope(model: model) else {
+        guard canSearch(model: model), let scope = HomeArtworkScope(model: model, requiresLibrary: false) else {
             invalidate()
             return false
         }
-        if BrowseDestination(rawValue: model.page)?.isSearch != true {
-            let initialTerm = model.page == "library" && model.detail == nil ? model.query : ""
-            model.navigate(to: BrowseDestination.searchLibrary.rawValue)
+        let origin = BrowseDestination(rawValue: model.page)
+        if origin?.isSearch != true {
+            let initialTerm = origin == .library ? model.query : ""
+            let target: BrowseDestination = origin?.isSearchableList == true ? .searchList : .searchLibrary
+            model.navigate(to: target.rawValue)
+            guard model.page == target.rawValue else { invalidate(); return false }
             model.searchTerm = initialTerm
         } else if model.detail != nil {
             model.navigate(to: model.page)
         }
-        searchRequest = LibrarySearchRequest(id: UUID(), scope: scope)
+        searchRequest = LibrarySearchRequest(id: UUID(), scope: scope, page: model.page,
+                                             source: model.searchSource, feedID: model.searchFeedID)
         return true
     }
 
@@ -47,7 +62,11 @@ final class SeatNavigation: ObservableObject {
               requestID == nil || requestID == request.id else { return false }
         searchRequest = nil
         return canSearch(model: model) && BrowseDestination(rawValue: model.page)?.isSearch == true && model.detail == nil
-            && HomeArtworkScope(model: model) == request.scope
+            && request.stillApplies(to: model)
+    }
+
+    func invalidateIfObsolete(model: ApplicationModel) {
+        if let request = searchRequest, !request.stillApplies(to: model) { invalidate() }
     }
 
     /// Explicit navigation away should discard pending focus immediately,
@@ -93,7 +112,7 @@ struct SeatNavigationCommands: Commands {
                 .disabled(actions?.canRefresh != true)
         }
         CommandMenu("导航") {
-            Button("搜索当前媒体库") { actions?.search() }
+            Button("在当前列表或片库中查找") { actions?.search() }
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(actions?.canSearch != true)
             Button("返回") { actions?.goBack() }

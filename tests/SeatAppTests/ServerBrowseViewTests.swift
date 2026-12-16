@@ -98,7 +98,8 @@ final class ServerBrowseViewTests: XCTestCase {
         let view = host.controller.view
         try await settle(view)
         XCTAssertNil(probe(in: view, identifier: "library-grid-loading"))
-        XCTAssertNil(sidebar["libraries-header"])
+        XCTAssertNotNil(sidebar["libraries-header"])
+        XCTAssertNotNil(sidebar["choose-libraries"])
         for route in ["searchLibrary", "searchServer", "continuing"] {
             model.navigate(to: route)
             try await settle(view)
@@ -290,6 +291,55 @@ final class ServerBrowseViewTests: XCTestCase {
         XCTAssertEqual(model.page, "searchServer")
         XCTAssertEqual(model.searchTerm, "合成内容")
         let restored = try XCTUnwrap(routeScroll(in: host.controller.view, route: "searchServer"))
+        XCTAssertEqual(restored.contentView.bounds.origin.y, offset, accuracy: 2)
+        XCTAssertEqual(fixture.server.unexpectedPaths, [])
+    }
+
+    func testInlineReturnKeepsFilteredResultsAndListSearchRestoresScroll() async throws {
+        let fixture = makeFixture()
+        defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
+        let model = fixture.model
+        let host = makeHost(model)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        try await loadHome(model)
+        model.navigate(to: "library")
+        model.favoritesOnly = true
+        model.sortOrder = .nameDescending
+        let view = host.controller.view
+        try await settle(view)
+        func inlineField(in node: NSView) -> NSTextField? {
+            if let field = node as? NSTextField, field.isEditable, field.placeholderString == "在此列表查找" { return field }
+            return node.subviews.lazy.compactMap { inlineField(in: $0) }.first
+        }
+        let field = try XCTUnwrap(inlineField(in: view))
+        XCTAssertTrue(host.window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("movies 合成", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await settle(view)
+        let visible = model.displayedItems
+        XCTAssertEqual(visible.count, 18)
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        try await settle(view)
+        XCTAssertEqual(model.page, "searchList")
+        XCTAssertEqual(model.searchResults(), visible)
+        XCTAssertNotNil(probe(in: view, identifier: "search-results-grid"))
+        model.cancelSearch()
+        XCTAssertEqual(model.query, "movies 合成")
+        XCTAssertTrue(model.favoritesOnly)
+        XCTAssertEqual(model.sortOrder, .nameDescending)
+        model.openLibraryRecent()
+        try await settle(view)
+        let recent = try XCTUnwrap(routeScroll(in: view, route: "libraryRecent"))
+        let offset = try await scrollToFraction(0.44, scroll: recent, in: view)
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        try await settle(view)
+        XCTAssertEqual(model.searchResults().count, 36)
+        let search = try XCTUnwrap(routeScroll(in: view, route: "searchList"))
+        XCTAssertEqual(search.contentView.bounds.origin.y, 0, accuracy: 2)
+        _ = try await scrollToFraction(0.72, scroll: search, in: view)
+        model.cancelSearch()
+        try await settle(view)
+        let restored = try XCTUnwrap(routeScroll(in: view, route: "libraryRecent"))
         XCTAssertEqual(restored.contentView.bounds.origin.y, offset, accuracy: 2)
         XCTAssertEqual(fixture.server.unexpectedPaths, [])
     }

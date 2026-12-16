@@ -89,6 +89,7 @@ struct SeatRootView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @FocusState private var toolbarFocused: Bool
     @State private var leadingHovered = false
+    @State private var libraryPickerHovered = false
     @State private var trailingHovered = false
     @FocusState private var searchFocused: Bool
     @State private var navigationGeometry = BrowseNavigationGeometry()
@@ -101,7 +102,7 @@ struct SeatRootView: View {
     private var sidebarCollapsed: Bool { model.sidebarPreferences.sidebarCollapsed }
     private var detailContext: String {
         var parts = [model.page, libraryScrollScope]
-        if searchPage != nil { parts.append(model.searchTerm) }
+        if searchPage != nil { parts += [model.searchSource?.rawValue ?? "", model.searchTerm] }
         return String(reflecting: parts)
     }
     private var presentationBounds: CGRect {
@@ -205,7 +206,8 @@ struct SeatRootView: View {
                                 .padding(pageInsets())
                                 .id("\(model.connection!.id)|\(searchPage.rawValue)")
                                 .browseVisibility(model.detail == nil)
-                        } else if let destination = BrowseDestination(rawValue: model.page), destination.isServerBrowse {
+                        } else if let destination = BrowseDestination(rawValue: model.page),
+                                  destination.isServerBrowse || destination == .libraryRecent {
                             serverBrowseContent(destination)
                                 .padding(pageInsets())
                                 .id("\(model.connection!.id)|\(destination.rawValue)")
@@ -284,7 +286,7 @@ struct SeatRootView: View {
                     frame: navigationGeometry.sourceFrames[sourceID], viewport: presentationBounds)
             }, cancel: { detailPresentation.cancelReturnFocus() }))
         .modifier(NavigationCommandsModifier(actions: { navigationActions }))
-        .onChange(of: HomeArtworkScope(model: model)) { _, _ in navigation.invalidate(); synchronizeDetail() }
+        .onChange(of: HomeArtworkScope(model: model)) { _, _ in navigation.invalidateIfObsolete(model: model); synchronizeDetail() }
         .onChange(of: libraryKeyboardScope) { _, _ in reconcileLibraryKeyboard() }
         .onChange(of: libraryIDs) { _, _ in reconcileLibraryKeyboard() }
         .onChange(of: model.catalogLoading) { _, _ in reconcileLibraryKeyboard() }
@@ -403,10 +405,11 @@ struct SeatRootView: View {
     }
 
     private var navigationActions: SeatNavigationActions {
-        .init(canRefresh: navigationAllowed && model.connection != nil && !model.userStateBusy && !model.isToolbarRefreshing,
+        let compact = rootBounds.width > 0 && rootBounds.width < SidebarLayout.rightContentMin + SidebarLayout.minWidth
+        return .init(canRefresh: navigationAllowed && model.connection != nil && !model.userStateBusy && !model.isToolbarRefreshing,
               refresh: model.refreshFromToolbar, canSearch: navigation.canSearch(model: model), canGoBack: navigationAllowed && model.canNavigateBack,
               canGoForward: navigationAllowed && model.canNavigateForward,
-              canToggleSidebar: navigationAllowed, sidebarVisible: !sidebarCollapsed,
+              canToggleSidebar: navigationAllowed && !compact, sidebarVisible: !sidebarCollapsed && !compact,
               search: requestSearch, goBack: goBack, goForward: goForward, toggleSidebar: toggleSidebar)
     }
 
@@ -492,13 +495,22 @@ struct SeatRootView: View {
         }
     }
 
-    private var isHomeTabRoot: Bool { model.detail == nil && (model.page == "home" || model.page == "favorites") }
-    private var showsHomeTabs: Bool { model.connection != nil && isHomeTabRoot }
+    private var showsHomeLibraryPicker: Bool { model.connection != nil && model.detail == nil && model.page == "home" }
     private var showsSearchToolbar: Bool { searchPage != nil && model.detail == nil }
     private var onLightDetailArtwork: Bool { lightDetailTitleID != nil && lightDetailTitleID == model.detail?.id }
 
+    private var toolbarTitle: String {
+        if let item = model.detail { return item.name }
+        guard let route = BrowseDestination(rawValue: model.page) else { return "" }
+        if route.isLibraryList, let library = model.selectedLibrary {
+            let title = model.libraryTitle(library)
+            return route == .libraryRecent ? "最近添加 · \(title)" : "片库 · \(title)"
+        }
+        return route.title
+    }
+
     private func toolbar(paneWidth: CGFloat, windowWidth: CGFloat) -> some View {
-        // Cap long server names so the centered tabs and trailing controls fit.
+        // Preserve the history buttons and a usable search field on compact displays.
         let leadingInset: CGFloat = 94
         let sourceLimit = min(200, max(80, windowWidth / 2 - leadingInset - 220))
         let expandedWidth = SidebarLayout.effectiveWidth(preferredWidth: model.sidebarPreferences.sidebarWidth,
@@ -509,23 +521,31 @@ struct SeatRootView: View {
         return ZStack {
             HStack(spacing: 8) {
                 leading {
-                    SeatSidebarToggle(collapsed: sidebarCollapsed, toggle: toggleSidebar)
+                    SeatSidebarToggle(collapsed: sidebarCollapsed || expandedWidth == 0, toggle: toggleSidebar)
+                        .disabled(expandedWidth == 0)
                         .environment(\.colorScheme, (paneWidth < leadingInset + 18 ? onLightDetailArtwork : sidebarTone == .light)
                                      ? .light : .dark)
                         .background { if toolbarOverBrowseArtwork { toolbarControlShadow.opacity(leading.sourceReveal) } }
                         .focused($toolbarFocused)
-                    if model.connection != nil, !showsSearchToolbar {
-                        ToolbarSourcePicker(model: model, maxWidth: sourceLimit)
-                            .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
+                    HStack(spacing: 8) {
+                        if model.connection != nil, windowWidth >= 720 {
+                            ToolbarSourcePicker(model: model, maxWidth: sourceLimit)
+                                .focused($toolbarFocused)
+                                .background {
+                                    if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-source") }
+                                }
+                        }
+                        ToolbarGoMenu(model: model, includesServers: windowWidth < 720)
                             .focused($toolbarFocused)
-                            .opacity(leading.sourceReveal)
-                            .disabled(!leading.sourceIsAvailable)
-                            .allowsHitTesting(leading.sourceIsAvailable)
-                            .accessibilityHidden(!leading.sourceIsAvailable)
                             .background {
-                                if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-source") }
+                                if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-go") }
                             }
                     }
+                    .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
+                    .opacity(leading.sourceReveal)
+                    .disabled(!leading.sourceIsAvailable)
+                    .allowsHitTesting(leading.sourceIsAvailable)
+                    .accessibilityHidden(!leading.sourceIsAvailable)
                 }
                 .clipped()
                 .onHover { leadingHovered = $0 }
@@ -538,19 +558,28 @@ struct SeatRootView: View {
                     if atOpenEdge { navigationGeometry.tracksOpenDivider = true }
                 }
 
-                if !isHomeTabRoot, model.canNavigateBack || model.canNavigateForward {
+                if model.canNavigateBack || model.canNavigateForward {
                     historyControls
                         .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
                 }
-                if !showsHomeTabs && !showsSearchToolbar {
-                    Text(model.detail?.name ?? (model.page == "library" ? model.selectedLibrary?.name : nil)
-                         ?? BrowseDestination(rawValue: model.page)?.title ?? "")
+                if !showsSearchToolbar {
+                    let title = toolbarTitle
+                    Text(title)
                         .font(.system(size: 14, weight: .semibold))
-                        .lineLimit(1).truncationMode(.tail)
+                        .lineLimit(1).truncationMode(.middle)
+                        .accessibilityLabel(title).help(title)
                         .foregroundStyle(onLightDetailArtwork ? Color.black.opacity(0.88) : SeatChrome.primaryText)
                         .shadow(color: model.detail != nil || toolbarOverBrowseArtwork
                                 ? (onLightDetailArtwork ? Color.white : Color.black).opacity(0.85) : .clear, radius: 1.5)
                         .background(SeatSidebarGeometry(id: "toolbar-title"))
+                }
+                if showsHomeLibraryPicker {
+                    HomeToolbarLibraryPicker(model: model, maxWidth: min(260, max(148, windowWidth - 600)))
+                        .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
+                        .onHover { libraryPickerHovered = $0 }
+                        .onDisappear { libraryPickerHovered = false }
+                        .focused($toolbarFocused)
+                        .background(SeatSidebarGeometry(id: "toolbar-library"))
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 8) {
@@ -566,10 +595,10 @@ struct SeatRootView: View {
                         if model.page == "library", model.detail == nil, model.connection != nil {
                             librarySearchField
                         } else {
-                            toolbarButton("搜索当前媒体库", symbol: "magnifyingglass", action: requestSearch)
+                            toolbarButton(searchActionTitle, symbol: "magnifyingglass", action: requestSearch)
                                 .disabled(!navigation.canSearch(model: model))
                                 .focused($toolbarFocused)
-                                .accessibilityLabel("搜索当前媒体库").help("搜索当前媒体库（⌘F）")
+                                .help(searchActionTitle + "（⌘F）")
                                 .accessibilityIdentifier("toolbar-search")
                                 .background(SeatSidebarGeometry(id: "toolbar-search"))
                         }
@@ -581,19 +610,6 @@ struct SeatRootView: View {
             .padding(.leading, leadingInset)
             .padding(.trailing, 8)
 
-            if showsHomeTabs {
-                Picker("浏览视图", selection: Binding(get: { model.page }, set: { model.navigate(to: $0) })) {
-                    Text("首页").tag("home")
-                    Text("收藏").tag("favorites")
-                }
-                .labelsHidden().pickerStyle(.segmented).controlSize(.large)
-                .fixedSize()
-                .background { if toolbarOverBrowseArtwork { toolbarControlShadow } }
-                .focused($toolbarFocused)
-                .accessibilityIdentifier("toolbar-tabs")
-                .background(SeatSidebarGeometry(id: "toolbar-tabs"))
-                .padding(.leading, paneWidth)
-            }
         }
         .frame(maxWidth: .infinity)
         .modifier(WindowToolbarAlignment())
@@ -619,13 +635,25 @@ struct SeatRootView: View {
             .allowsHitTesting(false).accessibilityHidden(true)
     }
 
+    private var searchActionTitle: String {
+        if searchPage != nil { return "返回搜索" }
+        return BrowseDestination(rawValue: model.page)?.isSearchableList == true ? "在此列表查找" : "搜索当前片库"
+    }
+
     private var searchToolbar: some View {
         HStack(spacing: 9) {
             Picker("搜索范围", selection: Binding(get: { searchPage ?? .searchLibrary }, set: { model.navigate(to: $0.rawValue) })) {
-                Text("媒体库").tag(BrowseDestination.searchLibrary)
-                Text("影视服务器").tag(BrowseDestination.searchServer)
+                if model.searchSource != nil {
+                    Text("在此列表查找").tag(BrowseDestination.searchList)
+                }
+                if model.hasSearchableLibrary || searchPage == .searchLibrary {
+                    Text("搜索本库").tag(BrowseDestination.searchLibrary)
+                }
+                Text("本服务器已选片库").tag(BrowseDestination.searchServer)
             }
-            .labelsHidden().pickerStyle(.segmented).fixedSize()
+            .labelsHidden().pickerStyle(.menu).frame(width: 137)
+            .accessibilityIdentifier("search-scope")
+            .help("切换查找范围。搜索本库或本服务器已选片库时，使用普通目录，不套用列表筛选。")
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("搜索", text: Binding(get: { model.searchDraft }, set: model.editSearchDraft))
@@ -644,7 +672,7 @@ struct SeatRootView: View {
                         .buttonStyle(.plain).accessibilityLabel("清除搜索")
                 }
             }
-            .frame(minWidth: 75, idealWidth: 205, maxWidth: 240)
+            .frame(minWidth: 75, idealWidth: 165, maxWidth: 174)
             .padding(.horizontal, 10).frame(height: 34)
             .modifier(ToolbarCapsuleBackground())
             Button("取消") { model.cancelSearch() }.keyboardShortcut(.cancelAction)
@@ -689,9 +717,9 @@ struct SeatRootView: View {
     private var librarySearchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(SeatChrome.secondaryText)
-            TextField("搜索当前媒体库", text: $model.query)
+            TextField("在此列表查找", text: $model.query)
                 .textFieldStyle(.plain).font(.system(size: 12)).onChange(of: model.query) { _, _ in model.searchChanged() }
-                .accessibilityLabel("搜索当前媒体库")
+                .accessibilityLabel("在当前片库的筛选结果中查找")
                 .accessibilityIdentifier("library-search")
                 .focused($searchFocused)
                 .task(id: navigation.searchRequest?.id) {
@@ -701,7 +729,7 @@ struct SeatRootView: View {
                     if navigation.consumeSearchRequest(model: model, requestID: requestID) { searchFocused = true }
                 }
                 .onSubmit { requestSearch() }
-                .help("按名称搜索当前所选媒体库，包括尚未显示的影片和剧集")
+                .help("按片名逐词查找，回车或 ⌘F 保留当前筛选和排序")
             if !model.query.isEmpty {
                 Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).foregroundStyle(SeatChrome.secondaryText)
@@ -779,10 +807,12 @@ struct SeatRootView: View {
     private var homeContent: some View {
         let appearance = validHomeArtwork(homeArtwork)?.homeAppearance ?? .neutral
         // A moving divider changes insets and the banner size. Keep shelf
-        // construction, including sorting recent items, outside that callback.
+        // construction outside that callback.
         let shelves = homeShelves(appearance)
+        let libraryName = selectedLibraryTitle
         return GeometryReader { geometry in
             let contentInset: CGFloat = geometry.size.width < 760 ? 24 : 40
+            let heroHeight = HomeHeroCarousel.height(for: geometry.size)
             ScrollView {
                 VStack(alignment: .leading, spacing: HomeHeroCarousel.shelfGap) {
                     if homeHasHero {
@@ -792,23 +822,28 @@ struct SeatRootView: View {
                                     .accessibilityRepresentation { Text("正在加载推荐影片") }
                             } else {
                                 HomeHeroCarousel(model: model, items: model.homeRecommendations,
-                                                 libraryName: model.selectedLibrary?.name ?? "当前媒体库",
+                                                 libraryName: libraryName,
                                                  isVisible: model.page == "home" && model.detail == nil,
-                                                 toolbarInteracting: model.isToolbarRefreshing || toolbarFocused || leadingHovered || trailingHovered,
+                                                 toolbarInteracting: model.isToolbarRefreshing || toolbarFocused || libraryPickerHovered
+                                                    || leadingHovered || trailingHovered,
                                                  toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight)
                             }
-                        }.padding(.horizontal, -contentInset).padding(.top, -24)
-                    } else {
+                        }
+                        .frame(height: heroHeight)
+                        .padding(.horizontal, -contentInset).padding(.top, -24)
+                    } else if homeHasLibrarySection {
                       HStack(alignment: .firstTextBaseline) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("开始观看").font(.system(size: 30, weight: .semibold)).shelfRefreshRegion()
                             Text("接着上次的故事，或挑一部新的。").font(.system(size: 14)).foregroundStyle(SeatChrome.secondaryText)
                         }
                         Spacer()
-                        Button { model.navigate(to: "library") } label: {
-                            Label("浏览片库", systemImage: "arrow.right")
-                        }
+                        if model.selectedLibrary != nil {
+                            Button { model.navigate(to: "library") } label: {
+                                Label("浏览片库", systemImage: "arrow.right")
+                            }
                             .buttonStyle(.plain).foregroundStyle(appearance.accentText)
+                        }
                       }
                     }
                     shelves
@@ -819,7 +854,7 @@ struct SeatRootView: View {
                     // Even a missing or pending banner ends on the neutral canvas.
                     // Do not expose the previous film's window tint below that edge.
                     if homeHasHero {
-                        let size = CGSize(width: geometry.size.width, height: HomeHeroCarousel.height(for: geometry.size.width))
+                        let size = CGSize(width: geometry.size.width, height: heroHeight)
                         let fields = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
                                                       incoming: validHomeArtwork(artwork.incoming), progress: artwork.progress)
                         HomeShelfWash(heroSize: size, artwork: fields, inkChanged: { homeArtwork = $0 })
@@ -845,94 +880,136 @@ struct SeatRootView: View {
         }
     }
 
-    @ViewBuilder private func homeShelves(_ appearance: DetailArtworkAppearance) -> some View {
+    private func homeContinuingRail(_ appearance: DetailArtworkAppearance) -> some View {
         let caption = homeCaption(appearance)
-        VStack(alignment: .leading, spacing: 16) {
-            sectionTitle("继续观看", caption: caption, subtitle: model.connection?.compatibilityMode == true ? "当前媒体库" : "当前服务器 · 已选媒体库")
-            if model.displayedContinuing.isEmpty && model.continuingContentPending && homeHasLibrarySection && model.canBrowseCurrentMedia {
-                ShelfRefreshSkeleton(.continuingRail)
-                    .accessibilityRepresentation { Text("正在加载继续观看") }
-            } else if model.displayedContinuing.isEmpty {
-                let failed = model.continuingContentFailed
-                HStack(spacing: 14) {
-                    Image(systemName: failed ? "exclamationmark.circle" : "play.circle")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(appearance.accentText)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(failed ? "暂时无法读取继续观看" : "从片库开始观看")
-                        Text(failed ? "可刷新媒体库重试。" : "有播放进度的内容会显示在这里。")
-                            .font(.caption).foregroundStyle(appearance.hasArtwork ? appearance.secondaryText : SeatChrome.secondaryText)
+        let compatible = model.connection?.compatibilityMode == true
+        let scope = compatible ? selectedLibraryTitle : "已选片库"
+        let continuing = model.displayedContinuing
+        return VStack(alignment: .leading, spacing: HomeHeroCarousel.continuingSpacing) {
+            HStack {
+                sectionTitle("继续观看", caption: caption, subtitle: scope)
+                    .lineLimit(1).help(scope)
+                Spacer()
+                if model.libraries.count > 1 || !continuing.isEmpty {
+                    Button(compatible ? "查看所有已选库的续看" : "查看全部续看") {
+                        model.navigate(to: "continuing")
                     }
-                    Spacer()
-                }.padding(22).frame(maxWidth: .infinity)
-                    .background(!appearance.hasArtwork && !hasBrowsePoster && !reduceTransparency && contrast != .increased
-                                ? Color.white.opacity(0.065) : appearance.panelFill,
-                                in: RoundedRectangle(cornerRadius: 14))
-                    .shelfRefreshRegion(cornerRadius: 14)
-            } else {
+                    .buttonStyle(.plain).foregroundStyle(appearance.accentText)
+                    .fixedSize()
+                }
+            }
+            if !continuing.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 16) {
-                        ForEach(model.displayedContinuing) { item in
-                            ContinueCard(model: model, item: item, kind: "home-continue", appearance: appearance).frame(width: 254)
+                        ForEach(continuing) { item in
+                            ContinueCard(model: model, item: item, kind: "home-continue", appearance: appearance)
+                                .frame(width: HomeHeroCarousel.continuingCardWidth)
                         }
                     }.padding(.bottom, 4)
                 }.scrollIndicators(.hidden)
+            } else if model.continuingContentPending && model.canBrowseCurrentMedia {
+                ShelfRefreshSkeleton(.continuingRail)
+                    .accessibilityRepresentation { Text("正在加载继续观看") }
+            } else if !model.continuingContentFailed {
+                Label("开始观看后，有播放进度的内容会显示在这里。", systemImage: "play.circle")
+                    .foregroundStyle(caption).shelfRefreshRegion()
+            }
+            if model.continuingContentFailed {
+                let warning = compatible ? "片库未读完，观看记录可能不完整。" : "更新失败，显示上次读取的观看记录。"
+                HStack {
+                    Label(continuing.isEmpty ? "暂时无法读取继续观看" : warning,
+                          systemImage: "exclamationmark.circle")
+                        .foregroundStyle(caption)
+                    Button("重新读取") { model.refreshFromToolbar() }
+                        .buttonStyle(.plain).foregroundStyle(appearance.accentText)
+                        .disabled(model.isToolbarRefreshing || model.userStateBusy)
+                        .accessibilityLabel("重新读取继续观看")
+                }.shelfRefreshRegion()
             }
         }.accessibilityIdentifier("home-continue-watching")
+    }
+
+    @ViewBuilder private func homeShelves(_ appearance: DetailArtworkAppearance) -> some View {
+        let caption = homeCaption(appearance)
         if homeHasLibrarySection {
+            homeContinuingRail(appearance)
+            if model.applicationPreferences.showRecentlyAdded { homeLibraryRail(appearance) }
             VStack(alignment: .leading, spacing: 14) {
-                sectionTitle("我的媒体库", caption: caption, subtitle: model.libraries.isEmpty ? "" : "\(model.libraries.count) 个")
+                sectionTitle("我的片库", caption: caption, subtitle: model.libraries.count > 1 ? "\(model.libraries.count) 个" : "")
                 if model.libraries.isEmpty {
                     ShelfRefreshSkeleton(.libraryTiles(count: model.connection?.libraryIDs.count ?? 0))
-                        .accessibilityRepresentation { Text("正在加载媒体库") }
+                        .accessibilityRepresentation { Text("正在加载片库") }
+                } else if model.libraries.count == 1, let library = model.selectedLibrary {
+                    Button {
+                        model.navigate(to: "library", libraryID: library.id)
+                    } label: {
+                        HStack {
+                            Text(library.name).lineLimit(1)
+                            Spacer()
+                            Label("打开当前片库", systemImage: "arrow.right")
+                                .foregroundStyle(appearance.accentText).fixedSize()
+                        }
+                        .padding(12).background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 12))
+                        .shelfRefreshRegion(cornerRadius: 12)
+                    }
+                    .buttonStyle(.plain).help("打开片库 \(library.name)")
                 } else {
+                    let titles = model.libraryTitles
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
                         ForEach(model.libraries) { library in
+                            let title = titles[library.id] ?? library.name
                             Button {
                                 model.navigate(to: "library", libraryID: library.id)
                             } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: library.collectionType == "tvshows" ? "tv" : "film")
                                         .font(.system(size: 20)).foregroundStyle(appearance.accentText)
-                                    Text(library.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                                    Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
                                     Spacer(minLength: 0)
                                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(appearance.secondaryText)
                                 }.padding(17).background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 12)).shelfRefreshRegion(cornerRadius: 12)
-                            }.buttonStyle(.plain).help("浏览 \(library.name)")
+                            }.buttonStyle(.plain).help("浏览 \(title)")
                         }
                     }
                 }
             }
-            if model.applicationPreferences.showRecentlyAdded { homeLibraryRail(appearance) }
-        } else if !model.libraryListPending && !model.catalogFailed {
-            emptyState(icon: "rectangle.stack", title: "还没有可浏览的媒体库", text: "为此连接选择媒体库后，即可开始浏览。",
-                       caption: caption)
-            Button("选择媒体库") { model.reauthenticate = model.connection; model.showLogin = true }
+        } else if model.catalogFailed {
+            catalogStatusRow(caption: caption).tint(appearance.accentText)
+        } else if !model.libraryListPending {
+            VStack(spacing: 12) {
+                Text("还没有可浏览的片库").font(.title3.weight(.semibold)).shelfRefreshRegion()
+                Text("请重新登录服务器，为此连接选择片库。").foregroundStyle(caption)
+                Button("选择片库") { model.reauthenticate = model.connection; model.showLogin = true }
+            }.frame(maxWidth: .infinity).padding(.vertical, 75)
         }
     }
 
     private func homeLibraryRail(_ appearance: DetailArtworkAppearance) -> some View {
         let caption = homeCaption(appearance)
-        let recent = HomeLibraryContent.recentlyAdded(from: model.items)
-        let hasDates = !recent.isEmpty
-        let rail = hasDates ? recent : Array(model.items.prefix(12))
+        let libraryName = selectedLibraryTitle
+        // A partial catalog may still be missing its newest dated items.
+        let complete = model.catalogComplete && !model.catalogFailed && model.hasSearchableLibrary
+        let recent = complete ? Array(model.browseItems(for: .libraryRecent).prefix(12)) : []
+        let fallback = complete && recent.isEmpty
+        let rail = fallback ? Array(model.items.prefix(12)) : recent
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                sectionTitle(hasDates || (rail.isEmpty && model.catalogContentPending) ? "最近添加" : "浏览片库", caption: caption,
-                             subtitle: model.selectedLibrary?.name ?? "当前媒体库")
+                sectionTitle(fallback ? "浏览片库" : "最近添加", caption: caption, subtitle: libraryName)
+                    .lineLimit(1).help(libraryName)
                 Spacer()
-                libraryPicker
-                    .opacity(model.libraries.isEmpty ? 0 : 1)
-                    .disabled(model.libraries.isEmpty)
-                    .accessibilityHidden(model.libraries.isEmpty)
-                Button("查看全部") { model.navigate(to: "library") }.buttonStyle(.plain).foregroundStyle(appearance.accentText)
-                    .disabled(model.libraries.isEmpty)
+                if complete {
+                    Button(fallback ? "打开片库" : "查看本库全部") {
+                        if fallback { model.navigate(to: "library") }
+                        else { model.openLibraryRecent() }
+                    }
+                    .buttonStyle(.plain).foregroundStyle(appearance.accentText).fixedSize()
+                }
             }
             if rail.isEmpty && model.catalogContentPending && model.canBrowseCurrentMedia {
                 ShelfRefreshSkeleton(.posterRail, posterSize: model.applicationPreferences.posterSize)
                     .accessibilityRepresentation { Text("正在加载最近添加") }
-            } else if rail.isEmpty && !model.catalogFailed {
-                Text("此媒体库暂无可展示的内容。")
+            } else if rail.isEmpty && complete {
+                Text("此片库暂无可展示的内容。")
                     .font(.system(size: 13)).foregroundStyle(caption).padding(.vertical, 20)
             } else if !rail.isEmpty {
                 ScrollView(.horizontal) {
@@ -947,25 +1024,29 @@ struct SeatRootView: View {
                 }.scrollIndicators(.hidden)
             }
             if model.catalogFailed { catalogStatusRow(caption: caption).tint(appearance.accentText) }
-            if !hasDates && model.catalogComplete && !model.items.isEmpty {
-                Text("服务器未提供添加时间，以下显示当前片库内容。").font(.caption).foregroundStyle(caption)
+            if fallback && !rail.isEmpty {
+                Text("服务器未提供添加时间，这里按片库顺序展示。").font(.caption).foregroundStyle(caption)
             }
         }
     }
 
     private var libraryPicker: some View {
-        Picker("媒体库", selection: Binding(get: { model.selectedLibraryID }, set: { model.changeLibrary($0) })) {
-            if model.libraries.isEmpty { Text("媒体库").tag(model.selectedLibraryID) }
-            ForEach(model.libraries) { Text($0.name).tag($0.id) }
+        let titles = model.libraryTitles
+        return Picker("片库", selection: Binding(get: { model.selectedLibraryID }, set: { model.changeLibrary($0) })) {
+            if model.selectedLibrary == nil { Text("选择片库").tag(model.selectedLibraryID) }
+            ForEach(model.libraries) { Text(titles[$0.id] ?? $0.name).tag($0.id) }
         }.labelsHidden().frame(maxWidth: 190)
-            .accessibilityLabel("当前媒体库").help("切换当前浏览的媒体库")
+            .accessibilityLabel("当前片库").help("切换当前浏览的片库")
     }
 
     private var libraryHeading: some View {
-        HStack(alignment: .bottom) {
+        let title = model.selectedLibrary == nil ? "片库" : "片库 · " + selectedLibraryTitle
+        let server = model.connection.map(model.serverTitle) ?? "当前服务器"
+        return HStack(alignment: .bottom) {
             VStack(alignment: .leading, spacing: 7) {
-                Text(model.selectedLibrary?.name ?? "媒体库").font(.system(size: 28, weight: .semibold)).posterCaptionBacking(hasBrowsePoster).shelfRefreshRegion()
-                Text("搜索、筛选和排序范围：\(model.connection?.name ?? "当前服务器") · \(model.selectedLibrary?.name ?? "当前媒体库")")
+                Text(title).font(.system(size: 28, weight: .semibold)).lineLimit(1).truncationMode(.middle).help(title)
+                    .posterCaptionBacking(hasBrowsePoster).shelfRefreshRegion()
+                Text(server).lineLimit(1).truncationMode(.middle).help(server)
                     .font(.system(size: 11)).posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary)
             }
 
@@ -977,17 +1058,48 @@ struct SeatRootView: View {
     }
 
     private var libraryDisclosure: some View {
-        DisclosureGroup(isExpanded: $filtersExpanded) { libraryFilters.padding(.top, 12) } label: {
-            HStack {
-                Label("筛选与排序", systemImage: "line.3.horizontal.decrease.circle")
-                Spacer()
-                Text(BrowsePresentation.filterSummary(query: model.query, year: model.filterYear,
-                    genre: model.filterGenre, watched: model.watchFilter, favoritesOnly: model.favoritesOnly,
-                    sort: model.sortOrder)).foregroundStyle(SeatStyle.secondary).lineLimit(2)
-            }.font(.system(size: 12))
+        VStack(alignment: .leading, spacing: 12) {
+            DisclosureGroup(isExpanded: $filtersExpanded) { libraryFilters.padding(.top, 12) } label: {
+                HStack {
+                    Label("筛选与排序", systemImage: "line.3.horizontal.decrease.circle")
+                    Spacer()
+                    Text(BrowsePresentation.filterSummary(query: "", year: nil, genre: nil, watched: .all,
+                        favoritesOnly: false, sort: model.sortOrder)).foregroundStyle(SeatStyle.secondary)
+                }.font(.system(size: 12))
+            }
+            if model.hasActiveFilters { activeLibraryFilters }
         }.padding(16).background(SeatStyle.panel, in: RoundedRectangle(cornerRadius: 12))
             .shelfRefreshRegion(cornerRadius: 12)
             .accessibilityIdentifier("library-filter-disclosure")
+    }
+
+    private var activeLibraryFilters: some View {
+        HStack {
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    if !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        removeFilter("片名 · " + model.query) { model.query = "" }
+                    }
+                    if let year = model.filterYear { removeFilter(String(year)) { model.filterYear = nil } }
+                    if let genre = model.filterGenre { removeFilter(genre) { model.filterGenre = nil } }
+                    if model.watchFilter != .all {
+                        removeFilter(model.watchFilter == .watched ? "已看" : "未看") { model.watchFilter = .all }
+                    }
+                    if model.favoritesOnly { removeFilter("只看收藏") { model.favoritesOnly = false } }
+                }
+            }
+            Button("清除筛选") { model.clearLibraryFilters() }.buttonStyle(.link).fixedSize()
+                .help("清除关键词、年份、类型、观看状态和收藏筛选，保留排序方式")
+        }.font(.system(size: 12))
+    }
+
+    private func removeFilter(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title).lineLimit(1).frame(maxWidth: 160)
+                Image(systemName: "xmark.circle.fill")
+            }
+        }.accessibilityLabel("移除筛选，" + title).help("移除筛选，" + title)
     }
 
     // Native text, the disclosure and status rows determine the actual grid origin.
@@ -1001,7 +1113,7 @@ struct SeatRootView: View {
             catalogStatus.hidden().overlay(alignment: .leading) {
                 Capsule().fill(ShelfRefreshSkeleton.fill).frame(width: 136, height: 9)
             }
-            sectionTitle(model.selectedLibrary?.name ?? "当前媒体库", subtitle: libraryResultCount)
+            sectionTitle(selectedLibraryTitle, subtitle: libraryResultCount)
                 .redacted(reason: .placeholder)
         }
         .allowsHitTesting(false)
@@ -1020,13 +1132,12 @@ struct SeatRootView: View {
                     catalogStatus
                 } else if model.libraries.isEmpty {
                     libraryHeading
-                    emptyState(icon: "rectangle.stack", title: "还没有可浏览的媒体库", text: "此连接未选择媒体库，或服务器尚未建立媒体库。可重新登录后调整选择。")
-                    Button("选择媒体库") { model.reauthenticate = model.connection; model.showLogin = true }
+                    noAvailableLibraries
                 } else {
                     libraryHeading
                     libraryDisclosure
                     catalogStatus
-                    sectionTitle(model.selectedLibrary?.name ?? "当前媒体库", subtitle: libraryResultCount)
+                    sectionTitle(selectedLibraryTitle, subtitle: libraryResultCount).lineLimit(1).help(selectedLibraryTitle)
                     if model.displayedItems.isEmpty && model.catalogContentPending {
                         loadingGrid(label: "正在读取媒体内容", identifier: "library-grid-loading")
                     } else if model.displayedItems.isEmpty {
@@ -1074,47 +1185,87 @@ struct SeatRootView: View {
             }
     }
 
+    private var selectedLibraryTitle: String {
+        model.selectedLibrary.map(model.libraryTitle) ?? "当前片库"
+    }
+
+    private var selectedLibrariesTitle: String {
+        let server = model.connection.map(model.serverTitle) ?? "当前服务器"
+        let count = model.serverBrowseLibraryIDs.count
+        let scope = model.serverBrowseComplete || count > 0 ? "已选 \(count) 个片库" : "已选片库"
+        return server + " · " + scope
+    }
+
+    private func searchScopeTitle(_ destination: BrowseDestination) -> String {
+        if destination == .searchServer { return selectedLibrariesTitle }
+        let library = "片库 · " + selectedLibraryTitle
+        guard destination == .searchList, let source = model.searchSource else { return library }
+        if source == .library {
+            return library + " · " + BrowsePresentation.filterSummary(query: "", year: model.filterYear, genre: model.filterGenre,
+                watched: model.watchFilter, favoritesOnly: model.favoritesOnly, sort: model.sortOrder)
+        }
+        return source.title + " · " + (source == .libraryRecent ? library : selectedLibrariesTitle)
+    }
+
     private func searchContent(_ destination: BrowseDestination) -> some View {
-        let server = destination == .searchServer
-        let candidates = server ? model.serverBrowseCatalogItems : model.items
+        let server = model.searchUsesServerFeed
+        let list = destination == .searchList
         let query = model.searchTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-        let results = SearchPresentation.results(candidates, query: query, offset: searchRecommendationOffset)
+        let results = model.searchResults(offset: searchRecommendationOffset)
         let loading = server ? model.serverBrowseContentPending : model.catalogContentPending
         let noLibraries = model.connection?.libraryIDs.isEmpty == true
         let canShowEmpty = server ? (model.serverBrowseComplete || noLibraries) && model.serverBrowseError == nil
                                   : (model.catalogComplete || noLibraries) && !model.catalogFailed
-        let scrollScope = String(reflecting: [serverBrowseScope(destination), server ? "" : model.selectedLibraryID, query])
+        let scope = list ? model.searchSource ?? destination : destination
+        let scrollScope = String(reflecting: ["search", serverBrowseScope(scope), query,
+                                              scope == .library ? libraryScrollScope : ""])
+        let title = searchScopeTitle(destination)
         return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                Text(title).font(.headline).lineLimit(1).truncationMode(.middle).help(title)
+                    .posterCaptionBacking(hasBrowsePoster).shelfRefreshRegion()
+                    .accessibilityIdentifier("search-scope-title")
+                if model.searchSource == .favorites && model.connection?.compatibilityMode == false {
+                    Text("普通片库目录可能不包含已收藏的单集。").font(.callout).foregroundStyle(SeatStyle.secondary)
+                }
                 if server, let error = model.serverBrowseError {
                     Text(error).foregroundStyle(.orange).textSelection(.enabled)
                     Button("重新读取") { model.refreshServerBrowse() }
+                } else if !server && model.catalogFailed {
+                    Button("片库未读完，重新读取") { model.refresh() }
                 }
-                if query.isEmpty {
+                if list {
+                    let count = String(results.count)
+                    let status = query.isEmpty ? count + " 项" : "匹配 " + count + " 项"
+                    searchSectionHeading(canShowEmpty ? status : status + " · 结果尚不完整", loading: loading)
+                } else if query.isEmpty {
                     HStack {
-                        searchSectionHeading("推荐观看", loading: loading)
+                        searchSectionHeading("随便看看", loading: loading)
                         Spacer()
                         Button("换一批") {
-                            let count = candidates.count
+                            let count = model.searchDirectory.count
                             guard count > 1 else { return }
                             searchRecommendationOffset = (searchRecommendationOffset + min(24, count - 1)) % count
-                        }.disabled(candidates.count < 2)
+                        }.disabled(model.searchDirectory.count < 2)
                     }
                 }
                 if results.isEmpty {
                     if loading {
-                        if !query.isEmpty {
+                        if !list && !query.isEmpty {
                             Text("搜索结果").font(.title2.bold()).redacted(reason: .placeholder).shelfRefreshRegion()
                                 .accessibilityHidden(true)
                         }
                         loadingGrid(label: "正在读取搜索内容", identifier: "search-grid-loading")
                     } else if canShowEmpty {
-                        Text(query.isEmpty ? "暂无推荐内容" : "未找到影片")
+                        Text(query.isEmpty ? "暂无内容" : "没有匹配内容")
                             .posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary)
                             .shelfRefreshRegion().padding(.vertical, 40)
                             .background(BrowseViewProbe(identifier: "search-complete-empty"))
+                        if destination != .searchServer && !noLibraries {
+                            Button("搜索本服务器已选片库") { model.navigate(to: "searchServer") }
+                        }
                     }
-                } else if query.isEmpty {
+                } else if list || query.isEmpty {
                     searchGrid(results)
                 } else {
                     let groups = SearchPresentation.groups(results)
@@ -1153,36 +1304,27 @@ struct SeatRootView: View {
         }.background(BrowseViewProbe(identifier: "search-results-grid"))
     }
 
-    private func serverBrowseItems(_ destination: BrowseDestination) -> [MediaItem] {
-        switch destination {
-        case .favorites: return model.serverBrowseCatalogItems
-        case .continuing: return model.serverContinuingItems
-        case .recent: return model.serverRecentItems
-        case .movies: return LibraryQuery().apply(to: model.serverBrowseCatalogItems.filter { $0.type == "Movie" })
-        case .series: return LibraryQuery().apply(to: model.serverBrowseCatalogItems.filter { $0.type == "Series" })
-        case .other: return LibraryQuery().apply(to: model.serverBrowseCatalogItems.filter {
-            $0.type != "Movie" && $0.type != "Series" && $0.isPlayable
-        })
-        default: return []
-        }
-    }
-
     private func serverBrowseScope(_ destination: BrowseDestination) -> String {
-        String(reflecting: [destination.rawValue, model.connection?.id.uuidString ?? "",
-                           model.connection?.serverID ?? "", model.connection?.userID ?? ""]
-            + (model.connection?.libraryIDs.sorted() ?? []))
+        let ids = destination.isServerBrowse ? (model.connection?.libraryIDs.sorted() ?? []) : [model.selectedLibraryID]
+        return String(reflecting: [destination.rawValue, model.connection?.id.uuidString ?? "",
+                                   model.connection?.serverID ?? "", model.connection?.userID ?? ""] + ids)
     }
 
     private func serverBrowseContent(_ destination: BrowseDestination) -> some View {
-        let items = serverBrowseItems(destination)
+        let items = model.browseItems(for: destination)
         let isContinuing = destination == .continuing
-        let loading = model.serverBrowseContentPending
+        let local = destination == .libraryRecent
+        let loading = local ? model.catalogContentPending : model.serverBrowseContentPending
+        let complete = local ? model.catalogComplete : model.serverBrowseComplete
+        let error = local ? (model.catalogFailed ? model.errorMessage ?? "片库未读完，当前结果可能有遗漏。" : nil) : model.serverBrowseError
         let scope = serverBrowseScope(destination)
-        var status = model.serverBrowseComplete ? "共 \(items.count) 项" : "已读取 \(items.count) 项 · 结果尚不完整"
+        let scopeTitle = local ? "片库 · " + selectedLibraryTitle : selectedLibrariesTitle
+        var status = complete ? "共 \(items.count) 项" : "已读取 \(items.count) 项 · 结果尚不完整"
         if items.isEmpty && loading {
-            status = isContinuing ? "正在读取全部观看记录…" : "正在读取已选媒体库…"
+            status = isContinuing ? "正在读取全部观看记录…" : (local ? "正在读取当前片库…" : "正在读取已选片库…")
         }
-        let missingDateCount = destination == .recent ? model.serverBrowseMissingDateCount : 0
+        let missingDateCount = local && model.hasSearchableLibrary ? ServerBrowseFeed.missingDateCount(model.items)
+            : (destination == .recent ? model.serverBrowseMissingDateCount : 0)
         if missingDateCount > 0 {
             status += " · \(missingDateCount) 项未提供添加时间，未列入最近添加。"
         }
@@ -1190,19 +1332,17 @@ struct SeatRootView: View {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(destination.title).font(.system(size: 28, weight: .semibold)).posterCaptionBacking(hasBrowsePoster).shelfRefreshRegion()
-                    Text(loading ? "当前服务器 · 已选媒体库"
-                         : "当前服务器 · 已选的 \(model.serverBrowseLibraryIDs.count) 个媒体库")
+                    Text(scopeTitle).lineLimit(1).truncationMode(.middle).help(scopeTitle)
                         .font(.system(size: 12)).posterCaptionBacking(hasBrowsePoster).foregroundStyle(SeatStyle.secondary)
                 }
 
-
-                if let error = model.serverBrowseError {
+                if let error {
                     VStack(alignment: .leading, spacing: 10) {
                         Label("内容未能完整读取", systemImage: "exclamationmark.circle")
                             .font(.headline).foregroundStyle(.orange)
                         Text(error).font(.system(size: 12)).foregroundStyle(SeatStyle.secondary)
-                        Button("重新读取") { model.refreshServerBrowse() }
-                            .buttonStyle(.link).disabled(model.serverBrowseLoading || model.userStateBusy)
+                        Button("重新读取") { if local { model.refresh() } else { model.refreshServerBrowse() } }
+                            .buttonStyle(.link).disabled(loading || model.userStateBusy)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
                         .background(SeatStyle.panel, in: RoundedRectangle(cornerRadius: 12))
                         .background(BrowseViewProbe(identifier: "server-browse-state-\(destination.rawValue)-error"))
@@ -1215,14 +1355,8 @@ struct SeatRootView: View {
                 if items.isEmpty && loading {
                     loadingGrid(continuing: isContinuing, label: "正在读取\(destination.title)",
                                 identifier: "server-browse-state-\(destination.rawValue)-loading")
-                } else if items.isEmpty && model.serverBrowseError == nil
-                            && (model.serverBrowseComplete || model.connection?.libraryIDs.isEmpty == true) {
-                    emptyState(icon: destination == .favorites ? "star" : (isContinuing ? "play.circle" : "rectangle.stack"),
-                               title: model.serverBrowseLibraryIDs.isEmpty ? "还没有可浏览的媒体库" : "暂无\(destination.title)内容",
-                               text: model.serverBrowseLibraryIDs.isEmpty ? "请在此服务器的连接设置中选择可用的媒体库。"
-                                   : (isContinuing ? "有未看完的内容后，会在这里显示。"
-                                      : (destination == .recent ? "服务器提供添加时间后，内容会按时间从新到旧排列。"
-                                         : (destination == .favorites ? "在影片、剧集或单集详情中添加的收藏会显示在这里。" : "当前已选媒体库中没有此类型的内容。"))))
+                } else if items.isEmpty && error == nil && (complete || model.connection?.libraryIDs.isEmpty == true) {
+                    browseListEmptyState(destination)
                         .background(BrowseViewProbe(identifier: "server-browse-state-\(destination.rawValue)-empty"))
                 } else if !items.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(
@@ -1249,7 +1383,7 @@ struct SeatRootView: View {
             }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
                 .background {
                     BrowseScrollRestoration(memory: scrollMemory, scope: "server|\(scope)",
-                        isReady: { !model.serverBrowseContentPending && !model.isToolbarRefreshing },
+                        isReady: { !(local ? model.catalogContentPending : model.serverBrowseContentPending) && !model.isToolbarRefreshing },
                         isVisible: { model.page == destination.rawValue && model.detail == nil })
                         .frame(width: 0, height: 0).accessibilityHidden(true)
                     BrowseViewProbe(identifier: "server-browse-scroll-probe-\(destination.rawValue)")
@@ -1258,19 +1392,31 @@ struct SeatRootView: View {
         }.accessibilityIdentifier("server-\(destination.rawValue)-scroll")
     }
 
+    @ViewBuilder
+    private func browseListEmptyState(_ destination: BrowseDestination) -> some View {
+        if destination == .libraryRecent ? model.selectedLibrary == nil : model.serverBrowseLibraryIDs.isEmpty {
+            noAvailableLibraries
+        } else if destination == .favorites {
+            emptyState(icon: "star", title: "暂无收藏", text: model.connection?.compatibilityMode == true
+                ? "在电影或剧集详情中添加的收藏会显示在这里。" : "在电影、剧集或单集详情中添加的收藏会显示在这里。")
+        } else if destination == .continuing {
+            emptyState(icon: "play.circle", title: "暂无续看记录", text: "有未看完的内容后，会在这里显示。")
+        } else if destination == .recent || destination == .libraryRecent {
+            emptyState(icon: "calendar", title: "暂无最近添加内容", text: "服务器提供添加时间后，内容会按时间从新到旧排列。")
+        } else {
+            emptyState(icon: "rectangle.stack", title: "暂无此类内容", text: "当前已选片库中没有此类型的内容。")
+        }
+    }
+
+    private var noAvailableLibraries: some View {
+        VStack(spacing: 12) {
+            emptyState(icon: "rectangle.stack", title: "还没有可浏览的片库", text: "此连接未选择片库，或服务器尚未建立片库。可重新登录后调整选择。")
+            Button("选择片库") { model.reauthenticate = model.connection; model.showLogin = true }
+        }
+    }
+
     private var libraryFilters: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("筛选与排序", systemImage: "line.3.horizontal.decrease.circle")
-                    .font(.system(size: 12, weight: .medium))
-                Spacer()
-                if model.hasActiveFilters {
-                    Button("清除搜索与筛选") { model.clearLibraryFilters() }
-                        .buttonStyle(.link).font(.system(size: 11))
-                        .accessibilityLabel("清除搜索与筛选")
-                        .help("清除关键词、年份、类型、观看状态和收藏筛选，保留排序方式")
-                }
-            }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 14, alignment: .leading)], alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 6) {
                     filterLabel("年份")
@@ -1311,9 +1457,9 @@ struct SeatRootView: View {
                         Text("名称 · 降序").tag(LibrarySortOrder.nameDescending)
                         Text("年份 · 从新到旧").tag(LibrarySortOrder.yearDescending)
                         Text("年份 · 从旧到新").tag(LibrarySortOrder.yearAscending)
-                    }.labelsHidden().accessibilityLabel("媒体库排序")
+                    }.labelsHidden().accessibilityLabel("片库排序")
                         .accessibilityIdentifier("library-sort-order")
-                        .help("对当前媒体库的全部匹配结果排序；没有年份的内容排在最后")
+                        .help("对当前片库的全部匹配结果排序，没有年份的内容排在最后")
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     filterLabel("收藏")
@@ -1321,7 +1467,7 @@ struct SeatRootView: View {
                         .toggleStyle(.checkbox)
                         .accessibilityLabel("收藏筛选")
                         .accessibilityIdentifier("library-favorites-filter")
-                        .help("只显示当前媒体库中已在服务器收藏的内容，可与其他筛选条件组合使用")
+                        .help("只显示当前片库中已在服务器收藏的内容，可与其他筛选条件组合使用")
                 }
             }
         }
@@ -1360,11 +1506,10 @@ struct SeatRootView: View {
                 .accessibilityIdentifier("library-catalog-status")
             Spacer(minLength: 8)
             if model.catalogFailed {
-                Button("重新读取完整媒体库") { model.refresh() }
+                Button("重新读取片库") { model.refresh() }
                     .buttonStyle(.link).font(.system(size: 11))
                     .disabled(model.catalogLoading)
-                    .accessibilityLabel("重新读取完整媒体库")
-                    .help("重新读取当前媒体库的全部内容，完成后获得完整的搜索和筛选结果")
+                    .help("重新读取当前片库的全部内容，完成后获得完整的搜索和筛选结果")
             }
         }
     }
@@ -1380,11 +1525,11 @@ struct SeatRootView: View {
     @ViewBuilder
     private var libraryEmptyState: some View {
         if model.catalogComplete {
-            emptyState(icon: "film", title: model.hasActiveFilters ? "没有找到匹配的内容" : "媒体库中暂无内容",
-                       text: model.hasActiveFilters ? "已搜索当前媒体库的全部内容。试试其他关键词、调整筛选条件，或切换媒体库。" : "在服务器添加媒体后，点击刷新。")
+            emptyState(icon: "film", title: model.hasActiveFilters ? "没有匹配内容" : "片库中暂无内容",
+                       text: model.hasActiveFilters ? "试试其他关键词、清除筛选或切换片库。" : "可切换片库，或在服务器添加媒体后刷新。")
         } else {
-            emptyState(icon: "exclamationmark.circle", title: "媒体库尚未读取完整",
-                       text: "目前已读取的内容中暂无匹配项。请重新读取完整媒体库后查看最终结果。")
+            emptyState(icon: "exclamationmark.circle", title: "片库尚未读取完整",
+                       text: "目前已读取的内容中暂无匹配项。请重新读取片库后查看最终结果。")
         }
     }
 
@@ -1397,11 +1542,14 @@ struct SeatRootView: View {
                     Button { model.reauthenticate = nil; model.showLogin = true } label: { Label("添加服务器", systemImage: "plus") }.buttonStyle(.borderedProminent)
                 }.padding(.bottom, 8)
                 if model.saved.connections.isEmpty { emptyState(icon: "server.rack", title: "尚未添加服务器", text: "连接 Emby 或 Jellyfin，把你的媒体库带到这里。") }
+                let titles = model.serverTitles
                 ForEach(model.saved.connections) { connection in
+                    let title = titles[connection.id] ?? connection.name
                     HStack(spacing: 17) {
                         serverIcon(connection.kind, size: 42)
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(connection.name).font(.system(size: 15, weight: .medium))
+                            Text(title).font(.system(size: 15, weight: .medium))
+                                .lineLimit(2).truncationMode(.middle).accessibilityLabel(title).help(title)
                             Text("\(connection.kind.name) · \(connection.username) · \(connection.libraryIDs.count) 个媒体库").font(.system(size: 11)).foregroundStyle(SeatStyle.secondary)
                             Text(connection.baseURL.absoluteString).font(.system(size: 10)).foregroundStyle(SeatStyle.secondary).textSelection(.enabled)
                             if connection.compatibilityMode { Text("Emby 兼容接口 · 仅支持原始媒体直放").font(.system(size: 10)).foregroundStyle(SeatStyle.accent) }
@@ -1417,7 +1565,8 @@ struct SeatRootView: View {
                             if model.connection?.id == connection.id { model.navigate(to: "home") }
                             else { model.switchConnection(connection.id) }
                         }
-                        ContentOverflowMenu(name: "更多服务器操作，\(connection.name)", side: 28) {
+                        .accessibilityLabel("打开服务器，\(title)")
+                        ContentOverflowMenu(name: "更多服务器操作，\(title)", side: 28) {
                             Button("重新登录 / 选择媒体库") { model.reauthenticate = connection; model.showLogin = true }
                             if connection.certificatePin != nil {
                                 Button("撤销证书信任…", role: .destructive) { revokingTrust = connection }
@@ -1523,9 +1672,13 @@ private struct ContinueCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay {
                         if model.resumeLoadingID == item.id { ProgressView().padding(12).background(.regularMaterial, in: Circle()) }
-                        else if kind != "home-continue" || hovered || resumeFocused {
-                            Image(systemName: "play.circle.fill").font(.system(size: 38))
-                                .foregroundStyle(.white).shadow(color: .black.opacity(0.55), radius: 6, y: 2)
+                        else {
+                            let subtle = kind == "home-continue" && !hovered && !resumeFocused
+                            Image(systemName: "play.circle.fill").font(.system(size: subtle ? 26 : 38))
+                                .foregroundStyle(.white)
+                                .background(Color.black.opacity(subtle ? 0.45 : 0), in: Circle())
+                                .shadow(color: .black.opacity(0.55), radius: 6, y: 2)
+                                .accessibilityHidden(true)
                         }
                     }
             }.buttonStyle(.plain)
@@ -1964,33 +2117,46 @@ private struct MediaDetailView: View {
     }
 
     private var userStateActions: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if model.canFavorite(item) {
-                    Button {
-                        actionFeedback.begin(itemID: item.id, scope: HomeArtworkScope(model: model), action: .favorite(!item.userData.isFavorite))
-                        model.toggleFavorite(item)
-                        updateActionFeedback()
-                    } label: {
-                        Label(item.userData.isFavorite ? "取消收藏" : "收藏", systemImage: item.userData.isFavorite ? "heart.fill" : "heart")
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("detail-favorite-action")
-                    .help(item.userData.isFavorite ? "取消服务器上的收藏" : "收藏到服务器，登录其他客户端时也可查看")
-                    .disabled(model.detailLoading || model.userStateBusy || model.userStateNeedsRefresh)
+        let isSeries = item.type == "Series"
+        let favoriteTitle = isSeries
+            ? (item.userData.isFavorite ? "取消整剧收藏" : "收藏整剧")
+            : (item.userData.isFavorite ? "取消收藏" : "收藏")
+        let playedTitle = isSeries
+            ? (item.userData.played ? "标记整剧未看" : "标记整剧已看")
+            : (item.userData.played ? "标记未看" : "标记已看")
+        let buttons = Group {
+            if model.canFavorite(item) {
+                Button {
+                    actionFeedback.begin(itemID: item.id, scope: HomeArtworkScope(model: model), action: .favorite(!item.userData.isFavorite))
+                    model.toggleFavorite(item)
+                    updateActionFeedback()
+                } label: {
+                    Label(favoriteTitle, systemImage: item.userData.isFavorite ? "heart.fill" : "heart")
                 }
-                if model.canSetPlayed(item) {
-                    Button {
-                        playedChange = PlayedChangeConfirmation(item: item, played: !item.userData.played, connectionID: model.connection?.id)
-                    } label: {
-                        Label(item.userData.played ? "标记未看" : "标记已看", systemImage: item.userData.played ? "arrow.uturn.backward.circle" : "checkmark.circle")
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("detail-played-action")
-                    .help("更新服务器上的观看状态")
-                    .disabled(model.detailLoading || model.userStateBusy || model.userStateNeedsRefresh || !model.canEditPlayedState)
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("detail-favorite-action")
+                .help(isSeries ? "\(favoriteTitle)，同步到服务器" : (item.userData.isFavorite ? "取消服务器上的收藏" : "收藏到服务器，登录其他客户端时也可查看"))
+                .disabled(model.detailLoading || model.userStateBusy || model.userStateNeedsRefresh)
+            }
+            if model.canSetPlayed(item) {
+                Button {
+                    playedChange = PlayedChangeConfirmation(item: item, played: !item.userData.played, connectionID: model.connection?.id)
+                } label: {
+                    Label(playedTitle, systemImage: item.userData.played ? "arrow.uturn.backward.circle" : "checkmark.circle")
                 }
-                if model.userStateBusy {
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("detail-played-action")
+                .help(isSeries ? "更新整部剧集及其分集的观看状态" : "更新服务器上的观看状态")
+                .disabled(model.detailLoading || model.userStateBusy || model.userStateNeedsRefresh || !model.canEditPlayedState)
+            }
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { buttons }
+                VStack(alignment: .leading, spacing: 8) { buttons }
+            }
+            if model.userStateBusy {
+                HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text("正在同步…").font(.system(size: 11)).foregroundStyle(headerAppearance.secondaryText)
                 }

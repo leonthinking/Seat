@@ -16,7 +16,7 @@ final class SeatSidebarTests: XCTestCase {
             defer { host.close() }
             try await settle(host.controller.view)
             let sidebar = try XCTUnwrap(host.frames.values["sidebar"])
-            let heading = try XCTUnwrap(host.frames.values["media-header"])
+            let heading = try XCTUnwrap(host.frames.values["source-header"])
             XCTAssertEqual(sidebar.width, width, accuracy: 0.5)
             XCTAssertEqual(heading.minY - sidebar.minY, 52, accuracy: 0.5)
             XCTAssertNil(host.frames.values["brand"])
@@ -58,14 +58,16 @@ final class SeatSidebarTests: XCTestCase {
             try assertVisibleRow("navigation-movies", in: host)
             try assertVisibleRow("navigation-series", in: host)
             try assertVisibleRow("navigation-other", in: host)
-            try assertVisibleRow("navigation-library", in: host)
+            try assertVisibleRow("choose-libraries", in: host)
+            try assertVisibleRow("navigation-favorites", in: host)
+            XCTAssertNil(host.frames.values["navigation-library"])
             try assertVisibleRow("navigation-settings", in: host)
             try savePreview(host.controller.view, name: "sidebar-root-\(Int(size.width))x\(Int(size.height))")
         }
     }
 
     @MainActor
-    func testLongServerNamesStayWithinSidebarAndLastServerScrollsAboveFixedFooter() async throws {
+    func testLongServerMenuStaysPinnedWhileLastLibraryScrollsAboveFixedFooter() async throws {
         let model = fixture(connectionCount: 30, libraryCount: 30, longNames: true)
         let size = NSSize(width: 930, height: 650)
         let host = makeHost(HStack(spacing: 0) {
@@ -77,27 +79,23 @@ final class SeatSidebarTests: XCTestCase {
         let sidebar = try XCTUnwrap(host.frames.values["sidebar"])
         let viewport = try XCTUnwrap(host.frames.values["server-scroll"])
         let footer = try XCTUnwrap(host.frames.values["footer"])
-        let add = try XCTUnwrap(host.frames.values["add-server"])
+        let source = try XCTUnwrap(host.frames.values["source-header"])
         let scroll = try XCTUnwrap(scrollViews(in: host.controller.view).first)
         let document = try XCTUnwrap(scroll.documentView)
         XCTAssertEqual(scrollViews(in: host.controller.view).count, 1,
-                       "Libraries, navigation and servers must share one scroll viewport, not nested scrolling lists")
+                       "Navigation and libraries share a single scroll viewport between the fixed controls")
         XCTAssertGreaterThan(document.bounds.height, scroll.contentView.bounds.height + 200)
         XCTAssertLessThanOrEqual(document.frame.width, scroll.contentView.bounds.width + 1)
         XCTAssertLessThanOrEqual(host.controller.sizeThatFits(in: size).width, size.width + 1)
         XCTAssertLessThanOrEqual(host.controller.sizeThatFits(in: size).height, size.height + 1)
         XCTAssertEqual(sidebar.width, 192, accuracy: 0.5)
         XCTAssertGreaterThan(viewport.height, 100)
-        XCTAssertLessThanOrEqual(viewport.maxY, add.minY)
-        XCTAssertLessThanOrEqual(add.maxY, footer.minY + 1)
-        for connection in model.saved.connections {
-            let row = try XCTUnwrap(host.frames.values["server-\(connection.id.uuidString)"])
-            XCTAssertEqual(row.height, 36, accuracy: 0.5)
-            XCTAssertGreaterThanOrEqual(row.minX, sidebar.minX)
-            XCTAssertLessThanOrEqual(row.maxX, sidebar.maxX)
-            XCTAssertEqual(row.width, 176, accuracy: 0.5,
-                           "Long Chinese/English labels must truncate rather than widen a server row")
-        }
+        XCTAssertLessThanOrEqual(source.maxY, viewport.minY)
+        XCTAssertLessThanOrEqual(viewport.maxY, footer.minY + 1)
+        XCTAssertEqual(source.width, 176, accuracy: 0.5)
+        XCTAssertEqual(source.height, 36, accuracy: 0.5)
+        XCTAssertEqual(host.frames.values.keys.filter { $0.hasPrefix("server-") && $0 != "server-scroll" }.count, 1)
+        XCTAssertNil(host.frames.values["add-server"], "Connected users add a server from its menu")
 
         for library in model.libraries {
             let row = try XCTUnwrap(host.frames.values["library-\(library.id)"])
@@ -115,7 +113,7 @@ final class SeatSidebarTests: XCTestCase {
         try await settle(host.controller.view)
         let visibleLibrary = try XCTUnwrap(host.frames.values["library-\(lastLibrary.id)"])
         XCTAssertGreaterThanOrEqual(visibleLibrary.intersection(viewport).height, 35,
-                                    "The final real library must be reachable before the server section")
+                                    "The final real library must be reachable above the footer")
         try assertMarker("library-selection-\(lastLibrary.id)", inside: "library-\(lastLibrary.id)", in: host)
         XCTAssertNil(host.frames.values["navigation-selection-library"], "The parent must not duplicate its selected child's highlight")
 
@@ -123,12 +121,8 @@ final class SeatSidebarTests: XCTestCase {
         scroll.reflectScrolledClipView(scroll.contentView)
         try await settle(host.controller.view)
         let last = try XCTUnwrap(model.saved.connections.last)
-        let lastRow = try XCTUnwrap(host.frames.values["server-\(last.id.uuidString)"])
-        let scrolledViewport = try XCTUnwrap(host.frames.values["server-scroll"])
-        XCTAssertGreaterThanOrEqual(lastRow.intersection(scrolledViewport).height, 35,
-                                    "The final connection must be fully reachable in the scroll viewport")
-        XCTAssertEqual(host.frames.values["footer"], footer, "Scrolling servers must not move the footer")
-        XCTAssertEqual(host.frames.values["add-server"], add, "Adding a server must stay outside the scrolling list")
+        XCTAssertEqual(host.frames.values["footer"], footer)
+        XCTAssertEqual(host.frames.values["source-header"], source)
         try assertVisibleRow("navigation-servers", in: host)
         try assertVisibleRow("navigation-settings", in: host)
 
@@ -144,7 +138,7 @@ final class SeatSidebarTests: XCTestCase {
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
         try await settle(host.controller.view)
-        for key in ["navigation-home", "navigation-continuing", "navigation-recent", "navigation-movies", "navigation-series", "navigation-other", "navigation-library"] {
+        for key in ["navigation-home", "navigation-continuing", "navigation-favorites", "navigation-recent", "navigation-movies", "navigation-series", "navigation-other"] {
             let row = try XCTUnwrap(host.frames.values[key])
             XCTAssertGreaterThanOrEqual(row.intersection(viewport).height, 35,
                                         "Scrolling back must make every top-level navigation entry reachable")
@@ -157,15 +151,42 @@ final class SeatSidebarTests: XCTestCase {
         let host = makeHost(SeatSidebar(model: model), size: NSSize(width: 192, height: 650))
         defer { host.close() }
         try await settle(host.controller.view)
-        for key in ["navigation-home", "navigation-continuing", "navigation-recent", "navigation-movies", "navigation-series", "navigation-other", "navigation-library", "add-server", "navigation-servers", "navigation-settings"] {
+        for key in ["navigation-home", "add-server", "navigation-servers", "navigation-settings"] {
             try assertVisibleRow(key, in: host)
         }
-        XCTAssertFalse(host.frames.values.keys.contains { $0.hasPrefix("server-") && $0 != "server-scroll" })
-        let source = try XCTUnwrap(host.frames.values["source-header"])
+        for key in ["source-header", "types-header", "libraries-header", "navigation-favorites"] {
+            XCTAssertNil(host.frames.values[key], "No stale content destinations before a connection exists")
+        }
         let add = try XCTUnwrap(host.frames.values["add-server"])
-        XCTAssertLessThan(add.minY - source.maxY, 20,
-                          "An empty source list should not leave a tall vacant panel before Add Server")
+        XCTAssertEqual(add.minY, SeatSidebarMetrics.titlebarHeight, accuracy: 0.5)
         try savePreview(host.controller.view, name: "sidebar-empty")
+    }
+
+    @MainActor
+    func testCollapsedNavigationSharesEveryDestinationAndKeepsSetupReachable() async throws {
+        XCTAssertEqual(SeatNavigationEntry.common.map(\.destination.title), ["首页", "继续观看", "我的收藏", "最近添加"])
+        XCTAssertEqual(SeatNavigationEntry.types.map(\.destination.title), ["全部电影", "全部剧集", "其他视频"])
+        for (width, servers, libraries) in [(CGFloat(930), 0, 0), (930, 1, 0), (760, 2, 3), (680, 2, 3)] {
+            let model = fixture(connectionCount: servers, libraryCount: libraries, longNames: true)
+            let userCollapsed = width == 930
+            model.saved.applicationPreferences.sidebarCollapsed = userCollapsed
+            let host = makeHost(SeatRootView(model: model), size: NSSize(width: width, height: 650))
+            defer { host.close() }
+            try await settle(host.controller.view)
+            let frames = host.frames.values
+            let go = try XCTUnwrap(frames["toolbar-go"])
+            let refresh = try XCTUnwrap(frames["toolbar-refresh"])
+            XCTAssertEqual(try XCTUnwrap(frames["sidebar-pane"]).width, 0, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(go.maxX, refresh.minX)
+            XCTAssertEqual(frames["toolbar-source"] != nil, servers > 0 && width >= 720)
+            XCTAssertEqual(frames["toolbar-library"] != nil, servers > 0)
+            XCTAssertEqual(model.applicationPreferences.sidebarCollapsed, userCollapsed)
+            if let picker = frames["toolbar-library"] {
+                XCTAssertGreaterThanOrEqual(picker.minX, go.maxX)
+                XCTAssertLessThanOrEqual(picker.maxX, refresh.minX)
+                XCTAssertGreaterThan(picker.width, 70)
+            }
+        }
     }
 
     @MainActor
@@ -185,13 +206,14 @@ final class SeatSidebarTests: XCTestCase {
         try await settle(host.controller.view)
         XCTAssertNil(host.frames.values["library-library-1"])
         XCTAssertNotNil(host.frames.values["navigation-home"])
-        disclosure.toggle(.servers)
+        disclosure.toggle(.types)
         try await settle(host.controller.view)
-        XCTAssertNil(host.frames.values["server-\(selectedServer.uuidString)"])
-        disclosure.toggle(.media)
+        XCTAssertNil(host.frames.values["navigation-movies"])
+        XCTAssertNotNil(host.frames.values["navigation-favorites"])
+        disclosure.toggle(.common)
         try await settle(host.controller.view)
         XCTAssertNil(host.frames.values["navigation-home"])
-        for row in ["media-header", "libraries-header", "source-header", "add-server", "navigation-settings"] {
+        for row in ["media-header", "types-header", "libraries-header", "source-header", "navigation-settings"] {
             try assertVisibleRow(row, in: host)
         }
 
@@ -199,7 +221,7 @@ final class SeatSidebarTests: XCTestCase {
         try await settle(host.controller.view)
         try assertMarker("library-selection-library-1", inside: "library-library-1", in: host)
         XCTAssertNil(host.frames.values["navigation-home"])
-        disclosure.toggle(.servers)
+        disclosure.toggle(.types)
         try await settle(host.controller.view)
         try assertContextMarker("selected-indicator-\(selectedServer.uuidString)",
                                 inside: "server-\(selectedServer.uuidString)", in: host)
@@ -228,21 +250,27 @@ final class SeatSidebarTests: XCTestCase {
         XCTAssertNil(host.frames.values["navigation-selection-home"])
         XCTAssertNil(host.frames.values["selected-indicator-\(first.id.uuidString)"])
 
-        for route in ["continuing", "recent", "movies", "series", "other", "servers"] {
+        for route in ["continuing", "favorites", "recent", "movies", "series", "other", "servers"] {
             model.page = route
             try await settle(host.controller.view)
             try assertMarker("navigation-selection-\(route)", inside: "navigation-\(route)", in: host)
             XCTAssertNil(host.frames.values["library-selection-library-0"])
             XCTAssertNil(host.frames.values["navigation-selection-library"])
-            for other in ["home", "continuing", "recent", "movies", "series", "other", "servers"] where other != route {
+            for other in ["home", "continuing", "favorites", "recent", "movies", "series", "other", "servers"] where other != route {
                 XCTAssertNil(host.frames.values["navigation-selection-\(other)"])
             }
         }
 
+        model.page = "libraryRecent"
+        try await settle(host.controller.view)
+        try assertMarker("library-selection-library-0", inside: "library-library-0", in: host)
+        XCTAssertNil(host.frames.values["navigation-selection-recent"])
         model.libraries = []
+        model.saved.connections[1].libraryIDs = []
         model.page = "library"
         try await settle(host.controller.view)
-        try assertMarker("navigation-selection-library", inside: "navigation-library", in: host)
+        try assertVisibleRow("choose-libraries", in: host)
+        XCTAssertNil(host.frames.values["navigation-library"])
         XCTAssertNil(host.frames.values["navigation-selection-servers"])
     }
 
@@ -264,7 +292,7 @@ final class SeatSidebarTests: XCTestCase {
         XCTAssertFalse(destinations.contains { $0.isSelected(page: "recent", libraryID: model.selectedLibraryID) })
 
         model.page = "library"
-        let host = makeHost(SeatSidebar(model: model), size: NSSize(width: 192, height: 650))
+        let host = makeHost(SeatSidebar(model: model), size: NSSize(width: 192, height: 820))
         defer { host.close() }
         try await settle(host.controller.view)
         for destination in destinations { try assertVisibleRow("library-\(destination.id)", in: host) }
@@ -299,7 +327,7 @@ final class SeatSidebarTests: XCTestCase {
                 try await settle(host.controller.view)
                 let bitmap = try render(host.controller.view)
                 samples.append(try pixel(bitmap, at: CGPoint(x: 4, y: 325), viewSize: host.controller.view.bounds.size))
-                let row = try XCTUnwrap(host.frames.values["navigation-library"])
+                let row = try XCTUnwrap(host.frames.values["navigation-favorites"])
                 let textRegion = CGRect(x: row.minX + 34, y: row.minY, width: 100, height: row.height)
                 XCTAssertGreaterThan(try contrastRatio(bitmap, in: textRegion, viewSize: host.controller.view.bounds.size), 4.5,
                                      "\(name) must keep inactive navigation text readable")
@@ -412,7 +440,7 @@ final class SeatSidebarTests: XCTestCase {
                     }
                     XCTAssertGreaterThan(try rowHighlight(home), try rowHighlight(server) + 0.012,
                                          "\(name) must distinguish the destination from the NAS against each row's local backdrop")
-                    for key in ["navigation-home", "navigation-library", "source-header",
+                    for key in ["navigation-home", "navigation-favorites", "types-header",
                                 "server-\(model.saved.connections[0].id.uuidString)"] {
                         let row = try XCTUnwrap(host.frames.values[key])
                         let inset: CGFloat = 39

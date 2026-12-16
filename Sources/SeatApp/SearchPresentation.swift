@@ -8,9 +8,9 @@ enum SearchPresentation {
     }
 
     static func results(_ items: [MediaItem], query: String, offset: Int) -> [MediaItem] {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !term.isEmpty {
-            return items.filter { $0.name.localizedStandardContains(term) || $0.seriesName?.localizedStandardContains(term) == true }
+        let terms = LibrarySearchTerms(query)
+        if !terms.isEmpty {
+            return items.filter { terms.matches($0.name) || $0.seriesName.map(terms.matches) == true }
         }
         guard !items.isEmpty else { return [] }
         let start = max(0, offset) % items.count

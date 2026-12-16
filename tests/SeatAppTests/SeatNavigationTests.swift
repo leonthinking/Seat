@@ -77,6 +77,102 @@ final class SeatNavigationTests: XCTestCase {
         XCTAssertEqual(model.query, "Library filter")
     }
 
+    func testLibraryListSearchKeepsWordMatchingFiltersAndOriginalDraft() throws {
+        let fixture = fixture()
+        let model = fixture.model
+        model.navigate(to: "library")
+        model.items = try [
+            item("kept", name: "Blue Planet East"),
+            item("duplicate", name: "Blue Planet East", favorite: false),
+            item("wrong-year", name: "Blue Planet East", year: 2023),
+            item("other", name: "Another East")
+        ]
+        model.query = "EAST blue"
+        model.filterYear = 2026
+        model.filterGenre = "Drama"
+        model.watchFilter = .unwatched
+        model.favoritesOnly = true
+        model.sortOrder = .nameDescending
+        XCTAssertEqual(model.displayedItems.map(\.id), ["kept"])
+        let navigation = SeatNavigation()
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        XCTAssertEqual(model.page, "searchList")
+        XCTAssertEqual(model.searchSource, .library)
+        XCTAssertEqual(model.searchResults(), model.displayedItems)
+        model.navigate(to: "searchLibrary")
+        XCTAssertEqual(model.searchResults().map(\.id), ["kept", "duplicate", "wrong-year"])
+        model.navigateBack()
+        XCTAssertEqual(model.searchResults(), model.displayedItems)
+        model.editSearchDraft("blue planet")
+        XCTAssertTrue(model.submitSearchDraft())
+        XCTAssertEqual(model.searchResults().map(\.id), ["kept"])
+        model.editSearchDraft("another")
+        model.navigate(to: "searchLibrary")
+        XCTAssertEqual(model.searchResults().map(\.id), ["kept", "duplicate", "wrong-year"])
+        model.navigateBack()
+        XCTAssertEqual(model.searchSource, .library)
+        XCTAssertEqual(model.searchDraft, "another")
+        XCTAssertEqual(model.searchTerm, "blue planet")
+        XCTAssertTrue(model.submitSearchDraft())
+        XCTAssertEqual(model.searchResults().map(\.id), ["other"])
+        model.items.append(try item("late", name: "Another West"))
+        XCTAssertEqual(model.searchResults().map(\.id), ["late", "other"])
+        model.editSearchDraft("")
+        XCTAssertEqual(model.searchResults().map(\.id), ["kept", "late", "other"])
+        model.cancelSearch()
+        XCTAssertEqual(model.page, "library")
+        XCTAssertNil(model.searchSource)
+        XCTAssertEqual(model.query, "EAST blue")
+        XCTAssertEqual(model.displayedItems.map(\.id), ["kept"])
+        XCTAssertEqual(fixture.credentials.readCount, 0)
+    }
+
+    func testLibraryRecentUsesDatedCatalogAndRestoresFilteredLibrary() throws {
+        let fixture = fixture()
+        let model = fixture.model
+        model.items = try (1...28).map { day in
+            try item("film-\(day)", date: String(format: "2026-11-%02dT12:00:00Z", day))
+        }
+        model.items.append(try item("undated"))
+        let homeRail = HomeLibraryContent.recentlyAdded(from: model.items)
+        model.navigate(to: "library")
+        model.query = "unmatched"
+        model.filterYear = 1980
+        model.sortOrder = .nameDescending
+        model.navigate(to: "home")
+        model.openLibraryRecent()
+        XCTAssertEqual(model.page, "libraryRecent")
+        XCTAssertEqual(model.saved.browsingLocations.first?.page, "libraryRecent")
+        let recent = model.browseItems(for: .libraryRecent)
+        XCTAssertEqual(recent.count, 28)
+        XCTAssertEqual(Array(recent.prefix(12)), homeRail)
+        XCTAssertEqual(recent.last?.id, "film-1")
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        XCTAssertEqual(model.searchSource, .libraryRecent)
+        XCTAssertEqual(model.searchResults(), recent)
+        model.searchTerm = "合成"
+        XCTAssertEqual(model.searchResults(), recent)
+        model.items.append(try item("latest", date: "2026-12-01T12:00:00Z"))
+        XCTAssertEqual(model.searchResults().first?.id, "latest")
+        model.cancelSearch()
+        XCTAssertEqual(model.page, "libraryRecent")
+        model.navigateBack()
+        XCTAssertEqual(model.page, "home")
+        model.navigateBack()
+        XCTAssertEqual(model.page, "library")
+        XCTAssertEqual(model.query, "unmatched")
+        XCTAssertEqual(model.filterYear, 1980)
+        XCTAssertEqual(model.sortOrder, .nameDescending)
+        XCTAssertTrue(model.displayedItems.isEmpty)
+        XCTAssertEqual(fixture.credentials.readCount, 0)
+        model.openLibraryRecent()
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        model.libraries = [MediaLibrary(id: "other", name: "其他")]
+        XCTAssertTrue(model.searchResults().isEmpty)
+        XCTAssertTrue(model.browseItems(for: .libraryRecent).isEmpty)
+        XCTAssertFalse(model.canNavigateBack)
+    }
+
     func testSearchDraftSurvivesHistoryWithoutReplacingSubmittedQuery() throws {
         let model = fixture().model
         let navigation = SeatNavigation()
@@ -260,9 +356,11 @@ final class SeatNavigationTests: XCTestCase {
         return (model, credentials)
     }
 
-    private func item(_ id: String, name: String = "合成影片", year: Int = 2026) throws -> MediaItem {
-        let object: [String: Any] = ["Id": id, "Name": name, "Type": "Movie", "ProductionYear": year,
-            "Genres": ["Drama"], "UserData": ["Played": false, "IsFavorite": true, "PlaybackPositionTicks": 0]]
+    private func item(_ id: String, name: String = "合成影片", year: Int = 2026,
+                      favorite: Bool = true, date: String? = nil) throws -> MediaItem {
+        var object: [String: Any] = ["Id": id, "Name": name, "Type": "Movie", "ProductionYear": year,
+            "Genres": ["Drama"], "UserData": ["Played": false, "IsFavorite": favorite, "PlaybackPositionTicks": 0]]
+        if let date { object["DateCreated"] = date }
         return try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: object))
     }
 }

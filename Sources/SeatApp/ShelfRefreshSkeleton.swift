@@ -139,7 +139,6 @@ struct ShelfRefreshSkeleton: View {
             switch layout {
             case .hero:
                 Rectangle().fill(Self.backdrop)
-                    .aspectRatio(16 / 9, contentMode: .fit).frame(minHeight: 440, maxHeight: 780)
                     .shelfRefreshRegion(cornerRadius: 0, isBackdrop: true)
                     .overlay(alignment: .bottomLeading) {
                         GeometryReader { geometry in
@@ -159,9 +158,16 @@ struct ShelfRefreshSkeleton: View {
             case .posterRail:
                 rail(continuing: false)
             case .libraryTiles(let count):
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
-                    ForEach(0..<max(0, count), id: \.self) { _ in
-                        shape(12).frame(height: 56)
+                if count == 1 {
+                    // The single library opens from a full-width action, not a grid tile.
+                    Label("打开当前片库", systemImage: "arrow.right")
+                        .padding(12).hidden().frame(maxWidth: .infinity)
+                        .overlay { shape(12) }
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
+                        ForEach(0..<max(0, count), id: \.self) { _ in
+                            shape(12).frame(height: 56)
+                        }
                     }
                 }
             case .grid(let continuing):
@@ -183,7 +189,7 @@ struct ShelfRefreshSkeleton: View {
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: continuing ? 16 : 18) {
                 ForEach(0..<12, id: \.self) { _ in
-                    card(continuing: continuing).frame(width: continuing ? 254 : posterSize.homeWidth)
+                    card(continuing: continuing).frame(width: continuing ? HomeHeroCarousel.continuingCardWidth : posterSize.homeWidth)
                 }
             }
             .padding(.bottom, continuing ? 4 : 6)
@@ -198,8 +204,8 @@ struct ShelfRefreshSkeleton: View {
                 shape(0).aspectRatio(16 / 9, contentMode: .fit)
                 Color.clear.frame(height: 2)
                 VStack(alignment: .leading, spacing: 6) {
-                    bar(width: 100, height: 16)
-                    bar(width: 68, height: 13)
+                    DetailPlaceholderLine(width: 100, font: .system(size: 13, weight: .medium))
+                    DetailPlaceholderLine(width: 68, font: .system(size: 11))
                 }
                 .padding(14)
             }
@@ -207,8 +213,8 @@ struct ShelfRefreshSkeleton: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 shape(9).aspectRatio(2 / 2.85, contentMode: .fit)
-                bar(width: 92, height: 14)
-                bar(width: 48, height: 12)
+                DetailPlaceholderLine(width: 92, font: .system(size: 12, weight: .medium))
+                DetailPlaceholderLine(width: 48, font: .system(size: 10))
             }
         }
     }

@@ -21,6 +21,7 @@ struct BrowseVisit {
     let page: String
     let libraryID: String
     let libraryQuery: LibraryQuery
+    let searchSource: BrowseDestination?
     let searchTerm: String
     let searchDraft: String
     let detail: DetailLocation?
