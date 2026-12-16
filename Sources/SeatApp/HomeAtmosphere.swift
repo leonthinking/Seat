@@ -69,13 +69,10 @@ struct HomeArtworkSnapshot: Equatable {
         // displayed. Identify the picture by the bounded thumbnail we sampled.
         let imageID = ImageID(scope: scope, itemID: itemID, size: backdrop.size, pixels: SHA256.hash(data: pixels as Data))
         let appearance = DetailArtworkAppearance.heroField(from: blurredBackground)
-        let samples = appearance.colorField.flatMap { ArtworkColorSamples(image: $0, maximumDimension: 12) }
-        let sidebar = appearance.colorField.map {
-            HomeSidebarField(image: $0, tone: appearance.tone, samples: samples)
-        }
+        let sidebar = HomeSidebarField.make(from: appearance)
         return Self(imageID: imageID, accessRevision: accessRevision, requestKey: requestKey,
                     image: backdrop, blurredBackground: blurredBackground,
-                    homeAppearance: appearance, headingColor: samples?.headingColor ?? HomeShelfArtwork.neutralColor,
+                    homeAppearance: appearance, headingColor: sidebar?.samples?.headingColor ?? HomeShelfArtwork.neutralColor,
                     sidebarField: sidebar)
     }
 
@@ -187,6 +184,11 @@ struct HomeSidebarField: Equatable {
     let image: NSImage
     let tone: DetailArtworkTone
     let samples: ArtworkColorSamples?
+
+    static func make(from appearance: DetailArtworkAppearance) -> Self? {
+        guard let image = appearance.colorField else { return nil }
+        return Self(image: image, tone: appearance.tone, samples: ArtworkColorSamples(image: image, maximumDimension: 12))
+    }
 
     func sample(in viewport: HomeSidebarViewport) -> SeatChromeRGB {
         let size = viewport.scaledSize(for: image.size)

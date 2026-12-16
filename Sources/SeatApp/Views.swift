@@ -121,25 +121,26 @@ struct SeatRootView: View {
     private var windowPalette: WindowArtworkPalette? {
         !reduceTransparency && contrast != .increased ? model.windowPalette : nil
     }
-    private var recommendationField: HomeSidebarField? {
-        guard let palette = windowPalette, palette.source == .recommendation else { return nil }
-        return palette.recommendationField
-    }
     private var followsHomeArtwork: Bool {
         homeAtmosphereIsVisible && !model.isToolbarRefreshing && !reduceMotion &&
             !reduceTransparency && contrast != .increased && model.canBrowseCurrentMedia
     }
     private var sidebarTone: DetailArtworkTone {
-        if followsHomeArtwork, let movingSidebarTone { return movingSidebarTone }
-        return recommendationField?.tone ?? .neutral
+        let field = windowPalette?.sidebarField
+        if !reduceMotion, field != nil || followsHomeArtwork, let movingSidebarTone { return movingSidebarTone }
+        return field?.tone ?? .neutral
     }
 
     @ViewBuilder
     private func sidebarWash(_ artwork: HomeShelfArtwork, retained: HomeSidebarField?,
                              viewport: HomeSidebarViewport) -> some View {
-        if followsHomeArtwork, artwork.sidebarVisible {
-            let request = HomeSidebarRequest(retained: retained, incoming: validHomeArtwork(artwork.incoming)?.sidebarField,
-                                             moving: artwork.movesSidebar, selectionID: artwork.sidebarSelection)
+        // Keep this blend mounted when a recommendation becomes a detail.
+        // Only a visible carousel may preview an uncommitted selection.
+        let followsSlide = followsHomeArtwork && artwork.sidebarVisible
+        if !reduceMotion && (retained != nil || followsSlide) {
+            let request = HomeSidebarRequest(retained: retained,
+                incoming: followsSlide ? validHomeArtwork(artwork.incoming)?.sidebarField : nil,
+                moving: followsSlide && artwork.movesSidebar, selectionID: followsSlide ? artwork.sidebarSelection : nil)
             HomeSidebarWash(request: request, viewport: viewport,
                             detailBackground: windowPalette?.source == .detail ? windowPalette?.field : nil,
                             inkChanged: { movingSidebarTone = $0 })
@@ -342,7 +343,7 @@ struct SeatRootView: View {
     }
 
     var body: some View {
-        let retained = recommendationField
+        let retained = windowPalette?.sidebarField
         navigationContent
         .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
             if !homeAtmosphereIsVisible || model.isToolbarRefreshing || reduceTransparency || contrast == .increased {
@@ -472,14 +473,14 @@ struct SeatRootView: View {
             bounds: presentationBounds, reduceMotion: reduceMotion, restoreFocus: keyboardOrigin)
         let motion = detailPresentation.motion
         guard motion.stationary else {
-            withAnimation(motion.animation) { model.showDetail(item) }
+            withAnimation(motion.animation) { model.showDetail(item, fromHero: detailPresentation.openedFromHero) }
             return
         }
         // Layout can delay the first frame. Keep the underlying picture
         // opaque until the last rendered frame, not just the nominal duration.
         heroEntrance = token
         withAnimation(motion.animation, completionCriteria: .removed) {
-            model.showDetail(item)
+            model.showDetail(item, fromHero: true)
         } completion: {
             guard heroEntrance == token else { return }
             heroEntrance = nil
@@ -823,7 +824,7 @@ struct SeatRootView: View {
     }
 
     private var detailHeroPreview: HomeArtworkSnapshot? {
-        guard model.page == "home", detailPresentation.openedFromHero,
+        guard model.page == "home", model.detailFromHero,
               let item = model.detail, let preview = validHomeArtwork(homeArtwork),
               preview.itemID == item.id, let source = preview.original?.source,
               item.artworkSources(for: .detailBackdrop).contains(source) else { return nil }

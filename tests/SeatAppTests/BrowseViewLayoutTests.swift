@@ -853,21 +853,38 @@ final class BrowseViewLayoutTests: XCTestCase {
 
     @MainActor
     func testRecommendationPressKeepsSharpArtworkThroughDelayedDetailAndUpgrade() async throws {
+        for scenario in [Handoff.upgrade, .unavailable, .removed, .forbidden] {
+            try await checkRecommendationHandoff(scenario)
+        }
+    }
+
+    @MainActor
+    func testRecommendationPressPreservesBrightSidebarThroughDetailAndReturn() async throws {
+        try await checkRecommendationHandoff(.brightSidebar)
+    }
+
+    @MainActor
+    func testRecommendationPressKeepsUpgradedBackdropOverFallbackThumb() async throws {
+        try await checkRecommendationHandoff(.upgradeFromThumb)
+    }
+
+    @MainActor
+    func testRecommendationPressClearsSidebarWhenOnlySourceIsRevoked() async throws {
+        for scenario in [Handoff.removed, .forbidden] {
+            try await checkRecommendationHandoff(scenario, hasPoster: false)
+        }
+    }
+
+    private enum Handoff: String { case upgrade, upgradeFromThumb, brightSidebar, unavailable, removed, forbidden }
+
+    @MainActor
+    private func checkRecommendationHandoff(_ scenario: Handoff, hasPoster: Bool = true) async throws {
         let app = NSApplication.shared
         let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
         let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
         app.accessibilitySetValue(true, forAttribute: enhanced)
         defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
 
-        for scenario in [Handoff.upgrade, .unavailable, .removed, .forbidden] {
-            try await checkRecommendationHandoff(scenario)
-        }
-    }
-
-    private enum Handoff: String { case upgrade, unavailable, removed, forbidden }
-
-    @MainActor
-    private func checkRecommendationHandoff(_ scenario: Handoff) async throws {
         let fixture = makeAPIFixture()
         defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
         let model = fixture.model
@@ -877,33 +894,40 @@ final class BrowseViewLayoutTests: XCTestCase {
         let id = scenario.rawValue
         // The removed case retains an unused fallback but withdraws the actual
         // image. Matching the item or any overlapping candidate is unsafe.
-        var movie = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: true)
-        if scenario == .removed || scenario == .unavailable {
-            movie["ImageTags"] = ["Primary": "poster", "Thumb": "unused"]
+        var movie = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: hasPoster)
+        if hasPoster && [.removed, .unavailable, .upgradeFromThumb].contains(scenario) {
+            movie["ImageTags"] = ["Primary": "poster", "Thumb": "thumb"]
         }
         var full = movie
         if scenario == .removed { full.removeValue(forKey: "BackdropImageTags") }
-        // A thin red line on blue disappears in the blurred field and loses
+        // A thin red line on blue or cyan disappears in the blurred field and loses
         // contrast in the 160px palette thumbnail. Only the hero preserves it.
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 360,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        NSColor.blue.setFill()
+        let bright = scenario == .brightSidebar
+        (bright ? NSColor.cyan : NSColor.blue).setFill()
         NSRect(x: 0, y: 0, width: 640, height: 360).fill()
         NSColor.red.setFill()
         NSRect(x: 318, y: 220, width: 4, height: 100).fill()
         NSGraphicsContext.restoreGraphicsState()
+        // An unconfigured 1600px Backdrop returns 404 and selects the Thumb.
+        // The independently supplied 2560px response then upgrades it.
         fixture.server.configureArtwork(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
-                                        itemID: id, delay: 0)
-        fixture.server.configureArtwork(try solidArtwork(.white), itemID: id, delay: 0, type: .primary)
+                                        itemID: id, delay: 0, type: scenario == .upgradeFromThumb ? .thumb : .backdrop)
+        if hasPoster {
+            fixture.server.configureArtwork(try solidArtwork(.white), itemID: id, delay: 0, type: .primary)
+        }
         if scenario == .unavailable {
             // A cold detail could use this Thumb, but it is a different image
             // and should not displace a matching higher priority Backdrop.
             fixture.server.configureArtwork(try solidArtwork(.green), itemID: id, delay: 0, type: .thumb)
         }
-        let highResolution = try solidArtwork(.green)
+        // The cyan upgrade removes only the marker. Keep the leading edge
+        // identical so a navigation scrim cannot masquerade as a colour change.
+        let highResolution = try solidArtwork(bright ? .cyan : .green)
         let delivered = scenario == .removed ? nil : expectation(description: "2560 response delivered")
         let metadata = DispatchQueue(label: "detail.readback"), image = DispatchQueue(label: "detail.upgrade")
         metadata.suspend(); image.suspend()
@@ -925,7 +949,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                     switch scenario {
                     case .unavailable: reply.status = 404
                     case .forbidden: reply.status = 403
-                    case .upgrade, .removed: reply.status = 200
+                    case .upgrade, .upgradeFromThumb, .brightSidebar, .removed: reply.status = 200
                     }
                     reply.imageData = reply.status == 200 ? highResolution : nil
                     reply.didComplete = { delivered?.fulfill() }
@@ -935,10 +959,13 @@ final class BrowseViewLayoutTests: XCTestCase {
         }
         let presentation = DetailPresentation()
         var artwork: HomeArtworkSnapshot?
-        let host = makeHost(model: model, size: NSSize(width: 1220, height: 820), detailPresentation: presentation,
-                            artworkReport: { artwork = $0 }, animateCarousel: true)
+        var frames: [String: CGRect] = [:]
+        let size = NSSize(width: 1220, height: 820)
+        let host = makeHost(model: model, size: size, detailPresentation: presentation,
+                            artworkReport: { artwork = $0 }, sidebarReport: { frames = $0 }, animateCarousel: true)
         defer { host.window.contentViewController = nil; host.window.close() }
         let view = host.controller.view
+        host.window.setContentSize(size)
         host.window.orderFront(nil)
         model.refresh()
         try await waitUntil("The banner must be visible before pressing it") { artwork?.itemID == id }
@@ -950,12 +977,35 @@ final class BrowseViewLayoutTests: XCTestCase {
             let color = try sampleBackgroundColor(view, x: x, yFraction: 0.18)
             return color.redComponent - color.greenComponent
         }
-        func press() throws {
-            let cover = try XCTUnwrap(nodes(in: view).first { name($0) == "查看推荐 色彩验收 详情" })
-            XCTAssertTrue((cover as AnyObject).accessibilityPerformPress?() == true)
+        func press(_ title: String) throws {
+            let control = try XCTUnwrap(nodes(in: view).first { name($0) == title }, title)
+            XCTAssertTrue((control as AnyObject).accessibilityPerformPress?() == true)
+        }
+        var sidebarBaseline: [CGFloat: NSColor] = [:]
+        func checkSidebar(_ stage: String) throws {
+            guard bright else { return }
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            for y: CGFloat in [0.02, 0.45, 0.9] {
+                let tint = try renderedColor(bitmap, at: CGPoint(x: 4, y: y * view.bounds.height), viewSize: view.bounds.size)
+                if let initial = sidebarBaseline[y] {
+                    assertSameColor(tint, initial, "Bright cyan sidebar at \(stage), height \(y)")
+                } else {
+                    // A display profile can shift pure cyan by a few RGB steps.
+                    // Compare each later frame to this window's initial draw.
+                    XCTAssertLessThan(tint.redComponent, 0.02)
+                    XCTAssertGreaterThan(min(tint.greenComponent, tint.blueComponent), 0.98)
+                    sidebarBaseline[y] = tint
+                }
+            }
+            let row = try XCTUnwrap(frames["navigation-continuing"])
+            let label = CGRect(x: row.minX + 40, y: row.midY - 9, width: 44, height: 18)
+            XCTAssertGreaterThan(try renderedContrast(bitmap, in: label, viewSize: view.bounds.size, darkGlyphs: true),
+                                 4.5, "Sidebar needs dark, legible labels at \(stage)")
         }
         XCTAssertGreaterThan(try marker(), 0.90, "Sharp source marker on home")
-        try press()
+        try checkSidebar("home")
+        try press("查看推荐 色彩验收 详情")
         try await waitUntil("Detail loads independently of both delayed responses") {
             model.detail?.id == id && fixture.server.artworkRequestCount(.backdrop, itemID: id) == 2
         }
@@ -965,11 +1015,13 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertGreaterThan(try marker(), 0.80, "First layout after pressing the banner")
         try await Task.sleep(for: .milliseconds(70))
         XCTAssertGreaterThan(try marker(), 0.80, "The two layers must not fade out together")
+        try checkSidebar("entering")
         try await waitUntil("The transition must finish even before metadata") { !presentation.isTransitioning }
         try await settle(view)
         XCTAssertEqual(model.windowPalette?.source, .detail)
         XCTAssertEqual(model.windowPalette?.itemID, id)
         XCTAssertGreaterThan(try marker(), 0.90, "Neither the poster nor a blurred palette may replace the image")
+        try checkSidebar("detail before metadata")
         metadata.resume(); waitingForMetadata = false
         try await waitUntil("Only the high resolution image is still pending") { !model.detailLoading }
         try await settle(view)
@@ -979,23 +1031,61 @@ final class BrowseViewLayoutTests: XCTestCase {
         } else {
             XCTAssertGreaterThan(try marker(), 0.90, "Metadata readback must preserve the image")
         }
+        try checkSidebar("detail waiting for the upgrade")
         image.resume(); waitingForImage = false
         if let delivered { await fulfillment(of: [delivered], timeout: 5) }
         try await settleNavigationChange(view)
         switch scenario {
-        case .upgrade:
+        case .upgrade, .upgradeFromThumb, .brightSidebar:
+            if scenario == .upgradeFromThumb {
+                XCTAssertEqual(fixture.server.artworkRequestCount(.thumb, itemID: id), 1)
+            }
             XCTAssertLessThan(try marker(), -0.90, "The 2560 response must replace the original")
-            let back = try XCTUnwrap(nodes(in: view).first { name($0) == "后退" })
-            XCTAssertTrue((back as AnyObject).accessibilityPerformPress?() == true)
+            try await Task.sleep(for: .seconds(SeatMotion.posterDuration))
+            try checkSidebar("settled high resolution")
+            if !bright {
+                let tint = try sampleBackgroundColor(view)
+                XCTAssertGreaterThan(tint.greenComponent - tint.blueComponent, 0.80,
+                                     "The replacement green field must supersede the blue preview")
+            }
+            try press("后退")
             try await waitUntil("Back returns to the same recommendation") { model.detail == nil && artwork?.itemID == id }
             XCTAssertEqual(presentation.motion.scale, 1)
             XCTAssertEqual(presentation.motion.offset, .zero)
             try await settleNavigationChange(view)
             XCTAssertGreaterThan(try marker(), 0.90, "The original banner must be restored before reopening")
-            try press()
+            try checkSidebar("back")
+            if bright {
+                try press("前进")
+                try await waitUntil("History restores the recommendation detail") { model.detail?.id == id && !model.detailLoading }
+                try await settleNavigationChange(view)
+                XCTAssertLessThan(try marker(), -0.90)
+                try checkSidebar("forward")
+                try press("后退")
+                try await waitUntil("Return to the banner for a new press") { model.detail == nil && artwork?.itemID == id }
+                try await settleNavigationChange(view)
+            }
+            try press("查看推荐 色彩验收 详情")
+            if !bright {
+                // A temporary blue preview can enqueue a full blue dissolve
+                // before the cached green detail is republished. Both end
+                // states look correct, so sample the sidebar in between.
+                let patch = CGRect(x: 3, y: view.bounds.midY, width: 4, height: 4)
+                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: patch))
+                let deadline = ContinuousClock.now + .seconds(SeatMotion.posterDuration + 0.3)
+                var minimumGreen: CGFloat = 1
+                repeat {
+                    view.cacheDisplay(in: patch, to: bitmap)
+                    let tint = try renderedColor(bitmap, at: CGPoint(x: 2, y: 2), viewSize: patch.size)
+                    minimumGreen = min(minimumGreen, tint.greenComponent - tint.blueComponent)
+                    try await Task.sleep(for: .milliseconds(20))
+                } while ContinuousClock.now < deadline
+                XCTAssertGreaterThan(minimumGreen, 0.80, "Reopening must not replay the superseded blue preview")
+            }
             try await waitUntil("Reopen from memory") { model.detail?.id == id && !model.detailLoading }
             try await settleNavigationChange(view)
             XCTAssertLessThan(try marker(), -0.90)
+            try checkSidebar("reopened from cache")
         case .unavailable:
             XCTAssertGreaterThan(try marker(), 0.90, "A failed upgrade must leave the valid original intact")
             XCTAssertEqual(fixture.server.artworkRequestCount(.thumb, itemID: id), 0)
@@ -1009,6 +1099,11 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertLessThan(abs(try marker()), 0.1, "Late high resolution data must not resurrect a removed image")
         case .forbidden:
             XCTAssertLessThan(abs(try marker()), 0.1, "Access denied must revoke the preview instead of leaving it on screen")
+        }
+        if !hasPoster {
+            XCTAssertNil(model.windowPalette?.itemID, "A withdrawn or forbidden image has no valid replacement")
+            let tint = try sampleBackgroundColor(view)
+            XCTAssertLessThan(tint.blueComponent - tint.redComponent, 0.1, "The old blue sidebar must be gone")
         }
         XCTAssertEqual(fixture.server.artworkRequestCount(.backdrop, itemID: id), 2)
         XCTAssertEqual(fixture.server.unexpectedPaths, [])

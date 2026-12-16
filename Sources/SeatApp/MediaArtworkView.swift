@@ -62,6 +62,27 @@ final class PosterCache {
         try? await requestEntry(key: key, sources: sources, client: client, role: role, requestWidth: requestWidth)
     }
 
+    private func cacheKey(_ key: String, connection: ServerConnection, role: MediaArtworkRole,
+                          width: Int, sources: [MediaArtworkSource]) -> NSString {
+        // Keep role, size and identity even if a caller reuses its local key.
+        String(reflecting: [key, connection.id.uuidString, connection.serverID, connection.userID,
+            connection.baseURL.absoluteString, role.rawValue, String(width),
+            String(reflecting: sources.map(\.cacheComponents))]) as NSString
+    }
+
+    // A cached Backdrop can supersede a smaller Thumb, but not vice versa.
+    // Check the same key and priority limit as the pending detail request.
+    func cachedDetailSource(for item: MediaItem, model: ApplicationModel,
+                            through preview: MediaArtworkSource) -> MediaArtworkSource? {
+        let sources = item.artworkSources(for: .detailBackdrop)
+        guard let connection = model.connection, let limit = sources.firstIndex(of: preview) else { return nil }
+        let width = MediaArtworkRole.detailBackdrop.maximumWidth
+        let key = MediaPoster.requestKey(model: model, item: item, role: .detailBackdrop, requestWidth: width)
+        let id = cacheKey(key, connection: connection, role: .detailBackdrop, width: width, sources: sources)
+        guard let entry = cache.object(forKey: id), sources[...limit].contains(entry.source) else { return nil }
+        return entry.source
+    }
+
     // Detail distinguishes an unavailable upgrade from an explicit access
     // denial, which must clear even a previously successful preview.
     func requestEntry(key: String, sources: [MediaArtworkSource], client: MediaServerClient,
@@ -78,11 +99,8 @@ final class PosterCache {
         let connection = client.connection
         let connectionID = connection.id.uuidString
         let generation = connectionGenerations[connectionID]
-        // Keep role, size and identity in the cache even if a caller reuses its local key.
-        let cacheKey = String(reflecting: [key, connectionID, connection.serverID, connection.userID,
-            connection.baseURL.absoluteString, role.rawValue, String(width),
-            String(reflecting: sources.map(\.cacheComponents))]) as NSString
-        if let found = cache.object(forKey: cacheKey), allowed.contains(found.source) { return found }
+        let id = cacheKey(key, connection: connection, role: role, width: width, sources: sources)
+        if let found = cache.object(forKey: id), allowed.contains(found.source) { return found }
         await gate.acquire()
         let entry: Entry?
         do {
@@ -95,7 +113,7 @@ final class PosterCache {
         await gate.release()
         guard !Task.isCancelled, connectionGenerations[connectionID] == generation, let entry else { return nil }
         let cost = Int(entry.image.size.width * entry.image.size.height * 4)
-        cache.setObject(entry, forKey: cacheKey, cost: cost)
+        cache.setObject(entry, forKey: id, cost: cost)
         return entry
     }
 

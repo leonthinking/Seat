@@ -108,9 +108,11 @@ struct WindowArtworkPalette: Equatable {
     let itemID: String
     let field: NSImage
     var source: Source = .detail
-    // A recommendation keeps its legible full-height sidebar field when
-    // the banner is hidden, a search starts, or a detail is still loading.
-    var recommendationField: HomeSidebarField?
+    // A recommendation and the detail opened from it share the full-height
+    // field. Other details keep the window gradient and neutral footer.
+    var sidebarField: HomeSidebarField?
+    var sidebarSource: MediaArtworkSource?
+    var isPreview = false
 
     @MainActor func belongsToOpenDetail(in model: ApplicationModel) -> Bool {
         model.page != "servers" && model.detail?.id == itemID && accessRevision == model.windowArtworkRevision &&
@@ -150,6 +152,7 @@ struct DetailArtworkHost<Content: View>: View {
         let scope: HomeArtworkScope?
         let accessRevision: UUID
         let itemID: String
+        let sidebarField: HomeSidebarField?
         var image: NSImage? { entry?.image }
     }
 
@@ -169,7 +172,7 @@ struct DetailArtworkHost<Content: View>: View {
             appearance.blurredBackground = preview.blurredBackground
             _landscape = State(initialValue: LoadedArtwork(key: preview.requestKey, entry: original,
                 appearance: appearance, scope: preview.scope,
-                accessRevision: preview.accessRevision, itemID: preview.itemID))
+                accessRevision: preview.accessRevision, itemID: preview.itemID, sidebarField: preview.sidebarField))
         }
     }
 
@@ -231,7 +234,10 @@ struct DetailArtworkHost<Content: View>: View {
             .background {
                 if let field = appearance.blurredBackground, let presentationScope, model.detail?.id == item.id {
                     Color.clear.preference(key: DetailWindowPaletteKey.self,
-                        value: .init(scope: presentationScope, accessRevision: accessRevision, itemID: item.id, field: field))
+                        value: .init(scope: presentationScope, accessRevision: accessRevision, itemID: item.id, field: field,
+                                     sidebarField: backdrop?.sidebarField,
+                                     sidebarSource: backdrop?.sidebarField == nil ? nil : backdrop?.entry?.source,
+                                     isPreview: backdrop?.sidebarField != nil && backdrop?.key != landscapeKey))
                 }
             }
             .task(id: posterKey) { await load(.poster, width: 600, key: posterKey) }
@@ -244,8 +250,14 @@ struct DetailArtworkHost<Content: View>: View {
     }
 
     @MainActor private func load(_ role: MediaArtworkRole, width: Int, key: String) async {
-        guard ownsPresentation else { return }
+        guard !Task.isCancelled, ownsPresentation else { return }
         let sources = item.artworkSources(for: role)
+        // Metadata can remove the displayed source while a replacement is
+        // still pending. A nil preference alone means "keep the last colour".
+        if role == .detailBackdrop, let previous = landscape?.entry?.source,
+           !sources.contains(previous), model.detail?.artworkSources(for: role) == sources {
+            model.withdrawBackdropPalette(itemID: item.id, source: previous)
+        }
         // Never trade a visible Backdrop for a lower-priority Thumb just
         // because the larger rendition is unavailable.
         let visible = role == .detailBackdrop ? currentBackdrop(for: key)?.entry?.source : nil
@@ -262,11 +274,16 @@ struct DetailArtworkHost<Content: View>: View {
         guard !Task.isCancelled, ownsPresentation,
               MediaPoster.requestKey(model: model, item: item, role: role, requestWidth: width) == key else { return }
         let appearance: DetailArtworkAppearance = role == .logo ? .neutral : .make(from: entry?.image, cinematic: role == .detailBackdrop)
+        // Sample only when a new backdrop is decoded, never on layout or scroll.
+        let sidebar = role == .detailBackdrop && model.detailFromHero ? HomeSidebarField.make(from: appearance) : nil
         let loaded = LoadedArtwork(key: key, entry: entry, appearance: appearance, scope: presentationScope,
-                                   accessRevision: accessRevision, itemID: item.id)
+                                   accessRevision: accessRevision, itemID: item.id, sidebarField: sidebar)
         switch role {
         case .poster: poster = loaded
         case .detailBackdrop, .landscape:
+            if denied, let visible, model.detail?.artworkSources(for: role) == sources {
+                model.withdrawBackdropPalette(itemID: item.id, source: visible)
+            }
             // A failed upgrade must not discard an already usable image.
             if denied || appearance.hasArtwork || currentBackdrop(for: key)?.appearance.hasArtwork != true {
                 landscape = loaded

@@ -161,11 +161,13 @@ final class ApplicationModel: ObservableObject {
     @Published var detail: MediaItem? {
         didSet {
             if detail?.id != oldValue?.id {
+                detailFromHero = false
                 if detailStartsFromBeginning { detailStartsFromBeginning = false }
                 endToolbarRefresh()
             }
         }
     }
+    private(set) var detailFromHero = false
     // A restart that needs a version choice belongs to this visit alone.
     @Published private(set) var detailStartsFromBeginning = false
     @Published var detailLoading = false
@@ -373,7 +375,7 @@ final class ApplicationModel: ObservableObject {
         supersededPendingBanner = nil
         let palette = WindowArtworkPalette(scope: snapshot.scope, accessRevision: snapshot.accessRevision,
             itemID: snapshot.itemID, field: snapshot.blurredBackground, source: .recommendation,
-            recommendationField: snapshot.sidebarField)
+            sidebarField: snapshot.sidebarField, sidebarSource: snapshot.original?.source)
         guard retainedWindowPalette != palette else { return }
         paletteLibraryIDs = [snapshot.scope.libraryID]
         retainedWindowPalette = palette
@@ -381,6 +383,15 @@ final class ApplicationModel: ObservableObject {
 
     func acceptWindowPalette(_ palette: WindowArtworkPalette) {
         guard palette.source == .detail, palette.belongsToOpenDetail(in: self), retainedWindowPalette != palette else { return }
+        if let source = palette.sidebarSource, let detail {
+            guard detail.artworkSources(for: .detailBackdrop).contains(source) else { return }
+            // Back leaves the last HD colour on screen. On re-entry, skip
+            // the preview only when this exact request can restore that image.
+            if palette.isPreview, let previous = retainedWindowPalette, previous.source == .detail,
+               previous.belongsToOpenDetail(in: self), previous.sidebarField != nil,
+               let prior = previous.sidebarSource,
+               PosterCache.shared.cachedDetailSource(for: detail, model: self, through: source) == prior { return }
+        }
         // A banner that was visible but still loading has no pixel identity to
         // remember. Its late first image must not take the window back from B.
         if let banner = visibleHomeBanner {
@@ -392,6 +403,16 @@ final class ApplicationModel: ObservableObject {
         }
         paletteLibraryIDs = accessibleHistoryLibraries
         retainedWindowPalette = palette
+    }
+
+    func withdrawBackdropPalette(itemID: String, source: MediaArtworkSource) {
+        // An ordinary detail retains its window gradient after losing its
+        // backdrop. Only the recommendation's full-height field is withdrawn.
+        guard detailFromHero, let current = retainedWindowPalette, current.sidebarField != nil,
+              current.belongsToOpenDetail(in: self),
+              current.itemID == itemID, current.sidebarSource == source else { return }
+        paletteLibraryIDs = []
+        retainedWindowPalette = nil
     }
 
     private func invalidateWindowPalette(remainingAccess: Set<String> = []) {
@@ -1047,13 +1068,17 @@ final class ApplicationModel: ObservableObject {
         }
     }
 
-    private var currentBrowseVisit: BrowseVisit {
-        let location = detail.map {
-            DetailLocation(item: $0, seasonID: selectedSeasonID, sequence: displayedSequence ?? detailEpisodeSequence, seriesPresentation: seriesPresentation)
+    private var currentDetailLocation: DetailLocation? {
+        detail.map {
+            DetailLocation(item: $0, seasonID: selectedSeasonID, sequence: displayedSequence ?? detailEpisodeSequence,
+                           seriesPresentation: seriesPresentation, fromHero: detailFromHero)
         }
+    }
+
+    private var currentBrowseVisit: BrowseVisit {
         return BrowseVisit(connection: connection, page: page, libraryID: selectedLibraryID, libraryQuery: currentLibraryQuery,
                            searchSource: searchSource, searchTerm: searchTerm, searchDraft: searchDraft,
-                           detail: location, parents: detailHistory, detailOriginPage: detailOriginPage)
+                           detail: currentDetailLocation, parents: detailHistory, detailOriginPage: detailOriginPage)
     }
 
     private func recordBrowserDeparture() {
@@ -1239,7 +1264,7 @@ final class ApplicationModel: ObservableObject {
         if let location = visit.detail {
             detailOriginPage = visit.detailOriginPage
             detailHistory = visit.parents
-            openDetail(location.item, preferredSeasonID: location.seasonID, episodeContext: location.sequence, presentation: location.seriesPresentation)
+            restoreDetail(location)
         }
     }
 
@@ -1403,24 +1428,24 @@ final class ApplicationModel: ObservableObject {
         let reconciled = try reconcileUserState(full, connection: connection, expectedIntentID: pending.id)
         if reconciled, saved.selectedID == connection.id { userStateError = nil }
     }
-    func showDetail(_ item: MediaItem) {
-        showDetail(item, preflighted: false)
+    func showDetail(_ item: MediaItem, fromHero: Bool = false) {
+        showDetail(item, preflighted: false, fromHero: fromHero)
     }
-    private func showDetail(_ item: MediaItem, preflighted: Bool) {
+    private func showDetail(_ item: MediaItem, preflighted: Bool, fromHero: Bool = false) {
         guard !terminating, canBrowseCurrentMedia else { return }
         if detail?.id != item.id { recordBrowserDeparture() }
         cancelResumeWatching()
         let preserveSeason: String? = detail?.id == item.id ? selectedSeasonID : nil
         let existingContext = displayedSequence ?? detailEpisodeSequence
-        if let current = detail, current.id != item.id {
-            detailHistory.append(.init(item: current, seasonID: selectedSeasonID, sequence: existingContext, seriesPresentation: seriesPresentation))
+        if let current = currentDetailLocation, current.item.id != item.id {
+            detailHistory.append(current)
         } else if detail == nil {
             detailHistory = []
             detailOriginPage = page
         }
         openDetail(item, preferredSeasonID: preserveSeason, episodeContext: existingContext,
                    presentation: detail?.id == item.id ? seriesPresentation : SeriesPresentation(),
-                   preflighted: preflighted)
+                   preflighted: preflighted, fromHero: detail?.id == item.id ? detailFromHero : fromHero)
     }
     var detailBackTitle: String {
         if seriesPresentation.showsAll && seriesPresentation.returnsToPreview { return "返回剧集" }
@@ -1446,22 +1471,27 @@ final class ApplicationModel: ObservableObject {
         defer { applyingBrowserNavigation = false }
         cancelResumeWatching()
         if let previous = detailHistory.popLast() {
-            openDetail(previous.item, preferredSeasonID: previous.seasonID, episodeContext: previous.sequence, presentation: previous.seriesPresentation)
+            restoreDetail(previous)
         } else {
             let origin = detailOriginPage
             dismissDetail()
             page = origin
         }
     }
+    private func restoreDetail(_ location: DetailLocation) {
+        openDetail(location.item, preferredSeasonID: location.seasonID, episodeContext: location.sequence,
+                   presentation: location.seriesPresentation, fromHero: location.fromHero)
+    }
     private func openDetail(_ item: MediaItem, preferredSeasonID: String?, episodeContext: EpisodeSequence?,
-                            presentation: SeriesPresentation = SeriesPresentation(), preflighted: Bool = false) {
+                            presentation: SeriesPresentation = SeriesPresentation(), preflighted: Bool = false,
+                            fromHero: Bool) {
         guard !terminating else { return }
         endToolbarRefresh()
         detailTask?.cancel(); detailTask = nil
         let existingContext = episodeContext
         detailEpisodeSequence = item.type == "Episode" && existingContext?.orderedEpisodes.contains(where: { $0.id == item.id }) == true ? existingContext : nil
         detailMetadataID = preflighted ? nil : item.id
-        detail = item; detailLoading = !preflighted
+        detail = item; detailFromHero = fromHero; detailLoading = !preflighted
         let requestID = UUID(); detailGeneration = requestID
         resetSeries()
         seriesPresentation = presentation
@@ -1568,7 +1598,7 @@ final class ApplicationModel: ObservableObject {
             browseHistory.returnFromDetail(currentBrowseVisit, to: seriesID, on: detailOriginPage)
             let previous = detailHistory[index]
             detailHistory.removeSubrange(index...)
-            openDetail(previous.item, preferredSeasonID: previous.seasonID, episodeContext: previous.sequence, presentation: previous.seriesPresentation)
+            restoreDetail(previous)
             seriesPresentation.showsAll = true
             return
         }

@@ -12,6 +12,8 @@ struct DetailLocation {
     let seasonID: String
     let sequence: EpisodeSequence?
     var seriesPresentation = SeriesPresentation()
+    // Forward navigation restores the entrance, never an old image.
+    var fromHero = false
 }
 
 /// A visit belongs to the connection and authorized libraries that produced it.
