@@ -74,21 +74,42 @@ struct DetailArtworkAppearance: Equatable {
     }
 }
 
+/// Keep the validated preview opaque underneath both incoming layers.
+struct DetailArtworkUpgrade {
+    let image: NSImage
+    let field: NSImage
+    let changesTone: Bool
+    let progress: Double
+}
+
 struct DetailArtwork {
     let poster: NSImage?
     let posterPending: Bool
     let landscape: NSImage?
     let appearance: DetailArtworkAppearance
-    var logo: NSImage? = nil
+    var titleArt: PosterCache.Entry?
+    var logo: NSImage? { titleArt?.image }
+    var upgrade: DetailArtworkUpgrade?
     var landscapePending = false
+
+    // During a change of polarity the incoming copy can initially match the
+    // previous field. Fade its local backing out as the matching field arrives.
+    var copyOutline: Color {
+        guard let upgrade, upgrade.changesTone else { return .clear }
+        return (appearance.isLight ? Color.white : .black).opacity(1 - upgrade.progress)
+    }
 
     @MainActor var background: some View {
         SeatStyle.background.overlay {
             if let field = appearance.colorField {
                 if landscape != nil {
                     GeometryReader { viewport in
-                        FilmHeroField(field: field, size: viewport.size,
-                                      canvasHeight: FilmHeroLayout(viewport: viewport.size).canvasHeight)
+                        let height = FilmHeroLayout(viewport: viewport.size).canvasHeight
+                        if let previous = upgrade?.field {
+                            FilmHeroField(field: previous, size: viewport.size, canvasHeight: height)
+                        }
+                        FilmHeroField(field: field, size: viewport.size, canvasHeight: height)
+                            .opacity(upgrade?.progress ?? 1)
                     }
                 } else {
                     Image(nsImage: field).resizable().interpolation(.high)
@@ -143,7 +164,8 @@ struct DetailArtworkHost<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var poster: LoadedArtwork?
     @State private var landscape: LoadedArtwork?
-    @State private var logo: LoadedArtwork?
+    @State private var fadingFrom: LoadedArtwork?
+    @State private var upgradeProgress = 1.0
 
     private struct LoadedArtwork {
         let key: String
@@ -208,9 +230,23 @@ struct DetailArtworkHost<Content: View>: View {
         }
     }
 
+    private var policy: HomeAtmospherePolicy {
+        policyOverride ?? HomeAtmospherePolicy(reduceTransparency: reduceTransparency,
+                                               increasedContrast: contrast == .increased, reduceMotion: reduceMotion)
+    }
+
+    private func upgrade(for backdrop: LoadedArtwork?) -> DetailArtworkUpgrade? {
+        guard policy.allowsAnimation, let previous = fadingFrom, let backdrop,
+              previous.scope == backdrop.scope, previous.itemID == backdrop.itemID,
+              previous.accessRevision == backdrop.accessRevision,
+              let entry = previous.entry, let field = previous.appearance.colorField,
+              item.artworkSources(for: .detailBackdrop).contains(entry.source) else { return nil }
+        return DetailArtworkUpgrade(image: entry.image, field: field,
+                                    changesTone: previous.appearance.isLight != backdrop.appearance.isLight,
+                                    progress: upgradeProgress)
+    }
+
     private var detailWithArtwork: some View {
-        let policy = policyOverride ?? HomeAtmospherePolicy(reduceTransparency: reduceTransparency,
-                                                             increasedContrast: contrast == .increased, reduceMotion: reduceMotion)
         let posterKey = MediaPoster.requestKey(model: model, item: item, role: .poster, requestWidth: 600)
         let landscapeWidth = MediaArtworkRole.detailBackdrop.maximumWidth
         let landscapeKey = policy.showsArtwork
@@ -219,18 +255,16 @@ struct DetailArtworkHost<Content: View>: View {
         let backdrop = currentBackdrop(for: landscapeKey)
         let hasBackdrop = backdrop?.appearance.hasArtwork == true
         let appearance = ((hasBackdrop ? backdrop?.appearance : portrait?.appearance) ?? .neutral).applying(policy)
-        // Server wordmarks are validated for dark surfaces. Use the adaptive
-        // text title on light backdrops without fetching an unused image.
-        let logoKey = hasBackdrop && !appearance.isLight && !model.seriesPresentation.showsAll
-            && !item.artworkSources(for: .logo).isEmpty
-            ? MediaPoster.requestKey(model: model, item: item, role: .logo, requestWidth: 600) : nil
-        return content(DetailArtwork(poster: portrait?.image,
-                                     posterPending: portrait == nil && !item.artworkSources(for: .poster).isEmpty,
-                                     landscape: hasBackdrop ? backdrop?.image : nil,
-                                     appearance: appearance,
-                                     logo: logo?.key == logoKey ? logo?.image : nil,
-                                     landscapePending: policy.showsArtwork && backdrop == nil
-                                        && !item.artworkSources(for: .detailBackdrop).isEmpty))
+        let blend = upgrade(for: backdrop)
+        let target = blend == nil ? nil : backdrop?.entry.map(ObjectIdentifier.init)
+        return FilmLogoHost(model: model, item: item, hasBackdrop: hasBackdrop && !model.seriesPresentation.showsAll) { logo in
+            content(DetailArtwork(poster: portrait?.image,
+                                  posterPending: portrait == nil && !item.artworkSources(for: .poster).isEmpty,
+                                  landscape: hasBackdrop ? backdrop?.image : nil,
+                                  appearance: appearance, titleArt: logo, upgrade: blend,
+                                  landscapePending: policy.showsArtwork && backdrop == nil
+                                     && !item.artworkSources(for: .detailBackdrop).isEmpty))
+        }
             .background {
                 if let field = appearance.blurredBackground, let presentationScope, model.detail?.id == item.id {
                     Color.clear.preference(key: DetailWindowPaletteKey.self,
@@ -244,8 +278,16 @@ struct DetailArtworkHost<Content: View>: View {
             .task(id: landscapeKey.map { [$0, accessRevision.uuidString] }) {
                 if let landscapeKey { await load(.detailBackdrop, width: landscapeWidth, key: landscapeKey) }
             }
-            .task(id: logoKey) {
-                if let logoKey { await load(.logo, width: 600, key: logoKey) }
+            .task(id: target) {
+                guard !Task.isCancelled else { return }
+                guard let target else { fadingFrom = nil; return }
+                await Task.yield()
+                guard !Task.isCancelled, landscape?.entry.map(ObjectIdentifier.init) == target else { return }
+                withAnimation(.timingCurve(SeatMotion.posterCurve, duration: 0.22), completionCriteria: .removed) {
+                    upgradeProgress = 1
+                } completion: {
+                    if landscape?.entry.map(ObjectIdentifier.init) == target { fadingFrom = nil }
+                }
             }
     }
 
@@ -273,7 +315,7 @@ struct DetailArtworkHost<Content: View>: View {
         }
         guard !Task.isCancelled, ownsPresentation,
               MediaPoster.requestKey(model: model, item: item, role: role, requestWidth: width) == key else { return }
-        let appearance: DetailArtworkAppearance = role == .logo ? .neutral : .make(from: entry?.image, cinematic: role == .detailBackdrop)
+        let appearance = DetailArtworkAppearance.make(from: entry?.image, cinematic: role == .detailBackdrop)
         // Sample only when a new backdrop is decoded, never on layout or scroll.
         let sidebar = role == .detailBackdrop && model.detailFromHero ? HomeSidebarField.make(from: appearance) : nil
         let loaded = LoadedArtwork(key: key, entry: entry, appearance: appearance, scope: presentationScope,
@@ -286,9 +328,13 @@ struct DetailArtworkHost<Content: View>: View {
             }
             // A failed upgrade must not discard an already usable image.
             if denied || appearance.hasArtwork || currentBackdrop(for: key)?.appearance.hasArtwork != true {
+                let previous = currentBackdrop(for: key)
+                fadingFrom = model.detailFromHero && policy.allowsAnimation && appearance.hasArtwork
+                    && previous?.appearance.hasArtwork == true && previous?.entry !== entry ? previous : nil
+                upgradeProgress = fadingFrom == nil ? 1 : 0
                 landscape = loaded
             }
-        case .logo: logo = loaded
+        case .logo: break // FilmLogoHost owns the shared title request.
         }
     }
 }

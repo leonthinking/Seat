@@ -47,6 +47,20 @@ final class DetailPresentationTests: XCTestCase {
         XCTAssertNil(reduced.animation)
     }
 
+    func testRecommendationDissolvesSymmetricallyWithoutChangingCardMotion() {
+        let hero = DetailTransitionMotion(sourceFrame: bounds, bounds: bounds, reduceMotion: false, stationary: true)
+        XCTAssertTrue((0.32...0.38).contains(hero.duration), "Give hero copy time to dissolve between layouts")
+        XCTAssertEqual(hero.animation, .timingCurve(SeatMotion.posterCurve, duration: hero.duration))
+        XCTAssertEqual(hero.offset, .zero)
+        XCTAssertEqual(hero.scale, 1)
+        let reduced = DetailTransitionMotion(sourceFrame: bounds, bounds: bounds, reduceMotion: true, stationary: true)
+        XCTAssertEqual(reduced.duration, 0)
+        XCTAssertNil(reduced.animation)
+        let ordinary = DetailTransitionMotion(sourceFrame: card, bounds: bounds, reduceMotion: false)
+        XCTAssertEqual(ordinary.duration, 0.22)
+        XCTAssertEqual(ordinary.animation, .easeOut(duration: ordinary.duration))
+    }
+
     func testSameDetailMetadataRefreshDoesNotReplayOrReplaceItsReturnSource() {
         let presentation = DetailPresentation(), scope = identity()
         let original = open(presentation, item: "movie", source: "hero", scope: scope)

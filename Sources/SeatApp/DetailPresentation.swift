@@ -81,14 +81,14 @@ struct DetailTransitionMotion: Equatable {
             offset = .zero; scale = 1; anchor = .center; duration = 0
             return
         }
-        guard let sourceFrame, Self.isVisible(sourceFrame, in: bounds) else {
-            offset = .zero; scale = 1; anchor = .center; duration = 0.14
-            return
-        }
         if stationary {
             // Home and detail already share one crop. Moving either copy of
             // the picture would double its edges during the dissolve.
-            offset = .zero; scale = 1; anchor = .center; duration = 0.22
+            offset = .zero; scale = 1; anchor = .center; duration = 0.35
+            return
+        }
+        guard let sourceFrame, Self.isVisible(sourceFrame, in: bounds) else {
+            offset = .zero; scale = 1; anchor = .center; duration = 0.14
             return
         }
         let visibleFrame = sourceFrame.intersection(bounds)
@@ -98,7 +98,10 @@ struct DetailTransitionMotion: Equatable {
         scale = 0.985; anchor = UnitPoint(x: x, y: y); duration = 0.22
     }
 
-    var animation: Animation? { duration > 0 ? .easeOut(duration: duration) : nil }
+    var animation: Animation? {
+        guard duration > 0 else { return nil }
+        return stationary ? .timingCurve(SeatMotion.posterCurve, duration: duration) : .easeOut(duration: duration)
+    }
     var transition: AnyTransition {
         guard duration > 0 else { return .identity }
         if stationary {

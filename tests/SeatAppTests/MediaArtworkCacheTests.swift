@@ -189,7 +189,7 @@ final class MediaArtworkCacheTests: XCTestCase {
         XCTAssertEqual(recorder.values.map { $0.url!.path }, ["/emby/Items/movie/Images/Primary"] + Array(repeating: "/emby/Items/movie/Images/Backdrop/0", count: 3))
     }
 
-    func testDarkEmptySolidAndMalformedTitleArtLeaveTheRealTitleAvailable() async throws {
+    func testLogoCacheAcceptsLightAndDarkInkButRejectsEmptySolidAndMalformedTitleArt() async throws {
         let fixture = makeClient()
         defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
         let size = NSSize(width: 240, height: 80)
@@ -202,7 +202,8 @@ final class MediaArtworkCacheTests: XCTestCase {
         }
         let payloads = try ["title": art(.white, withMargin: true), "green": art(.green, withMargin: true),
                             "gray": art(NSColor(srgbRed: 0.612, green: 0.612, blue: 0.612, alpha: 1), withMargin: true),
-                            "dark": art(.black, withMargin: true),
+                            "dark": art(.black, withMargin: true), "red": art(.red, withMargin: true),
+                            "charcoal": art(NSColor(srgbRed: 112/255, green: 112/255, blue: 112/255, alpha: 1), withMargin: true),
                             "blank": art(.clear, withMargin: false), "solid": art(.white, withMargin: false),
                             "malformed": Data([0])]
         ArtworkCacheURLProtocol.handler = { request in
@@ -213,11 +214,11 @@ final class MediaArtworkCacheTests: XCTestCase {
         for tag in payloads.keys.sorted() {
             let item = try media(["ImageTags": ["Logo": tag]])
             let result = await cache.load(key: "wordmark", item: item, client: fixture.client, role: .logo)
-            XCTAssertEqual(result != nil, tag == "title" || tag == "green", tag)
+            XCTAssertEqual(result != nil, ["title", "green", "dark", "red", "gray", "charcoal"].contains(tag), tag)
         }
     }
 
-    func testDetailRequestsALogoOnlyWhenItsUsableBackdropIsShown() async throws {
+    func testDetailRequestsALogoForBothLightAndDarkUsableBackdrops() async throws {
         let fixture = makeClient()
         let model = ApplicationModel(storage: CreditFixtureStorage(fixture.client.connection),
             credentials: CredentialAccess(read: { _ in "fixture" }, save: { _, _ in }, remove: { _ in }),
@@ -252,7 +253,7 @@ final class MediaArtworkCacheTests: XCTestCase {
             var resolved = false
             let root = DetailArtworkHost(model: model, item: item,
                 policyOverride: HomeAtmospherePolicy(reduceTransparency: id == "reduced", increasedContrast: false, reduceMotion: false)) { art in
-                let ready = !art.landscapePending && (art.logo != nil) == (id == "displayed")
+                let ready = !art.landscapePending && (art.logo != nil) == (id == "displayed" || id == "light")
                     && (id != "light" || art.appearance.isLight)
                 return Color.clear.onChange(of: ready, initial: true) { _, value in resolved = value }
             }
@@ -268,10 +269,13 @@ final class MediaArtworkCacheTests: XCTestCase {
             XCTAssertTrue(resolved, id)
         }
         let paths = requests.values.map { $0.url!.path }
-        XCTAssertEqual(paths.filter { $0.hasSuffix("/Logo") }, ["/emby/Items/displayed/Images/Logo"])
-        XCTAssertEqual(paths.filter { $0.contains("/light/") }, ["/emby/Items/light/Images/Backdrop/0"])
-        XCTAssertEqual(paths.filter { $0.contains("/displayed/") }, [
-            "/emby/Items/displayed/Images/Backdrop/0", "/emby/Items/displayed/Images/Logo"])
+        let visibleIDs = ["displayed", "light"]
+        XCTAssertEqual(paths.filter { $0.hasSuffix("/Logo") }.sorted(),
+                       visibleIDs.map { "/emby/Items/\($0)/Images/Logo" })
+        for id in visibleIDs {
+            XCTAssertEqual(paths.filter { $0.contains("/\(id)/") }, [
+                "/emby/Items/\(id)/Images/Backdrop/0", "/emby/Items/\(id)/Images/Logo"])
+        }
         XCTAssertFalse(paths.contains { $0.contains("/reduced/") || $0.contains("/no-backdrop/") })
         await model.shutdown()
     }
@@ -428,6 +432,36 @@ final class MediaArtworkCacheTests: XCTestCase {
         XCTAssertNotNil(first); XCTAssertNotNil(second)
         XCTAssertFalse(first === second)
         XCTAssertEqual(recorder.values.count, 3, "Even reused connection IDs must not share another account's image")
+    }
+
+    func testRevokingAnInFlightLogoAllowsANewRequestWithoutReusingOldInk() async throws {
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let gate = PosterRequestGate(limit: 1)
+        let cache = PosterCache(gate: gate)
+        let sources = try media(["ImageTags": ["Logo": "declared"]]).artworkSources(for: .logo)
+        let data = try XCTUnwrap(NSImage(size: NSSize(width: 120, height: 40), flipped: false) { rect in
+            NSColor.white.setFill()
+            rect.insetBy(dx: 12, dy: 6).fill()
+            return true
+        }.tiffRepresentation)
+        let requests = CacheRequests()
+        ArtworkCacheURLProtocol.handler = { request in requests.append(request); return (200, data) }
+        await gate.acquire()
+        let stale = Task { await cache.loadLogo(key: "film", sources: sources, client: fixture.client) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await gate.waitingCount == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let waiting = await gate.waitingCount
+        XCTAssertEqual(waiting, 1)
+        cache.remove(connectionID: fixture.client.connection.id)
+        let fresh = Task { await cache.loadLogo(key: "film", sources: sources, client: fixture.client) }
+        await gate.release()
+        let previous = await stale.value
+        let current = await fresh.value
+        XCTAssertNil(previous)
+        XCTAssertNotNil(current)
+        XCTAssertTrue(current === cache.cachedLogo(key: "film", connection: fixture.client.connection, sources: sources))
+        XCTAssertEqual(requests.values.map { $0.url!.path }, ["/emby/Items/movie/Images/Logo"])
     }
 
     func testRevokedQueuedLandscapeRequestDoesNotSendOrPoisonCache() async throws {

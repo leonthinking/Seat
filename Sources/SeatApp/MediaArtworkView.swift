@@ -27,12 +27,30 @@ final class PosterCache {
     final class Entry {
         let image: NSImage
         let source: MediaArtworkSource
-        init(image: NSImage, source: MediaArtworkSource) {
+        let logoInk: LogoInk?
+        init(image: NSImage, source: MediaArtworkSource, logoInk: LogoInk? = nil) {
             self.image = image
             self.source = source
+            self.logoInk = logoInk
         }
     }
+    struct LogoInk {
+        let isLight: Bool
+        let requiresOutline: Bool
+    }
+    private struct VisibleLogo {
+        let connectionID: UUID
+        let key: NSString
+        weak var entry: Entry?
+    }
+    private struct LogoRequest {
+        let connectionID: UUID
+        let task: Task<Entry?, Never>
+        var subscribers = 0
+    }
     private let cache = NSCache<NSString, Entry>()
+    private var visibleLogo: VisibleLogo?
+    private var pendingLogos: [String: LogoRequest] = [:]
     private var connectionGenerations: [String: UUID] = [:]
     private let gate: PosterRequestGate
     init(gate: PosterRequestGate = .shared) {
@@ -42,6 +60,11 @@ final class PosterCache {
     func remove(connectionID: UUID) {
         let id = connectionID.uuidString
         connectionGenerations[id] = UUID()
+        if visibleLogo?.connectionID == connectionID { visibleLogo = nil }
+        for (key, request) in pendingLogos where request.connectionID == connectionID {
+            request.task.cancel()
+            pendingLogos[key] = nil
+        }
         // Revocation is infrequent. Clearing this bounded cache avoids retaining an unbounded
         // index of every image key ever seen after NSCache has already evicted the image.
         cache.removeAllObjects()
@@ -68,6 +91,47 @@ final class PosterCache {
         String(reflecting: [key, connection.id.uuidString, connection.serverID, connection.userID,
             connection.baseURL.absoluteString, role.rawValue, String(width),
             String(reflecting: sources.map(\.cacheComponents))]) as NSString
+    }
+
+    func cachedLogo(key: String, connection: ServerConnection, sources: [MediaArtworkSource]) -> Entry? {
+        let id = cacheKey(key, connection: connection, role: .logo,
+                          width: MediaArtworkRole.logo.maximumWidth, sources: sources)
+        if visibleLogo?.key == id, let entry = visibleLogo?.entry { return entry }
+        return cache.object(forKey: id)
+    }
+
+    // NSCache may evict the wordmark while the banner still owns it. Only
+    // bridge the current display, without extending its image's lifetime.
+    func rememberVisibleLogo(_ entry: Entry, key: String, connection: ServerConnection) {
+        let id = cacheKey(key, connection: connection, role: .logo,
+                          width: MediaArtworkRole.logo.maximumWidth, sources: [entry.source])
+        visibleLogo = VisibleLogo(connectionID: connection.id, key: id, entry: entry)
+    }
+
+    // Cancel an abandoned slide's request without cancelling the same
+    // rendition still in use by a newly mounted detail.
+    func loadLogo(key: String, sources: [MediaArtworkSource], client: MediaServerClient) async -> Entry? {
+        guard !Task.isCancelled else { return nil }
+        let width = MediaArtworkRole.logo.maximumWidth
+        let id = cacheKey(key, connection: client.connection, role: .logo, width: width, sources: sources) as String
+        let task = pendingLogos[id]?.task ?? Task {
+            await self.loadEntry(key: key, sources: sources, client: client, role: .logo, requestWidth: width)
+        }
+        pendingLogos[id, default: LogoRequest(connectionID: client.connection.id, task: task)].subscribers += 1
+        return await withTaskCancellationHandler {
+            let result = await task.value
+            if pendingLogos[id]?.task == task { pendingLogos[id] = nil }
+            return Task.isCancelled || task.isCancelled ? nil : result
+        } onCancel: {
+            Task { @MainActor in
+                guard self.pendingLogos[id]?.task == task else { return }
+                self.pendingLogos[id]?.subscribers -= 1
+                if self.pendingLogos[id]?.subscribers == 0 {
+                    self.pendingLogos[id] = nil
+                    task.cancel()
+                }
+            }
+        }
     }
 
     // A cached Backdrop can supersede a smaller Thumb, but not vice versa.
@@ -133,17 +197,17 @@ final class PosterCache {
                 throw MediaServerError.httpStatus(status)
             } catch { return nil }
             guard !Task.isCancelled, connectionGenerations[connectionID] == generation else { return nil }
-            guard let thumbnail = await Self.decode(data, width: width, role: role) else { continue }
+            guard let (thumbnail, ink) = await Self.decode(data, width: width, role: role) else { continue }
             guard !Task.isCancelled, connectionGenerations[connectionID] == generation else { return nil }
             let image = NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
-            return Entry(image: image, source: artwork)
+            return Entry(image: image, source: artwork, logoInk: ink)
         }
         return nil
     }
 
     // Keep the request gate held during ImageIO work. Decode on the generic
     // executor rather than deferring decompression to the first UI frame.
-    nonisolated private static func decode(_ data: Data, width: Int, role: MediaArtworkRole) async -> CGImage? {
+    nonisolated private static func decode(_ data: Data, width: Int, role: MediaArtworkRole) async -> (CGImage, LogoInk?)? {
         guard !Task.isCancelled,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -154,25 +218,28 @@ final class PosterCache {
               ] as CFDictionary) else { return nil }
         // Compatible servers can mislabel portrait images as Backdrop/Thumb.
         if role.isLandscape && Double(thumbnail.width) / Double(thumbnail.height) < 1.33 { return nil }
-        if role == .logo && !logoIsReadableOnDarkSurface(thumbnail) { return nil }
-        return thumbnail
+        guard role == .logo else { return (thumbnail, nil) }
+        guard let ink = logoInk(thumbnail) else { return nil }
+        return (thumbnail, ink)
     }
 
-    // A dark wordmark on the dark footer can disappear just as completely as an
-    // empty PNG. Check a small, fixed-size sample before replacing the real title.
-    nonisolated private static func logoIsReadableOnDarkSurface(_ image: CGImage) -> Bool {
+    // Sample once at decode time. Ink with insufficient contrast even against
+    // a local light or dark outline leaves the text title in place.
+    nonisolated private static func logoInk(_ image: CGImage) -> LogoInk? {
         let width = 80, height = 40
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                   bytesPerRow: width * 4, space: colorSpace,
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
-              let data = context.data else { return false }
+              let data = context.data else { return nil }
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let pixels = data.assumingMemoryBound(to: UInt8.self)
-        // Maintain 4.5:1 against the brightest allowed point of the dark field.
-        let minimumInkLuminance = 4.5 * (DetailArtworkAppearance.maximumDarkLuminance + 0.05) - 0.05
-        var transparent = 0, visible = 0, bright = 0
+        // Test against the actual field limits first, then pure black and
+        // white. Middle tones frequently need an outline on either field.
+        let onDarkField = 4.5 * (DetailArtworkAppearance.maximumDarkLuminance + 0.05) - 0.05
+        let onLightField = (pow((0.63 + 0.055) / 1.055, 2.4) + 0.05) / 4.5 - 0.05
+        var transparent = 0, visible = 0, bright = 0, dark = 0, blackEdge = 0, whiteEdge = 0
         for index in stride(from: 0, to: width * height * 4, by: 4) {
             let alpha = pixels[index + 3]
             if alpha < 32 { transparent += 1 }
@@ -182,10 +249,23 @@ final class PosterCache {
             let color = SeatChromeRGB(red: Double(pixels[index]) / 255,
                                          green: Double(pixels[index + 1]) / 255,
                                          blue: Double(pixels[index + 2]) / 255)
-            if color.relativeLuminance >= minimumInkLuminance { bright += 1 }
+            let blackLuminance = color.relativeLuminance
+            if blackLuminance >= onDarkField { bright += 1 }
+            if blackLuminance >= 4.5 * 0.05 - 0.05 { blackEdge += 1 }
+            // Evaluate dark ink over white, including partial transparency.
+            let white = 1 - Double(alpha) / 255
+            let onWhite = SeatChromeRGB(red: color.red + white, green: color.green + white, blue: color.blue + white)
+            let whiteLuminance = onWhite.relativeLuminance
+            if whiteLuminance <= onLightField { dark += 1 }
+            if whiteLuminance <= 1.05 / 4.5 - 0.05 { whiteEdge += 1 }
         }
         let minimumArea = width * height / 50
-        return transparent >= minimumArea && visible >= minimumArea && bright * 2 >= visible
+        guard transparent >= minimumArea, visible >= minimumArea else { return nil }
+        if bright * 2 >= visible { return LogoInk(isLight: true, requiresOutline: false) }
+        if dark * 2 >= visible { return LogoInk(isLight: false, requiresOutline: false) }
+        if blackEdge * 2 >= visible { return LogoInk(isLight: true, requiresOutline: true) }
+        if whiteEdge * 2 >= visible { return LogoInk(isLight: false, requiresOutline: true) }
+        return nil
     }
 }
 

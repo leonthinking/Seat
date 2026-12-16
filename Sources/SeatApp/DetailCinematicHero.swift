@@ -39,6 +39,7 @@ private struct HeroCopyBounds: PreferenceKey {
 
 struct DetailCinematicHero<Content: View>: View {
     let image: NSImage?
+    var upgrade: DetailArtworkUpgrade?
     let viewport: CGSize
     let inset: CGFloat
     @ViewBuilder let content: () -> Content
@@ -62,8 +63,14 @@ struct DetailCinematicHero<Content: View>: View {
             GeometryReader { geometry in
                 if let image, let anchor {
                     let size = CGSize(width: geometry.size.width, height: imageHeight)
-                    FilmHeroImage(image: image, size: size, canvasHeight: layout.canvasHeight)
-                        .mask { focusMask(size: size, copy: geometry[anchor]) }
+                    ZStack {
+                        if let upgrade {
+                            FilmHeroImage(image: upgrade.image, size: size, canvasHeight: layout.canvasHeight)
+                        }
+                        FilmHeroImage(image: image, size: size, canvasHeight: layout.canvasHeight)
+                            .opacity(upgrade?.progress ?? 1)
+                    }
+                    .mask { focusMask(size: size, copy: geometry[anchor]) }
                 }
             }
             .accessibilityHidden(true).allowsHitTesting(false)

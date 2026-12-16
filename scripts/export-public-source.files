@@ -23,6 +23,7 @@ Sources/SeatApp/DetailCinematicHero.swift
 Sources/SeatApp/DetailLoadingPlaceholders.swift
 Sources/SeatApp/DetailPresentation.swift
 Sources/SeatApp/EpisodeOverview.swift
+Sources/SeatApp/FilmHeroTitle.swift
 Sources/SeatApp/HomeAtmosphere.swift
 Sources/SeatApp/HomeCarouselMotion.swift
 Sources/SeatApp/HomeCarouselScrollInput.swift

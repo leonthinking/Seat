@@ -1034,6 +1034,51 @@ final class BrowseViewLayoutTests: XCTestCase {
         try checkSidebar("detail waiting for the upgrade")
         image.resume(); waitingForImage = false
         if let delivered { await fulfillment(of: [delivered], timeout: 5) }
+        if scenario == .upgrade {
+            // Sample a small plain blue patch near the marker. The delayed
+            // 2560 response is pure green, so a cut skips all mixed frames.
+            let patch = CGRect(x: x + 12, y: view.bounds.height * 0.18, width: 4, height: 4)
+            let buffer = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: patch))
+            // Below the sharp image and to the right of the copy, only
+            // the blurred field can produce a mixed blue-to-green pixel.
+            let pane = try XCTUnwrap(frames["content"])
+            let fieldPatch = CGRect(x: pane.maxX - 64, y: pane.minY + FilmHeroLayout(viewport: pane.size).detailHeight + 32,
+                                    width: 4, height: 4).integral
+            let fieldBuffer = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: fieldPatch))
+            var fieldBlended = false, fieldGreen: CGFloat = 0
+            let deadline = ContinuousClock.now + .seconds(1)
+            let title = try XCTUnwrap(frames["detail-hero-title"]).integral
+            let heading = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: title))
+            var blended = false, maximumGreen: CGFloat = 0, minimumContrast = Double.infinity
+            repeat {
+                view.cacheDisplay(in: patch, to: buffer)
+                let tint = try renderedColor(buffer, at: CGPoint(x: 2, y: 2), viewSize: patch.size)
+                let green = tint.greenComponent, blue = tint.blueComponent
+                XCTAssertGreaterThan(green + blue, 0.85, "Both images faded out during the upgrade")
+                XCTAssertGreaterThanOrEqual(green, maximumGreen - 0.04, "An old preview flashed back")
+                maximumGreen = max(maximumGreen, green)
+                view.cacheDisplay(in: fieldPatch, to: fieldBuffer)
+                let field = try renderedColor(fieldBuffer, at: CGPoint(x: 2, y: 2), viewSize: fieldPatch.size)
+                XCTAssertGreaterThan(field.greenComponent + field.blueComponent, 0.85, "The lower field flashed dark")
+                XCTAssertGreaterThanOrEqual(field.greenComponent, fieldGreen - 0.04, "The lower field flashed back")
+                fieldGreen = max(fieldGreen, field.greenComponent)
+                if min(field.greenComponent, field.blueComponent) > 0.18 { fieldBlended = true }
+                // A dark preview and a bright upgrade need opposite ink.
+                // Sample both the heading and its backing on every frame.
+                view.cacheDisplay(in: title, to: heading)
+                let levels = try renderedLuminances(heading, in: CGRect(origin: .zero, size: title.size), viewSize: title.size)
+                let ratio = (levels[levels.count * 49 / 50] + 0.05) / (levels[levels.count / 50] + 0.05)
+                minimumContrast = min(minimumContrast, ratio)
+                if min(green, blue) > 0.08 { blended = true }
+                if green > 0.98 && field.greenComponent > 0.98 { break }
+                try await Task.sleep(for: .milliseconds(16))
+            } while ContinuousClock.now < deadline
+            XCTAssertTrue(blended, "Upgrade must contain visible blue-to-green intermediate frames")
+            XCTAssertGreaterThan(maximumGreen, 0.98)
+            XCTAssertTrue(fieldBlended, "The blurred field must dissolve even when the title changes polarity")
+            XCTAssertGreaterThan(fieldGreen, 0.98)
+            XCTAssertGreaterThanOrEqual(minimumContrast, 4.5, "Keep the title legible during the entire upgrade")
+        }
         try await settleNavigationChange(view)
         switch scenario {
         case .upgrade, .upgradeFromThumb, .brightSidebar:
@@ -1049,7 +1094,9 @@ final class BrowseViewLayoutTests: XCTestCase {
                                      "The replacement green field must supersede the blue preview")
             }
             try press("后退")
-            try await waitUntil("Back returns to the same recommendation") { model.detail == nil && artwork?.itemID == id }
+            try await waitUntil("Back returns to the same recommendation") {
+                model.detail == nil && artwork?.itemID == id && !presentation.isTransitioning
+            }
             XCTAssertEqual(presentation.motion.scale, 1)
             XCTAssertEqual(presentation.motion.offset, .zero)
             try await settleNavigationChange(view)
@@ -1132,15 +1179,6 @@ final class BrowseViewLayoutTests: XCTestCase {
             NSGraphicsContext.restoreGraphicsState()
             var row = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: false)
             row["Overview"] = String(repeating: "在山里的朋友一起踏上旅程。", count: 24)
-            if light {
-                row["ImageTags"] = ["Logo": id]
-                let logo = NSImage(size: NSSize(width: 240, height: 60), flipped: false) { _ in
-                    NSColor.white.setFill()
-                    NSRect(x: 4, y: 4, width: 180, height: 48).fill()
-                    return true
-                }
-                fixture.server.configureArtwork(try XCTUnwrap(logo.tiffRepresentation), itemID: id, delay: 0, type: .logo)
-            }
             let item = try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: row))
             fixture.server.configureArtwork(try XCTUnwrap(source.representation(using: .png, properties: [:])), itemID: id, delay: 0)
             let detail = row
@@ -1166,7 +1204,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             let toolbar = try XCTUnwrap(frames["toolbar-title"])
             let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
             view.cacheDisplay(in: view.bounds, to: bitmap)
-            XCTAssertNil(frames["detail-hero-logo"], "White title art must give way to text on a light background")
+            XCTAssertNil(frames["detail-hero-logo"], "A film without a logo must keep readable text")
             try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, collapsed: false, light: light, context: id)
             for region in [title, toolbar] {
                 XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: region, viewSize: size, darkGlyphs: light),
@@ -2254,6 +2292,197 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testSlowLogosOnPreviousRecommendationsCannotStarveNewArtwork() async throws {
+        let app = NSApplication.shared
+        let ax = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let prior = app.accessibilityAttributeValue(ax) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: ax)
+        defer { app.accessibilitySetValue(prior, forAttribute: ax) }
+        let fixture = makeAPIFixture()
+        let queue = DispatchQueue(label: "blocked-logos")
+        queue.suspend()
+        let cancelled = expectation(description: "Cancel all four abandoned wordmarks")
+        cancelled.expectedFulfillmentCount = 4
+        let model = fixture.model
+        defer {
+            if let connection = model.connection { PosterCache.shared.remove(connectionID: connection.id) }
+            queue.resume()
+            fixture.session.invalidateAndCancel()
+            BrowseLayoutURLProtocol.handler = nil
+        }
+        var preferences = model.applicationPreferences
+        preferences.autoRotateHomeRecommendations = false
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        let items = (0..<7).map { index in
+            var movie = detailArtworkMovie(id: "slow-\(index)", hasBackdrop: true, hasPoster: false)
+            movie["ImageTags"] = ["Logo": "wordmark"]
+            return movie
+        }
+        BrowseLayoutURLProtocol.handler = { request in
+            if request.url?.path == "/Users/fixture-user/Items" {
+                return .init(body: ["Items": items, "TotalRecordCount": items.count])
+            }
+            return fixture.server.reply(to: request)
+        }
+        model.refresh()
+        try await waitUntil("Select recommendations before loading their images") {
+            model.homeRecommendations.count >= 6 && model.catalogComplete
+        }
+        let ids = model.homeRecommendations.map(\.id)
+        guard ids.count >= 6 else { return }
+        let blocked = Set(ids.prefix(4).map { "/Items/\($0)/Images/Logo" })
+        BrowseLayoutURLProtocol.handler = { request in
+            var reply = fixture.server.reply(to: request)
+            if let path = request.url?.path, blocked.contains(path) {
+                reply.deliveryQueue = queue
+                reply.didCancel = { cancelled.fulfill() }
+            }
+            return reply
+        }
+        let backdrop = try solidArtwork(.blue)
+        for id in ids { fixture.server.configureArtwork(backdrop, itemID: id, delay: 0) }
+        var visible: String?
+        let host = makeHost(model: model, size: NSSize(width: 930, height: 650),
+                            artworkReport: { visible = $0?.itemID }, animateCarousel: true)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.orderFront(nil)
+        // Leave the first four logo responses suspended. Four abandoned titles could occupy
+        // every network slot even though their slides are no longer visible.
+        for id in ids.prefix(4) {
+            try await waitUntil("Show the next recommendation and start its logo") {
+                visible == id && fixture.server.artworkRequestCount(.logo, itemID: id) == 1
+            }
+            try await advanceHero(in: host.controller.view, step: 1)
+        }
+        try await waitUntil("The fifth slide must start its own title and preload the next image") {
+            visible == ids[4] && fixture.server.artworkRequestCount(.logo, itemID: ids[4]) == 1
+                && fixture.server.completedHeroArtworkIDs.contains(ids[5])
+        }
+        await fulfillment(of: [cancelled], timeout: 2)
+    }
+
+    @MainActor
+    func testRecommendationSharesLegibleLogoAcrossColdAndCachedDetailEntry() async throws {
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        func gray(_ value: CGFloat) -> NSColor {
+            NSColor(srgbRed: value / 255, green: value / 255, blue: value / 255, alpha: 1)
+        }
+        let samples: [(background: NSColor, ink: NSColor, light: Bool)] = [
+            (.white, .white, true), (.black, .black, false), (gray(161), gray(112), true)
+        ]
+        for (index, sample) in samples.enumerated() {
+            let light = sample.light
+            let fixture = makeAPIFixture()
+            defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+            let model = fixture.model
+            // Exercise both sides of the shared typography breakpoint. A
+            // 760pt pane used to choose different fonts on these two pages.
+            var preferences = model.applicationPreferences
+            preferences.sidebarCollapsed = !light
+            preferences.autoRotateHomeRecommendations = false
+            XCTAssertTrue(model.updateApplicationPreferences(preferences))
+            let id = "title-contrast-\(index)"
+            var movie = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: false)
+            movie["ImageTags"] = ["Logo": id]
+            let logo = NSImage(size: NSSize(width: 240, height: 60), flipped: false) { _ in
+                sample.ink.setFill()
+                for x in stride(from: 20, to: 220, by: 40) {
+                    NSRect(x: x, y: 10, width: 14, height: 40).fill()
+                }
+                return true
+            }
+            fixture.server.configureArtwork(try solidArtwork(sample.background), itemID: id, delay: 0)
+            fixture.server.configureArtwork(try XCTUnwrap(logo.tiffRepresentation), itemID: id, delay: 0, type: .logo)
+            let queue = DispatchQueue(label: "delayed-recommendation-logo")
+            queue.suspend()
+            var waiting = true
+            defer { if waiting { queue.resume() } }
+            BrowseLayoutURLProtocol.handler = { request in
+                switch request.url?.path {
+                case "/Users/fixture-user/Items": return .init(body: ["Items": [movie], "TotalRecordCount": 1])
+                case "/Users/fixture-user/Items/" + id: return .init(body: movie)
+                default:
+                    var reply = fixture.server.reply(to: request)
+                    if request.url?.path == "/Items/\(id)/Images/Logo" { reply.deliveryQueue = queue }
+                    return reply
+                }
+            }
+            var frames: [String: CGRect] = [:]
+            var artwork: HomeArtworkSnapshot?
+            let presentation = DetailPresentation()
+            let size = NSSize(width: light ? 1220 : 760, height: 820)
+            let host = makeHost(model: model, size: size, detailPresentation: presentation,
+                                artworkReport: { artwork = $0 }, sidebarReport: { frames = $0 }, animateCarousel: true)
+            defer { host.window.contentViewController = nil; host.window.close() }
+            let view = host.controller.view
+            host.window.orderFront(nil)
+            func press(_ title: String) throws {
+                let control = try XCTUnwrap(nodes(in: view).first { name($0) == title })
+                XCTAssertTrue((control as AnyObject).accessibilityPerformPress?() == true)
+            }
+            var fallbackInk: Int?
+            func checkTitle(_ page: String, loaded: Bool) throws {
+                let region = try XCTUnwrap(frames[page + (loaded ? "-hero-logo" : "-hero-title")])
+                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                let levels = try renderedLuminances(bitmap, in: region, viewSize: view.bounds.size)
+                let low = levels[levels.count / 50], high = levels[levels.count * 49 / 50]
+                XCTAssertGreaterThanOrEqual((high + 0.05) / (low + 0.05), 4.5,
+                                            "Keep \(page) title legible against matching artwork, logo=\(loaded)")
+                if !loaded {
+                    // Both titles have a minimum slot height. Compare actual
+                    // glyph coverage so a smaller font cannot hide inside it.
+                    let area = levels.filter { light ? $0 < 0.30 : $0 > 0.60 }.count
+                    if let fallbackInk {
+                        XCTAssertEqual(Double(area), Double(fallbackInk), accuracy: Double(fallbackInk) * 0.08,
+                                       "Home and detail must draw the same fallback type size")
+                    } else { fallbackInk = area }
+                }
+                let headings = nodes(in: view).filter {
+                    name($0) == "色彩验收" && ($0 as AnyObject).accessibilityRole?()?.rawValue == "AXHeading"
+                }
+                XCTAssertEqual(headings.count, 1, "Expose exactly one accessible film heading on \(page)")
+            }
+            model.refresh()
+            try await waitUntil("Display the recommended film") { artwork?.itemID == id }
+            try await settleNavigationChange(view)
+            XCTAssertEqual(fixture.server.artworkRequestCount(.logo, itemID: id), 1)
+            try checkTitle("home", loaded: false)
+            try press("查看推荐 色彩验收 详情")
+            try await waitUntil("Open detail without a logo response") {
+                model.detail?.id == id && !model.detailLoading && !presentation.isTransitioning
+            }
+            try await settleNavigationChange(view)
+            try checkTitle("detail", loaded: false)
+            let play = try XCTUnwrap(frames["detail-primary-play"])
+            queue.resume()
+            waiting = false
+            try await waitUntil("Delayed title appears") { frames["detail-hero-logo"] != nil }
+            try await settleNavigationChange(view)
+            try checkTitle("detail", loaded: true)
+            XCTAssertEqual(try XCTUnwrap(frames["detail-primary-play"]).minY, play.minY, accuracy: 1)
+            try press("后退")
+            try await waitUntil("Return to the same title") { model.detail == nil && !presentation.isTransitioning }
+            try await settleNavigationChange(view)
+            try checkTitle("home", loaded: true)
+            // Removing a different account may evict the shared image cache.
+            // The visible logo must still be available to the next detail.
+            if index == 0 { PosterCache.shared.remove(connectionID: UUID()) }
+            try press("查看推荐 色彩验收 详情")
+            try await waitUntil("First detail heading after a cached press") { frames["detail-hero-title"] != nil }
+            XCTAssertNotNil(frames["detail-hero-logo"], "A cached logo must not start as a different text heading")
+            try await waitUntil("Finish the repeated entrance") { !presentation.isTransitioning }
+            try await settle(view)
+            try checkTitle("detail", loaded: true)
+            XCTAssertEqual(fixture.server.artworkRequestCount(.logo, itemID: id), 1)
+        }
+    }
+
+    @MainActor
     func testDetailUsesDeclaredTitleArtworkAndFallsBackToTheFilmName() async throws {
         let fixture = makeAPIFixture()
         defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
@@ -2322,11 +2551,18 @@ final class BrowseViewLayoutTests: XCTestCase {
                 let play = try XCTUnwrap(frames["detail-primary-play"])
                 XCTAssertEqual(before.height, try XCTUnwrap(pendingHero).height, accuracy: 1, "Backdrop arrival must not move the following sections")
                 XCTAssertEqual(play.minY, try XCTUnwrap(pendingPlay).minY, accuracy: 1, "Keep the playback target stationary when artwork appears")
-                XCTAssertNotNil(frames["detail-hero-title"], "Show the long film name while title art is in flight")
+                let reserved = try XCTUnwrap(frames["detail-hero-title"])
+                let view = host.controller.view
+                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                let region = reserved.intersection(view.bounds).insetBy(dx: 2, dy: 2)
+                let light = try renderedLuminances(bitmap, in: region, viewSize: view.bounds.size)
+                XCTAssertGreaterThan(try XCTUnwrap(light.last), 0.80,
+                                     "The title stays readable while the server has not responded")
                 logoDelivery.resume()
                 releasedLogo = true
                 try await waitUntil("Show the downloaded title artwork") { frames["detail-hero-logo"] != nil }
-                try await settle(host.controller.view)
+                try await settleNavigationChange(host.controller.view)
                 let after = try XCTUnwrap(frames["detail-cinematic-hero"])
                 let updatedPlay = try XCTUnwrap(frames["detail-primary-play"])
                 XCTAssertEqual(after.height, before.height, accuracy: 1, "Arrival of an optional image must not move following sections")
@@ -2344,6 +2580,13 @@ final class BrowseViewLayoutTests: XCTestCase {
                 view.cacheDisplay(in: view.bounds, to: bitmap)
                 let ink = try renderedColor(bitmap, at: CGPoint(x: logo.minX + 30, y: logo.midY), viewSize: view.bounds.size)
                 XCTAssertGreaterThan(ink.greenComponent - ink.redComponent, 0.52, "Display the server's actual title artwork")
+            } else {
+                let view = host.controller.view
+                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                let region = try XCTUnwrap(frames["detail-hero-title"]).intersection(view.bounds)
+                XCTAssertGreaterThanOrEqual(try renderedContrast(bitmap, in: region, viewSize: view.bounds.size), 4.5,
+                                            "A 404 must leave the real title legible")
             }
         }
     }
@@ -4194,12 +4437,15 @@ final class BrowseViewLayoutTests: XCTestCase {
             let openToken = presentation.prepareOpen(itemID: item.id, from: model.detail?.id, sourceID: sourceID,
                 scope: scope, context: context, sourceFrame: sourceFrame, bounds: bounds,
                 reduceMotion: reduceMotion, restoreFocus: true)
-            XCTAssertEqual(presentation.motion.duration, reduceMotion ? 0 : 0.22)
+            let entrance = presentation.motion
+            XCTAssertTrue(reduceMotion ? entrance.duration == 0 : (0.32...0.38).contains(entrance.duration))
+            XCTAssertEqual(entrance.scale, 1)
+            XCTAssertEqual(entrance.offset, .zero)
             withAnimation(presentation.motion.animation) { model.showDetail(item) }
             try await settle(host.controller.view)
             XCTAssertEqual(presentation.generation, openToken,
                            "Installing the ordinary detail toolbar must not cancel the entrance generation")
-            XCTAssertEqual(presentation.motion.duration, reduceMotion ? 0 : 0.22,
+            XCTAssertEqual(presentation.motion, entrance,
                                  "Root layout changes during normal entry must retain the selected motion")
             try await waitUntil("Synthetic detail metadata must finish") { !model.detailLoading }
             try await settleNavigationChange(host.controller.view)
@@ -5992,16 +6238,19 @@ private final class BrowseLayoutURLProtocol: URLProtocol, @unchecked Sendable {
         var deliveryQueue: DispatchQueue = .global()
         var imageData: Data?
         var didComplete: (() -> Void)?
+        var didCancel: (() -> Void)?
     }
     static var handler: ((URLRequest) -> Reply)?
     private let lock = NSLock()
     private var cancelled = false
+    private var didCancel: (() -> Void)?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         guard let response = Self.handler?(request) else {
             client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable)); return
         }
+        lock.lock(); didCancel = response.didCancel; lock.unlock()
         response.deliveryQueue.asyncAfter(deadline: .now() + response.delay) { [self] in
             lock.lock(); let stopped = cancelled; lock.unlock()
             guard !stopped else { return }
@@ -6015,7 +6264,14 @@ private final class BrowseLayoutURLProtocol: URLProtocol, @unchecked Sendable {
             } catch { client?.urlProtocol(self, didFailWithError: error) }
         }
     }
-    override func stopLoading() { lock.lock(); cancelled = true; lock.unlock() }
+    override func stopLoading() {
+        lock.lock()
+        cancelled = true
+        let callback = didCancel
+        didCancel = nil
+        lock.unlock()
+        callback?()
+    }
 }
 
 private final class BrowseLayoutServer: @unchecked Sendable {

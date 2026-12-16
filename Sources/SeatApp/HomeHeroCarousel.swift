@@ -245,7 +245,7 @@ struct HomeHeroCarousel: View {
             .overlayPreferenceValue(HomeArtworkPreferenceKey.self, alignment: .bottomLeading) { artwork in
                 let appearance = reduceTransparency || contrast == .increased
                     ? .neutral : (artwork?.homeAppearance ?? .neutral)
-                heroCopy(item, size: size, appearance: appearance)
+                heroCopy(item, size: size, appearance: appearance, isCurrent: isCurrent)
                     .shelfRefreshRegionsVisible(isCurrent)
                     .preference(key: HomeShelfArtworkKey.self, value: HomeShelfArtwork(
                         outgoing: item.id == motion.outgoingID ? artwork : nil,
@@ -257,18 +257,20 @@ struct HomeHeroCarousel: View {
             }
     }
 
-    private func heroCopy(_ item: MediaItem, size: CGSize, appearance: DetailArtworkAppearance) -> some View {
+    private func heroCopy(_ item: MediaItem, size: CGSize, appearance: DetailArtworkAppearance, isCurrent: Bool) -> some View {
         let inset: CGFloat = size.width < 760 ? 24 : 40
         let ink = appearance.isLight ? Color.black.opacity(0.93) : Color.white
         return VStack(alignment: .leading, spacing: 10) {
             Text("片库精选 · \(libraryName)")
                 .font(.system(size: 12, weight: .semibold)).tracking(0.7)
                 .lineLimit(1)
-            Text(item.name)
-                .font(.system(size: size.width < 760 ? 36 : 48, weight: .bold))
-                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-                .shelfRefreshRegion()
+            FilmLogoHost(model: model, item: item, hasBackdrop: appearance.hasArtwork,
+                         active: isCurrent && isVisible && intersectsViewport && !model.isToolbarRefreshing) { logo in
+                FilmHeroTitle(name: item.name, width: size.width, logo: logo, isLight: appearance.isLight,
+                              isDetail: false, reportsFrame: isCurrent)
+                    .background { if isCurrent { SeatSidebarGeometry(id: "home-hero-title") } }
+                    .shelfRefreshRegion()
+            }
             HStack(spacing: 12) {
                 if let rating = item.communityRating {
                     HStack(spacing: 5) {

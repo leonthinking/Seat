@@ -1901,8 +1901,11 @@ private struct MediaDetailView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if !model.seriesPresentation.showsAll {
                         if showsCinematicHeader {
-                            DetailCinematicHero(image: heroImage, viewport: viewport.size, inset: inset) {
+                            DetailCinematicHero(image: heroImage, upgrade: artwork.upgrade, viewport: viewport.size, inset: inset) {
                                 cinematicInfo(width: viewport.size.width)
+                                    .shadow(color: artwork.copyOutline, radius: 0.75)
+                                    .shadow(color: artwork.copyOutline, radius: 1.5)
+                                    .shadow(color: artwork.copyOutline, radius: 3)
                                     .opacity(model.isToolbarRefreshing ? 0 : 1)
                             }
                             .foregroundStyle(headerAppearance.isLight ? Color.black.opacity(0.93) : .white)
@@ -2012,33 +2015,20 @@ private struct MediaDetailView: View {
         let titleIsNumber = number.map { EpisodeDisplay.distinctTitle(item, number: $0) == nil } ?? false
         let heading = titleIsNumber ? number ?? item.name : item.name
         let context = [item.seriesName, titleIsNumber ? nil : number].compactMap { $0 }.joined(separator: " · ")
-        let title = Text(heading)
-            .font(.system(size: cinematic && width >= 800 ? 42 : 33, weight: .bold))
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
         return VStack(alignment: .leading, spacing: 5) {
             if item.type == "Episode", !context.isEmpty {
                 Text(context)
                     .font(.headline).foregroundStyle(headerAppearance.secondaryText)
             }
             Group {
-                if cinematic, !titleIsNumber, !item.artworkSources(for: .logo).isEmpty {
-                    let logo = artwork.logo
-                    // Keep the wrapped text's footprint when a title treatment arrives from the server.
-                    ZStack(alignment: .bottomLeading) {
-                        title.opacity(logo == nil ? 1 : 0)
-                            .allowsHitTesting(logo == nil)
-                            .accessibilityHidden(logo != nil)
-                        if let logo {
-                            Image(nsImage: logo).resizable().interpolation(.high).scaledToFit()
-                                .frame(width: min(width * 0.52, 280), height: 62, alignment: .bottomLeading)
-                                .accessibilityLabel(item.name)
-                                .background(SeatSidebarGeometry(id: "detail-hero-logo"))
-                        }
-                    }
-                    .frame(minHeight: 62, alignment: .bottomLeading)
+                if cinematic {
+                    FilmHeroTitle(name: heading, width: width, logo: titleIsNumber ? nil : artwork.titleArt,
+                                  isLight: headerAppearance.isLight, isDetail: true)
                 } else {
-                    title
+                    Text(heading)
+                        .font(.system(size: 33, weight: .bold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
             .accessibilityAddTraits(.isHeader)
