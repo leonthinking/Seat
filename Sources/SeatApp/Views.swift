@@ -123,22 +123,32 @@ struct SeatRootView: View {
         guard let palette = windowPalette, palette.source == .recommendation else { return nil }
         return palette.recommendationField
     }
-    private var followsHomeArtwork: Bool { homeAtmosphereIsVisible && !model.isToolbarRefreshing && !reduceMotion }
+    private var followsHomeArtwork: Bool {
+        homeAtmosphereIsVisible && !model.isToolbarRefreshing && !reduceMotion &&
+            !reduceTransparency && contrast != .increased && model.canBrowseCurrentMedia
+    }
     private var sidebarTone: DetailArtworkTone {
-        guard let retained = recommendationField else { return .neutral }
-        return followsHomeArtwork ? (movingSidebarTone ?? retained.tone) : retained.tone
+        if followsHomeArtwork, let movingSidebarTone { return movingSidebarTone }
+        return recommendationField?.tone ?? .neutral
     }
 
-    private func sidebarBlend(retained: HomeSidebarField, artwork: HomeShelfArtwork,
-                              viewport: HomeSidebarViewport) -> HomeSidebarBlend {
-        var pair = HomeShelfArtwork()
-        if followsHomeArtwork, artwork.movesSidebar {
-            pair = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
-                                    incoming: validHomeArtwork(artwork.incoming),
-                                    progress: artwork.progress, movesSidebar: true)
+    @ViewBuilder
+    private func sidebarWash(_ artwork: HomeShelfArtwork, retained: HomeSidebarField?,
+                             viewport: HomeSidebarViewport) -> some View {
+        if followsHomeArtwork, artwork.sidebarVisible {
+            let request = HomeSidebarRequest(retained: retained, incoming: validHomeArtwork(artwork.incoming)?.sidebarField,
+                                             moving: artwork.movesSidebar, selectionID: artwork.sidebarSelection)
+            HomeSidebarWash(request: request, viewport: viewport,
+                            detailBackground: windowPalette?.source == .detail ? windowPalette?.field : nil,
+                            inkChanged: { movingSidebarTone = $0 })
+                .id(HomeArtworkScope(model: model)).id(model.windowArtworkRevision)
+                .transition(.identity)
+        } else if let retained {
+            HomeSidebarBlend(dissolve: HomeSidebarDissolve(retained: retained),
+                             viewport: viewport, progress: 0, inkChanged: { _ in })
         }
-        return HomeSidebarBlend(retained: retained, artwork: pair, viewport: viewport)
     }
+
     private var toolbarOverBrowseArtwork: Bool {
         model.detail == nil && (homeAtmosphereIsVisible || windowPalette != nil)
     }
@@ -320,6 +330,7 @@ struct SeatRootView: View {
     }
 
     var body: some View {
+        let retained = recommendationField
         navigationContent
         .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
             if !homeAtmosphereIsVisible || model.isToolbarRefreshing || reduceTransparency || contrast == .increased {
@@ -335,13 +346,16 @@ struct SeatRootView: View {
                 // The native split item can start below the title bar. Use
                 // only its divider position and paint in window coordinates,
                 // under the traffic lights as well as the navigation rows.
-                if let retained = recommendationField, let anchor = artwork.contentBounds {
+                // A missing first poster has no palette. Mount the neutral
+                // surface at the first slide, not on an ordinary initial load.
+                let firstSlide = artwork.sidebarVisible && artwork.sidebarSelection != nil &&
+                    followsHomeArtwork && HomeArtworkScope(model: model) != nil
+                if windowPalette != nil || firstSlide, let anchor = artwork.contentBounds {
                     GeometryReader { window in
                         let width = min(window.size.width, max(0, window[anchor].minX))
                         if width > 0 {
                             let viewport = HomeSidebarViewport(windowSize: window.size, width: width)
-                            HomeSidebarWash(blend: sidebarBlend(retained: retained, artwork: artwork, viewport: viewport),
-                                            inkChanged: { movingSidebarTone = $0 })
+                            sidebarWash(artwork, retained: retained, viewport: viewport)
                         }
                     }
                     .allowsHitTesting(false).accessibilityHidden(true)

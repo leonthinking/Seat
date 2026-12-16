@@ -155,8 +155,9 @@ struct HomeHeroCarousel: View {
                 }
                 .padding(.bottom, -Self.shelfGap)
                 .transformPreference(HomeShelfArtworkKey.self) { artwork in
-                    artwork.movesSidebar = motion.isTransitioning && isVisible && intersectsViewport
-                        && !reduceMotion && !model.isToolbarRefreshing
+                    artwork.sidebarVisible = isVisible && intersectsViewport && !model.isToolbarRefreshing
+                    artwork.sidebarSelection = motion.selectionID
+                    artwork.movesSidebar = artwork.sidebarVisible && motion.isTransitioning && !reduceMotion
                 }
                 // The window only receives a settled, visible recommendation.
                 .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
@@ -204,7 +205,7 @@ struct HomeHeroCarousel: View {
                     // The initial offsets must be laid out before animating them.
                     await Task.yield()
                     guard !Task.isCancelled, generation == motion.generation else { return }
-                    withAnimation(.easeInOut(duration: 0.42), completionCriteria: .removed) {
+                    withAnimation(SeatMotion.posterDissolve, completionCriteria: .removed) {
                         motion.setProgress(1, generation: generation)
                     } completion: {
                         withoutMotion { _ = motion.finish(generation: generation) }

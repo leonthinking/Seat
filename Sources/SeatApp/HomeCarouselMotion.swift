@@ -1,4 +1,14 @@
 import Foundation
+import SwiftUI
+
+/// One rhythm for poster travel and the surrounding colour dissolve.
+/// A shallow, symmetric ease keeps the high-contrast midpoint gradual.
+enum SeatMotion {
+    static let posterDuration: Double = 0.62
+    static let posterCurve = UnitCurve.bezier(startControlPoint: UnitPoint(x: 0.25, y: 0.04),
+                                             endControlPoint: UnitPoint(x: 0.75, y: 0.96))
+    static let posterDissolve: Animation = .timingCurve(posterCurve, duration: posterDuration)
+}
 
 /// Presentation state is separate from the user's requested selection. While a
 /// slide is moving, further input is coalesced to the latest destination rather

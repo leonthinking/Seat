@@ -166,9 +166,11 @@ final class HomeAtmosphereTests: XCTestCase {
         let viewport = HomeSidebarViewport(windowSize: CGSize(width: 1220, height: 820), width: 192)
         let slide = HomeShelfArtwork(incoming: gray, progress: 0.5, movesSidebar: true)
         XCTAssertEqual(slide.dominant?.homeAppearance.tone, .dark)
-        var sidebar = HomeSidebarBlend(retained: retained, artwork: slide, viewport: viewport)
-        XCTAssertEqual(sidebar.origin, retained)
-        XCTAssertEqual(sidebar.destination, gray.sidebarField)
+        var dissolve = HomeSidebarDissolve(retained: retained)
+        dissolve.request(.init(retained: retained, incoming: gray.sidebarField, moving: true))
+        var sidebar = HomeSidebarBlend(dissolve: dissolve, viewport: viewport, progress: slide.progress, inkChanged: { _ in })
+        XCTAssertEqual(dissolve.origin, retained)
+        XCTAssertEqual(dissolve.destination, gray.sidebarField)
         XCTAssertEqual(sidebar.tone, .light, "Dark ink stays readable over the retained white blend")
         sidebar.progress = 1
         XCTAssertEqual(sidebar.tone, .dark)
@@ -177,10 +179,119 @@ final class HomeAtmosphereTests: XCTestCase {
         // loaded but offscreen image must likewise leave A untouched.
         for ignored in [HomeShelfArtwork(outgoing: blue, progress: 0.3, movesSidebar: true),
                         HomeShelfArtwork(incoming: gray, movesSidebar: false)] {
-            let unchanged = HomeSidebarBlend(retained: retained, artwork: ignored, viewport: viewport)
+            var unchanged = HomeSidebarDissolve(retained: retained)
+            unchanged.request(.init(retained: retained, incoming: ignored.incoming?.sidebarField, moving: ignored.movesSidebar))
             XCTAssertEqual(unchanged.origin, retained)
-            XCTAssertNil(unchanged.destination)
-            XCTAssertEqual(unchanged.tone, .light)
+            XCTAssertFalse(unchanged.isTransitioning)
+            XCTAssertEqual(unchanged.destination?.tone, .light)
+        }
+    }
+
+    func testSidebarDissolveBridgesPaletteHandoffAndCoalescesRapidRequests() throws {
+        func field(_ color: NSColor) throws -> HomeSidebarField {
+            HomeSidebarField(image: try image(width: 64, height: 36, left: color, right: color),
+                             tone: .dark, samples: nil)
+        }
+        let a = try field(.red), b = try field(.blue), c = try field(.green)
+        let selection = UUID()
+        var dissolve = HomeSidebarDissolve(retained: a)
+        dissolve.request(.init(retained: a, incoming: b, moving: true, selectionID: selection))
+        let first = dissolve.generation
+        XCTAssertEqual(dissolve.destination, b)
+        // The carousel settles before the window acknowledges its image.
+        dissolve.request(.init(retained: a, incoming: b, moving: false, selectionID: selection))
+        dissolve.finish(first)
+        XCTAssertFalse(dissolve.isTransitioning)
+        XCTAssertEqual(dissolve.origin, b)
+        dissolve.request(.init(retained: b, incoming: b, moving: false, selectionID: selection))
+        XCTAssertEqual(dissolve.generation, first, "The same image must not trigger another fade")
+
+        // Rapid B → C → A → missing should end at the last accepted B.
+        dissolve.request(.init(retained: b, incoming: c, moving: true))
+        let second = dissolve.generation
+        dissolve.request(.init(retained: b, incoming: a, moving: true))
+        dissolve.request(.init(retained: b, incoming: nil, moving: true))
+        XCTAssertEqual(dissolve.origin, b)
+        XCTAssertEqual(dissolve.destination, c)
+        dissolve.finish(second)
+        XCTAssertEqual(dissolve.origin, c)
+        XCTAssertFalse(dissolve.isTransitioning, "Wait for the missing slide to settle before falling back")
+        dissolve.request(.init(retained: b, incoming: nil, moving: false))
+        XCTAssertEqual(dissolve.destination, b)
+        dissolve.finish(second)
+        XCTAssertTrue(dissolve.isTransitioning, "The old completion cannot finish the return fade")
+        dissolve.finish(dissolve.generation)
+        XCTAssertEqual(dissolve.origin, b)
+        XCTAssertFalse(dissolve.isTransitioning)
+
+        let replaced = UUID()
+        dissolve.request(.init(retained: b, incoming: nil, moving: true, selectionID: replaced))
+        dissolve.request(.init(retained: b, incoming: c, moving: false, selectionID: UUID()))
+        dissolve.request(.init(retained: b, incoming: a, moving: false, selectionID: replaced))
+        XCTAssertFalse(dissolve.isTransitioning, "A replaced selection cannot authorize late artwork")
+        XCTAssertEqual(dissolve.origin, b)
+
+        // A remains the last accepted palette throughout two queued slides.
+        // A late C must dissolve directly from B, including when the sidebar
+        // finishes its first fade just before the second slide starts.
+        for finished in [false, true] {
+            let next = UUID()
+            var queued = HomeSidebarDissolve(retained: a)
+            queued.request(.init(retained: a, incoming: b, moving: true, selectionID: UUID()))
+            let firstFade = queued.generation
+            if finished { queued.finish(firstFade) }
+            queued.request(.init(retained: a, incoming: nil, moving: true, selectionID: next))
+            if !finished { queued.finish(firstFade) }
+            XCTAssertEqual(queued.origin, b)
+            XCTAssertEqual(queued.destination, b)
+            XCTAssertEqual(queued.generation, firstFade, "Do not start a B → A fade while C is loading")
+            queued.request(.init(retained: a, incoming: c, moving: true, selectionID: next))
+            XCTAssertEqual(queued.origin, b)
+            XCTAssertEqual(queued.destination, c)
+            queued.request(.init(retained: a, incoming: c, moving: false, selectionID: next))
+            queued.finish(queued.generation)
+            XCTAssertEqual(queued.origin, c)
+            XCTAssertFalse(queued.isTransitioning)
+        }
+    }
+
+    func testSidebarDissolvePreservesDetailUntilTheNextVisibleBanner() throws {
+        let art = try image(width: 64, height: 36, left: .white, right: .white)
+        let field = HomeSidebarField(image: art, tone: .light, samples: ArtworkColorSamples(image: art, maximumDimension: 12))
+        var dissolve = HomeSidebarDissolve(retained: nil)
+        dissolve.request(.init(retained: nil, incoming: field, moving: false))
+        XCTAssertFalse(dissolve.isTransitioning)
+        XCTAssertNil(dissolve.origin)
+        let selection = UUID()
+        dissolve.request(.init(retained: nil, incoming: nil, moving: true, selectionID: selection))
+        dissolve.request(.init(retained: nil, incoming: nil, moving: false, selectionID: selection))
+        XCTAssertFalse(dissolve.isTransitioning)
+        dissolve.request(.init(retained: nil, incoming: field, moving: false, selectionID: selection))
+        XCTAssertTrue(dissolve.isTransitioning, "Even artwork received after settling must fade in")
+        let viewport = HomeSidebarViewport(windowSize: CGSize(width: 1220, height: 820), width: 192)
+        var blend = HomeSidebarBlend(dissolve: dissolve, viewport: viewport, progress: 0, inkChanged: { _ in })
+        XCTAssertEqual(blend.tone, .dark)
+        blend.progress = 0.75
+        XCTAssertEqual(blend.tone, .light)
+        let previous = dissolve.generation
+        dissolve.resetToDetail()
+        dissolve.request(.init(retained: nil, incoming: field, moving: true))
+        dissolve.finish(previous)
+        XCTAssertNil(dissolve.origin)
+        XCTAssertTrue(dissolve.isTransitioning, "A new detail invalidates the old completion")
+
+        // The tinted upper rows remain brighter over a light detail. At 38%
+        // of a fade to white those rows already need dark ink.
+        for (left, expected) in [(NSColor.white, DetailArtworkTone.light), (.black, .dark)] {
+            let detail = try image(width: 64, height: 36, left: left, right: .black)
+            var fromDetail = HomeSidebarDissolve(retained: nil)
+            fromDetail.request(.init(retained: nil, incoming: field, moving: true, selectionID: UUID()),
+                               detailBackground: detail)
+            let midpoint = HomeSidebarBlend(dissolve: fromDetail, viewport: viewport,
+                                            progress: 0.38, inkChanged: { _ in })
+            XCTAssertEqual(midpoint.tone, expected)
+            fromDetail.finish(fromDetail.generation)
+            XCTAssertNil(fromDetail.detailColor)
         }
     }
 
@@ -205,8 +316,9 @@ final class HomeAtmosphereTests: XCTestCase {
                 XCTAssertEqual(min(scaled.width / size.width, scaled.height / size.height), 1, accuracy: 0.001)
                 for (source, expected) in [(left, DetailArtworkTone.light), (right, .dark)] {
                     let field = try XCTUnwrap(source.sidebarField)
-                    let slide = HomeShelfArtwork(outgoing: source, incoming: dark, progress: 0.55, movesSidebar: true)
-                    let blend = HomeSidebarBlend(retained: field, artwork: slide, viewport: viewport)
+                    var dissolve = HomeSidebarDissolve(retained: field)
+                    dissolve.request(.init(retained: field, incoming: dark.sidebarField, moving: true))
+                    let blend = HomeSidebarBlend(dissolve: dissolve, viewport: viewport, progress: 0.55, inkChanged: { _ in })
                     XCTAssertEqual(blend.tone, expected, "Window \(size), sidebar \(width), poster \(source.itemID)")
                 }
             }

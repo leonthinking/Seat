@@ -169,7 +169,7 @@ private struct NativeSidebarDivider: NSViewRepresentable {
         }
 
         private func apply() {
-            guard window != nil, let configuration, configuration.available > 0 else { return }
+            guard let window, let configuration, configuration.available > 0 else { return }
             if split == nil {
                 var ancestor = superview
                 while let view = ancestor, !(view is NSSplitView) { ancestor = view.superview }
@@ -217,7 +217,9 @@ private struct NativeSidebarDivider: NSViewRepresentable {
                     item.minimumThickness = minimum
                     self.restoreWidth()
                 }
-                if animate && previous != nil {
+                // AppKit can suspend an occluded window's animation after
+                // updating isCollapsed but before moving the divider.
+                if animate && previous != nil && window.occlusionState.contains(.visible) {
                     NSAnimationContext.runAnimationGroup { _ in
                         item.animator().isCollapsed = configuration.collapsed
                     } completionHandler: { MainActor.assumeIsolated { finish() } }

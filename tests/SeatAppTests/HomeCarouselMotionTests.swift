@@ -1,7 +1,25 @@
+import SwiftUI
 import XCTest
 @testable import SeatApp
 
 final class HomeCarouselMotionTests: XCTestCase {
+    func testPosterDissolveIsSymmetricAndSpreadsContrastAcrossTheSlide() {
+        let curve = SeatMotion.posterCurve
+        let duration = SeatMotion.posterDuration
+        XCTAssertEqual(SeatMotion.posterDissolve, .timingCurve(curve, duration: duration))
+        // At a fixed 40 ms sampling interval even the fastest part of the
+        // transition should cover less than a tenth of the colour difference.
+        let interval = 0.04 / duration
+        for step in 0...100 {
+            let t = Double(step) / 100
+            let progress = curve.value(at: t)
+            XCTAssertEqual(progress, 1 - curve.value(at: 1 - t), accuracy: 0.001)
+            let next = curve.value(at: min(1, t + interval))
+            XCTAssertGreaterThanOrEqual(next, progress)
+            XCTAssertLessThan(next - progress, 0.1)
+        }
+    }
+
     func testForwardAndBackwardSlidesKeepBothSurfacesTogether() {
         for direction in [-1, 1] {
             var motion = HomeCarouselMotion()

@@ -751,6 +751,200 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    private func advanceHero(in view: NSView, step: Int) async throws {
+        func nextAction() -> NSAccessibilityCustomAction? {
+            nodes(in: view).flatMap { ($0 as AnyObject).accessibilityCustomActions?() ?? [] }
+                .first { $0.name == (step > 0 ? "下一部推荐" : "上一部推荐") }
+        }
+        try await waitUntil("The settled carousel must re-enable its AX actions") { nextAction() != nil }
+        let next = try XCTUnwrap(nextAction())
+        if let handler = next.handler {
+            XCTAssertTrue(handler())
+        } else {
+            let target = try XCTUnwrap(next.target)
+            let selector = try XCTUnwrap(next.selector)
+            XCTAssertTrue(NSApplication.shared.sendAction(selector, to: target, from: next))
+        }
+    }
+
+    @MainActor
+    func testHomeSidebarDissolvesBetweenContrastingPosters() async throws {
+        try await checkSidebarDissolve(.preloaded)
+    }
+
+    @MainActor
+    func testHomeSidebarDissolvesWhenArtworkArrivesAfterSlide() async throws {
+        try await checkSidebarDissolve(.delayed)
+    }
+
+    @MainActor
+    func testHomeSidebarDissolvesFromRetainedDetailColour() async throws {
+        try await checkSidebarDissolve(.retainedDetail)
+    }
+
+    @MainActor
+    func testHomeSidebarDissolvesFromBrightDetail() async throws {
+        try await checkSidebarDissolve(.brightDetail)
+    }
+
+    @MainActor
+    func testHomeSidebarDissolvesFromMissingInitialPoster() async throws {
+        try await checkSidebarDissolve(.missingInitial)
+    }
+
+    private enum SidebarDissolveCase { case preloaded, delayed, retainedDetail, brightDetail, missingInitial }
+
+    @MainActor
+    private func checkSidebarDissolve(_ scenario: SidebarDissolveCase) async throws {
+        let app = NSApplication.shared
+        let ax = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let prior = app.accessibilityAttributeValue(ax) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: ax)
+        defer { app.accessibilitySetValue(prior, forAttribute: ax) }
+
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        var preferences = model.applicationPreferences
+        preferences.autoRotateHomeRecommendations = false
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        model.refresh()
+        try await waitUntil("Select the two test colours in recommendation order") {
+            model.catalogComplete && model.homeRecommendations.count >= 3
+        }
+        let ids = model.homeRecommendations.prefix(3).map(\.id)
+        guard ids.count == 3 else { return }
+        if scenario != .missingInitial {
+            fixture.server.configureArtwork(try solidArtwork(.white), itemID: ids[0], delay: 0)
+        }
+        let fromDetail = scenario == .retainedDetail || scenario == .brightDetail
+        let nextColour: NSColor = fromDetail || scenario == .missingInitial ? .white : .blue
+        fixture.server.configureArtwork(try solidArtwork(nextColour), itemID: ids[1], delay: 0)
+        let queue = DispatchQueue(label: "sidebar.next-artwork")
+        var held = scenario == .delayed
+        defer { if held { queue.resume() } }
+        if held {
+            queue.suspend()
+            BrowseLayoutURLProtocol.handler = { request in
+                var reply = fixture.server.reply(to: request)
+                if request.url?.path.hasPrefix("/Items/" + ids[1] + "/Images/Backdrop") == true {
+                    reply.deliveryQueue = queue
+                }
+                return reply
+            }
+        }
+
+        var frames: [String: CGRect] = [:]
+        var windowImage: String?
+        let size = NSSize(width: 1220, height: 820)
+        let host = makeHost(model: model, size: size,
+                            artworkReport: { windowImage = $0?.itemID },
+                            sidebarReport: { frames = $0 }, animateCarousel: true)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        host.window.setContentSize(size)
+        host.window.orderFront(nil)
+        XCTAssertEqual(host.window.contentRect(forFrameRect: host.window.frame).width, size.width, accuracy: 1)
+        try await waitUntil("A is visible and B is either preloaded or held at the server") {
+            if scenario == .missingInitial {
+                // An unconfigured backdrop returns 404. B is available but offscreen.
+                return fixture.server.completedHeroArtworkIDs.isSuperset(of: ids.prefix(2))
+                    && self.heroInput(in: view) != nil
+            }
+            return windowImage == ids[0] && model.windowPalette?.itemID == ids[0] &&
+                (scenario == .delayed ? fixture.server.heroArtworkRequestsByItem[ids[1]] != nil
+                                      : fixture.server.completedHeroArtworkIDs.contains(ids[1]))
+        }
+        try await settleNavigationChange(view)
+        if scenario == .missingInitial {
+            XCTAssertNil(windowImage)
+            XCTAssertNil(model.windowPalette, "A preloaded neighbour must leave the initial sidebar neutral")
+        }
+        if fromDetail {
+            // Returning from a detail can leave its palette behind a light
+            // banner. The first swipe must start from that displayed colour.
+            let scope = try XCTUnwrap(HomeArtworkScope(model: model))
+            let field = try XCTUnwrap(NSImage(data: solidArtwork(scenario == .brightDetail ? .white : .black)))
+            model.detail = model.homeRecommendations[2]
+            try await waitUntil("The detail must hide the home artwork before the palette changes") {
+                windowImage == nil && frames["detail-primary-play"] != nil
+            }
+            model.acceptWindowPalette(.init(scope: scope, accessRevision: model.windowArtworkRevision,
+                                            itemID: ids[2], field: field))
+            try await settleNavigationChange(view)
+            model.detail = nil
+            try await waitUntil("The original poster is visible over the retained detail colour") { windowImage == ids[0] }
+            try await settleNavigationChange(view)
+            XCTAssertEqual(model.windowPalette?.source, .detail)
+        }
+        // The blank outer inset is free of glyphs, selection fills and the divider.
+        let edge = try XCTUnwrap(frames["sidebar-pane"])
+        var patch = CGRect(x: edge.maxX - 7, y: edge.midY, width: 4, height: 4)
+        var labelContrast: [Double] = []
+        if scenario == .brightDetail {
+            // Include the unselected row near the top and the adjacent empty inset in one draw.
+            let row = try XCTUnwrap(frames["navigation-continuing"])
+            let y = view.isFlipped ? row.midY : view.bounds.maxY - row.midY
+            patch = CGRect(x: row.minX + 40, y: y - 9, width: edge.maxX - row.minX - 43, height: 18)
+        }
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: patch))
+        func sample() throws -> CGFloat {
+            view.cacheDisplay(in: patch, to: bitmap)
+            let point = CGPoint(x: patch.width - 2, y: patch.height / 2)
+            if scenario == .brightDetail {
+                let label = CGRect(x: 0, y: 0, width: 44, height: 18)
+                let levels = try renderedLuminances(bitmap, in: label, viewSize: patch.size)
+                let fill = levels[levels.count / 2] + 0.05
+                let light = (levels[levels.count * 49 / 50] + 0.05) / fill
+                let dark = fill / (levels[levels.count / 50] + 0.05)
+                labelContrast.append(light > dark ? light : -dark)
+            }
+            return try renderedColor(bitmap, at: point, viewSize: patch.size).redComponent
+        }
+        // Include the palette handoff after the animation and allow for image delivery.
+        let observationTime = SeatMotion.posterDuration + 0.3
+        for step in (scenario == .preloaded ? [1, -1] : [1]) {
+            let target = step > 0 ? ids[1] : ids[0]
+            let start = try sample()
+            try await advanceHero(in: view, step: step)
+            if scenario != .missingInitial {
+                try await waitUntil("The slide has begun") { windowImage == nil }
+            }
+            if held {
+                try await Task.sleep(for: .seconds(observationTime))
+                XCTAssertEqual(try sample(), start, accuracy: 0.03, "Keep the last accepted colour until B loads")
+                queue.resume()
+                held = false
+            }
+            let now = { ProcessInfo.processInfo.systemUptime }
+            let begin = now()
+            var samples = [start]
+            repeat {
+                samples.append(try sample())
+                try await Task.sleep(for: .milliseconds(10))
+            } while now() - begin < observationTime
+            XCTAssertEqual(model.windowPalette?.itemID, target)
+            if scenario == .brightDetail {
+                XCTAssertGreaterThan(try XCTUnwrap(labelContrast.first), 4.5, "Start with light text over the detail tint")
+                XCTAssertLessThan(try XCTUnwrap(labelContrast.last), -4.5, "Finish with dark text over the white poster")
+                // Allow a single sample at the crossover, not a sustained low-contrast interval.
+                XCTAssertLessThanOrEqual(labelContrast.filter { abs($0) < 3.6 }.count, 1)
+            }
+            let end = try XCTUnwrap(samples.last)
+            guard (start - end) * CGFloat(nextColour == .white ? -1 : step) > 0.5 else {
+                XCTFail("Expected a high-contrast sidebar transition, observed \(start) to \(end)")
+                continue
+            }
+            let progress = samples.map { ($0 - start) / (end - start) }
+            XCTAssertTrue(progress.contains { (0.2...0.8).contains($0) }, "The sidebar must show intermediate colours")
+            let differences = zip(progress.dropFirst(), progress).map { $0 - $1 }
+            XCTAssertGreaterThanOrEqual(differences.min() ?? 0, -0.05, "Do not flash the previous poster at handoff")
+            XCTAssertLessThan(differences.max() ?? 0, 0.6, "A ready poster must not abruptly replace the previous field")
+        }
+        await model.shutdown()
+    }
+
+    @MainActor
     func testHomeShelfChangesOnlyWhenTheNextRecommendationHasArrived() async throws {
         try await checkHomeShelfTransitions(includingMissingArt: true)
     }
@@ -824,20 +1018,8 @@ final class BrowseViewLayoutTests: XCTestCase {
         var index = 0
         for step in includingMissingArt ? [1, 1] : [-1, -1, 1, 1] {
             index = (index + step + ids.count) % ids.count
-            func nextAction() -> NSAccessibilityCustomAction? {
-                nodes(in: view).flatMap { ($0 as AnyObject).accessibilityCustomActions?() ?? [] }
-                    .first { $0.name == (step > 0 ? "下一部推荐" : "上一部推荐") }
-            }
-            try await waitUntil("The settled carousel must re-enable its AX actions at \(index)") { nextAction() != nil }
-            let next = try XCTUnwrap(nextAction(), "Index \(index)")
             let before = try shelf()
-            if let handler = next.handler {
-                XCTAssertTrue(handler())
-            } else {
-                let target = try XCTUnwrap(next.target)
-                let selector = try XCTUnwrap(next.selector)
-                XCTAssertTrue(app.sendAction(selector, to: target, from: next))
-            }
+            try await advanceHero(in: view, step: step)
             // The window image preference turns nil as soon as the slide starts.
             // No fixed sleep or release-build animation duration is required.
             try await waitUntil("The old banner must relinquish the window during travel") { windowImage == nil }
@@ -2751,6 +2933,10 @@ final class BrowseViewLayoutTests: XCTestCase {
                             sidebarReport: { frames = $0 }, animateCarousel: true)
         defer { host.window.contentViewController = nil; host.window.close() }
         let view = host.controller.view
+        // A hosting controller can shrink the window to 1pt even when its view is full-width.
+        host.window.setContentSize(size)
+        host.window.orderFront(nil)
+        XCTAssertEqual(host.window.contentRect(forFrameRect: host.window.frame).width, size.width, accuracy: 1)
         model.page = "library"
         try await settleNavigationChange(view)
         let grid = try XCTUnwrap(libraryScroll(in: view))
@@ -2772,16 +2958,24 @@ final class BrowseViewLayoutTests: XCTestCase {
                 MainActor.assumeIsolated { _ = widths.insert(Int(grid.frame.width.rounded())) }
             }
         defer { NotificationCenter.default.removeObserver(observer) }
-        for collapsed in [true, false, true] {
+        func currentSplit() -> NSSplitView? {
+            var ancestor = grid.superview
+            while let child = ancestor, !(child is NSSplitView) { ancestor = child.superview }
+            return ancestor as? NSSplitView
+        }
+        for (iteration, collapsed) in [true, false, true].enumerated() {
             widths = []
             var preferences = model.applicationPreferences
             preferences.sidebarCollapsed = collapsed
             XCTAssertTrue(model.updateApplicationPreferences(preferences))
             let edge = collapsed ? 0 : SidebarLayout.defaultWidth
-            try await waitUntil("The content must settle against the intended sidebar edge") {
+            try await waitUntil("Native and SwiftUI content must reach x = \(edge) in step \(iteration + 1)") {
                 view.layoutSubtreeIfNeeded()
-                guard let content = frames["content"] else { return false }
-                return abs(content.minX - edge) < 1 && abs(content.maxX - size.width) < 1
+                guard let content = frames["content"], let split = currentSplit(),
+                      let item = (split.delegate as? NSSplitViewController)?.splitViewItems.first,
+                      let native = split.arrangedSubviews.last else { return false }
+                return item.isCollapsed == collapsed && abs(native.frame.minX - edge) < 1 &&
+                    abs(content.minX - edge) < 1 && abs(content.maxX - size.width) < 1
             }
             try await settle(view)
             XCTAssertEqual(presentation.generation, token)

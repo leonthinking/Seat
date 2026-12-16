@@ -210,6 +210,7 @@ final class SidebarLayoutTests: XCTestCase {
         let model = makeModel(storage)
         let host = makeHost(model, width: 1220)
         defer { host.close() }
+        host.orderFront(nil)
         let split = try await nativeSplit(in: host)
         let detail = try XCTUnwrap(split.arrangedSubviews.last)
         try await waitForLayout(host) { abs(detail.frame.minX) <= 1 && detail.frame.width >= 1219 }
@@ -233,6 +234,30 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertFalse(model.applicationPreferences.sidebarCollapsed)
         XCTAssertEqual(storage.saved.applicationPreferences.sidebarWidth, 280)
         XCTAssertEqual(storage.writes, 3, "Animation frames must not write out intermediate sidebar widths")
+    }
+
+    func testOccludedWindowAppliesSidebarVisibilityWithoutWaitingForAnimation() async throws {
+        let storage = SidebarLayoutStorage()
+        storage.saved.applicationPreferences.sidebarWidth = 280
+        let model = makeModel(storage)
+        let host = makeHost(model, width: 1220)
+        defer { host.close() }
+        let split = try await nativeSplit(in: host)
+        let item = try XCTUnwrap((split.delegate as? NSSplitViewController)?.splitViewItems.first)
+        let detail = try XCTUnwrap(split.arrangedSubviews.last)
+        try await waitForLayout(host) { abs(detail.frame.minX - 280) <= 1 }
+        XCTAssertFalse(host.occlusionState.contains(.visible))
+        for collapsed in [true, false] {
+            var settings = model.applicationPreferences
+            settings.sidebarCollapsed = collapsed
+            XCTAssertTrue(model.updateApplicationPreferences(settings))
+            // Wait only for the request to reach AppKit. The native frames
+            // must agree on that layout pass, even without a display tick.
+            try await waitForLayout(host) { item.isCollapsed == collapsed }
+            XCTAssertEqual(detail.frame.minX, collapsed ? 0 : 280, accuracy: 1)
+            XCTAssertEqual(detail.frame.maxX, split.bounds.width, accuracy: 1)
+        }
+        XCTAssertEqual(storage.writes, 2)
     }
 
     func testNativeDividerDragPersistsOnceAndFollowsLaterSettingsWidth() async throws {
@@ -353,13 +378,20 @@ final class SidebarLayoutTests: XCTestCase {
         }
     }
 
+    // Keep the transaction as the only reason to skip animation, even when
+    // the test runner's desktop is fully occluded.
+    private final class VisibleTestWindow: NSWindow {
+        override var occlusionState: NSWindow.OcclusionState { .visible }
+    }
+
     func testDisabledMotionTransactionChangesNativeColumnsWithoutIntermediatePositions() async throws {
         let storage = SidebarLayoutStorage()
         storage.saved.applicationPreferences.sidebarWidth = 280
         let model = makeModel(storage)
-        let window = makeHost(model, width: 1220, disablesAnimations: true)
+        let window = makeHost(model, width: 1220, disablesAnimations: true, reportsVisible: true)
         defer { window.close() }
         let split = try await nativeSplit(in: window)
+        XCTAssertTrue(split.window?.occlusionState.contains(.visible) == true)
         let detail = try XCTUnwrap(split.arrangedSubviews.last)
         try await waitForLayout(window) { abs(detail.frame.minX - 280) <= 1 }
         for collapsed in [true, false] {
@@ -378,6 +410,7 @@ final class SidebarLayoutTests: XCTestCase {
     }
 
     private func makeHost(_ model: ApplicationModel, width: CGFloat, disablesAnimations: Bool = false,
+                          reportsVisible: Bool = false,
                           sidebarReport: @escaping ([String: CGRect]) -> Void = { _ in }) -> NSWindow {
         _ = NSApplication.shared
         let size = CGSize(width: width, height: 650)
@@ -385,8 +418,11 @@ final class SidebarLayoutTests: XCTestCase {
             .onPreferenceChange(SeatSidebarFrameKey.self, perform: sidebarReport)
             .transaction { if disablesAnimations { $0.disablesAnimations = true } })
         root.sizingOptions = []
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
-                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        let frame = CGRect(origin: .zero, size: size)
+        let style: NSWindow.StyleMask = [.titled, .resizable, .fullSizeContentView]
+        let window = reportsVisible
+            ? VisibleTestWindow(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
+            : NSWindow(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
