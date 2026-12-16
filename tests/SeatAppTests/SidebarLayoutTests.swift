@@ -1,4 +1,8 @@
 import AppKit
+import Combine
+import Observation
+import SeatCore
+import SeatPlayback
 import SwiftUI
 import XCTest
 @testable import SeatApp
@@ -31,20 +35,129 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertEqual(storage.writes, 2, "Releasing the divider without a width change must not save again")
     }
 
+    func testSidebarOnlyEditsNotifyLayoutWithoutPublishingTheWholeApplication() {
+        let storage = SidebarLayoutStorage(), model = makeModel(storage)
+        var publications = 0
+        let observer = model.objectWillChange.sink { _ in publications += 1 }
+        defer { observer.cancel() }
+
+        let collapse = observeSidebar(model)
+        var preferences = model.applicationPreferences
+        preferences.sidebarCollapsed = true
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        wait(for: [collapse], timeout: 0.1)
+        XCTAssertTrue(storage.saved.applicationPreferences.sidebarCollapsed)
+        XCTAssertTrue(model.sidebarPreferences.sidebarCollapsed)
+        let resize = observeSidebar(model)
+        XCTAssertTrue(SidebarPreferenceUpdate.width(280, model: model, onError: { XCTFail($0) }))
+        wait(for: [resize], timeout: 0.1)
+        XCTAssertEqual(model.sidebarPreferences.sidebarWidth, 280)
+        XCTAssertEqual(storage.saved.applicationPreferences, model.saved.applicationPreferences)
+        let reset = observeSidebar(model)
+        XCTAssertTrue(model.updateApplicationPreferences(SettingsPage.general.restoringDefaults(in: model.applicationPreferences)))
+        wait(for: [reset], timeout: 0.1)
+        XCTAssertEqual(model.sidebarPreferences, ApplicationPreferences())
+        XCTAssertEqual(storage.saved.applicationPreferences, model.applicationPreferences)
+        XCTAssertEqual(storage.writes, 3)
+        XCTAssertEqual(publications, 0)
+    }
+
+    func testSidebarEditsPreservePendingVolumeWithoutRefreshingPlaybackControls() throws {
+        let storage = SidebarLayoutStorage(), model = makeModel(storage)
+        let server = ServerConnection(kind: .emby, name: "Test", baseURL: try XCTUnwrap(URL(string: "https://example.test")),
+            serverID: "server", userID: "user", username: "Test", libraryIDs: ["movies"])
+        let item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"movie","Name":"Movie","Type":"Movie"}"#.utf8))
+        let player = NativePlaybackController(item: item, connection: server,
+            client: MediaServerClient(connection: server, token: "test", deviceID: "test")) { _, _ in true }
+        model.player = player
+        let pending = PlaybackVolumeState(volume: 0, isMuted: true, volumeBeforeMute: 0.35)
+        model.rememberPlaybackVolume(pending, from: player)
+        var updates = 0
+        let observer = player.$interfacePreferences.dropFirst().sink { _ in updates += 1 }
+        defer { observer.cancel() }
+
+        var preferences = model.applicationPreferences
+        preferences.sidebarCollapsed = true
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        XCTAssertTrue(SidebarPreferenceUpdate.width(260, model: model, onError: { XCTFail($0) }))
+        XCTAssertEqual(updates, 0)
+        model.flushPlaybackVolume()
+        XCTAssertEqual(storage.saved.playbackVolume, pending)
+
+        preferences = model.applicationPreferences
+        preferences.sidebarCollapsed = false
+        preferences.seekForwardSeconds = 30
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        XCTAssertEqual(updates, 1)
+        XCTAssertEqual(storage.saved.applicationPreferences.sidebarWidth, 260)
+        XCTAssertEqual(player.interfacePreferences.sidebarWidth, 260)
+        XCTAssertEqual(player.interfacePreferences, model.applicationPreferences)
+        model.flushPlaybackVolume()
+    }
+
+    func testMixedPreferencesAndDirectSavedAssignmentsStillPublishAndRefreshLayout() {
+        let storage = SidebarLayoutStorage(), model = makeModel(storage)
+        var publications = 0
+        let observer = model.objectWillChange.sink { _ in publications += 1 }
+        defer { observer.cancel() }
+
+        let mixed = observeSidebar(model)
+        var preferences = model.applicationPreferences
+        preferences.sidebarCollapsed = true
+        preferences.posterSize = .large
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        wait(for: [mixed], timeout: 0.1)
+        XCTAssertGreaterThan(publications, 0)
+        XCTAssertEqual(model.sidebarPreferences, preferences)
+        let reset = observeSidebar(model)
+        publications = 0
+        XCTAssertTrue(model.updateApplicationPreferences(SettingsPage.general.restoringDefaults(in: preferences)))
+        wait(for: [reset], timeout: 0.1)
+        XCTAssertGreaterThan(publications, 0)
+        XCTAssertEqual(model.sidebarPreferences, ApplicationPreferences())
+        let direct = observeSidebar(model)
+        publications = 0
+        model.saved.applicationPreferences.sidebarWidth = 256
+        wait(for: [direct], timeout: 0.1)
+        XCTAssertGreaterThan(publications, 0)
+        XCTAssertEqual(model.sidebarPreferences.sidebarWidth, 256)
+        publications = 0
+        model.saved.deviceID = "another-device"
+        XCTAssertGreaterThan(publications, 0)
+    }
+
+    private func observeSidebar(_ model: ApplicationModel) -> XCTestExpectation {
+        let changed = expectation(description: "Sidebar layout updated")
+        withObservationTracking {
+            _ = model.sidebarPreferences
+        } onChange: {
+            changed.fulfill()
+        }
+        return changed
+    }
+
     func testFailedWidthWriteLeavesSavedWidthIntactAndCanRetry() {
         let storage = SidebarLayoutStorage(), model = makeModel(storage)
+        var publications = 0
+        let observer = model.objectWillChange.sink { _ in publications += 1 }
+        defer { observer.cancel() }
         var errors: [String] = []
         storage.failWrites = true
         XCTAssertFalse(SidebarPreferenceUpdate.width(300, model: model, onError: { errors.append($0) }))
         XCTAssertEqual(errors.count, 1)
         XCTAssertFalse(errors[0].isEmpty)
         XCTAssertEqual(model.applicationPreferences.sidebarWidth, 192)
+        XCTAssertEqual(model.sidebarPreferences.sidebarWidth, 192)
+        XCTAssertNotNil(model.preferencesError)
+        XCTAssertGreaterThan(publications, 0)
         XCTAssertEqual(storage.saved.applicationPreferences.sidebarWidth, 192)
         storage.failWrites = false
+        publications = 0
         XCTAssertTrue(SidebarPreferenceUpdate.width(300, model: model, onError: { errors.append($0) }))
         XCTAssertEqual(storage.writes, 1)
         XCTAssertEqual(model.applicationPreferences.sidebarWidth, 300)
         XCTAssertNil(model.preferencesError)
+        XCTAssertGreaterThan(publications, 0, "Clearing a storage error must still update affected views")
         XCTAssertEqual(errors.count, 1)
     }
 
@@ -162,6 +275,31 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertEqual(storage.writes, 3)
     }
 
+    func testNativeDividerRetryClearsSidebarSaveError() async throws {
+        let storage = SidebarLayoutStorage()
+        let original: CGFloat = 240
+        storage.saved.applicationPreferences.sidebarWidth = Double(original)
+        let model = makeModel(storage)
+        var showsError = false
+        let window = makeHost(model, width: 1220) { showsError = $0["navigation-error"] != nil }
+        defer { window.close() }
+        let split = try await nativeSplit(in: window)
+        let content = try XCTUnwrap(split.arrangedSubviews.last)
+        try await waitForLayout(window) { abs(content.frame.minX - original) <= 0.5 }
+
+        storage.failWrites = true
+        try trackDivider(in: split, window: window, dragOffsets: [20, 50])
+        try await waitForLayout(window) { showsError && abs(content.frame.minX - original) <= 0.5 }
+        XCTAssertNotNil(model.preferencesError)
+        XCTAssertEqual(storage.writes, 0)
+
+        storage.failWrites = false
+        try trackDivider(in: split, window: window, dragOffsets: [20, 50])
+        try await waitForLayout(window) { storage.writes == 1 && !showsError }
+        XCTAssertNil(model.preferencesError)
+        XCTAssertEqual(content.frame.minX, original + 50, accuracy: 0.5)
+    }
+
     func testNativeLayoutKeepsPreferredWidthAndAccessibilityResizePersists() async throws {
         let storage = SidebarLayoutStorage()
         storage.saved.applicationPreferences.sidebarWidth = 240
@@ -239,10 +377,12 @@ final class SidebarLayoutTests: XCTestCase {
         }
     }
 
-    private func makeHost(_ model: ApplicationModel, width: CGFloat, disablesAnimations: Bool = false) -> NSWindow {
+    private func makeHost(_ model: ApplicationModel, width: CGFloat, disablesAnimations: Bool = false,
+                          sidebarReport: @escaping ([String: CGRect]) -> Void = { _ in }) -> NSWindow {
         _ = NSApplication.shared
         let size = CGSize(width: width, height: 650)
         let root = NSHostingController(rootView: SeatRootView(model: model)
+            .onPreferenceChange(SeatSidebarFrameKey.self, perform: sidebarReport)
             .transaction { if disablesAnimations { $0.disablesAnimations = true } })
         root.sizingOptions = []
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),

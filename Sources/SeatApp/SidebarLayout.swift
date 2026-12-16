@@ -68,8 +68,7 @@ struct SeatSidebarSplit<Detail: View>: View {
                 .anchorPreference(key: SidebarEdgeAnchor.self, value: .bounds) { $0 }
                 .transformAnchorPreference(key: HomeShelfArtworkKey.self, value: .bounds) { $0.contentBounds = $1 }
                 .background {
-                    NativeSidebarDivider(preferred: model.applicationPreferences.sidebarWidth,
-                        available: availableWidth, collapsed: model.applicationPreferences.sidebarCollapsed,
+                    SidebarDivider(model: model, available: availableWidth,
                         reduceMotion: !appearance.allowsAnimation, saveWidth: { width, previousWidth in
                             guard model.applicationPreferences.sidebarWidth == previousWidth,
                                   !model.applicationPreferences.sidebarCollapsed else { return false }
@@ -79,6 +78,21 @@ struct SeatSidebarSplit<Detail: View>: View {
                 }
         }
         .frame(width: max(0, availableWidth))
+    }
+}
+
+/// Read the preference here so an opening or closing split does not have to
+/// reconstruct the detail column before AppKit can start moving the divider.
+private struct SidebarDivider: View {
+    let model: ApplicationModel
+    let available: CGFloat
+    let reduceMotion: Bool
+    let saveWidth: (CGFloat, Double) -> Bool
+
+    var body: some View {
+        let preferences = model.sidebarPreferences
+        NativeSidebarDivider(preferred: preferences.sidebarWidth, available: available,
+            collapsed: preferences.sidebarCollapsed, reduceMotion: reduceMotion, saveWidth: saveWidth)
     }
 }
 

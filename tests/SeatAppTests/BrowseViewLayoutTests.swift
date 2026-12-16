@@ -2740,6 +2740,64 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testAnimatedSidebarDoesNotReflowHiddenLibraryOrRestartSettledDetail() async throws {
+        _ = NSApplication.shared
+        let model = try makeFixture()
+        let presentation = DetailPresentation()
+        let size = NSSize(width: 1220, height: 820)
+        var frames: [String: CGRect] = [:]
+        let host = makeHost(model: model, size: size, detailPresentation: presentation,
+                            windowStyle: [.titled, .resizable, .fullSizeContentView],
+                            sidebarReport: { frames = $0 }, animateCarousel: true)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        model.page = "library"
+        try await settleNavigationChange(view)
+        let grid = try XCTUnwrap(libraryScroll(in: view))
+        let initialWidth = grid.frame.width
+        let position = CGPoint(x: 0, y: 300)
+        grid.contentView.scroll(to: position)
+        grid.reflectScrolledClipView(grid.contentView)
+        try await settle(view)
+        model.detail = model.items[9]
+        try await settleNavigationChange(view)
+        let token = presentation.generation
+
+        // Observe the actual scroll surface, independently of display speed.
+        // Its hidden grid must keep its width until it becomes visible.
+        var widths = Set<Int>()
+        grid.postsFrameChangedNotifications = true
+        let observer = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification,
+            object: grid, queue: .main) { _ in
+                MainActor.assumeIsolated { _ = widths.insert(Int(grid.frame.width.rounded())) }
+            }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        for collapsed in [true, false, true] {
+            widths = []
+            var preferences = model.applicationPreferences
+            preferences.sidebarCollapsed = collapsed
+            XCTAssertTrue(model.updateApplicationPreferences(preferences))
+            let edge = collapsed ? 0 : SidebarLayout.defaultWidth
+            try await waitUntil("The content must settle against the intended sidebar edge") {
+                view.layoutSubtreeIfNeeded()
+                guard let content = frames["content"] else { return false }
+                return abs(content.minX - edge) < 1 && abs(content.maxX - size.width) < 1
+            }
+            try await settle(view)
+            XCTAssertEqual(presentation.generation, token)
+            XCTAssertEqual(grid.frame.width, initialWidth, accuracy: 1)
+            XCTAssertTrue(widths.isSubset(of: [Int(initialWidth.rounded())]), "Hidden grid widths: \(widths)")
+            XCTAssertTrue(grid === libraryScroll(in: view))
+        }
+        model.dismissDetail()
+        try await settleNavigationChange(view)
+        XCTAssertTrue(grid === libraryScroll(in: view))
+        XCTAssertEqual(grid.frame.width, initialWidth + SidebarLayout.defaultWidth, accuracy: 1)
+        XCTAssertEqual(grid.contentView.bounds.origin.y, position.y, accuracy: 1)
+        await model.shutdown()
+    }
+
+    @MainActor
     func testSidebarChangesPreserveMountedLibraryAndScrolledDetailReturnPosition() async throws {
         _ = NSApplication.shared
         for size in [NSSize(width: 930, height: 650), NSSize(width: 1220, height: 820), NSSize(width: 1607, height: 978)] {
@@ -3057,6 +3115,62 @@ final class BrowseViewLayoutTests: XCTestCase {
         // An offscreen window need not own a field editor. When AppKit creates
         // one, assert its identity too; real keyboard focus is checked natively.
         if let editor { XCTAssertTrue(updatedField.currentEditor() === editor) }
+        await model.shutdown()
+    }
+
+    @MainActor
+    func testAnimatedDetailBackRetainsOutgoingScrollThroughFirstReturnLayout() async throws {
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        var preferences = model.applicationPreferences
+        preferences.autoRotateHomeRecommendations = false
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        let presentation = DetailPresentation()
+        var frames: [String: CGRect] = [:]
+        let host = makeHost(model: model, size: NSSize(width: 1220, height: 820),
+                            detailPresentation: presentation, sidebarReport: { frames = $0 }, animateCarousel: true)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        host.window.orderFront(nil)
+        model.refresh()
+        try await waitUntil("The home recommendation must be ready") {
+            model.catalogComplete && !model.homeRecommendations.isEmpty
+        }
+        try await settleNavigationChange(view)
+        let movie = try XCTUnwrap(model.homeRecommendations.first)
+        let browseIDs = Set(scrollViews(in: view).map(ObjectIdentifier.init))
+        func press(_ label: String) throws {
+            let button = try XCTUnwrap(nodes(in: view).first {
+                ($0 as AnyObject).accessibilityRole?() == .button && name($0) == label
+            }, label)
+            XCTAssertTrue((button as AnyObject).accessibilityPerformPress?() == true)
+        }
+        try press("查看推荐 \(movie.name) 详情")
+        try await waitUntil("Let the entrance animation finish before navigating back") {
+            model.detail?.id == movie.id && !model.detailLoading && !presentation.isTransitioning
+        }
+        try await settleNavigationChange(view)
+        let detail = try XCTUnwrap(detailScroll(in: view, excluding: browseIDs))
+        XCTAssertNil(frames["toolbar-tabs"])
+        try press("后退")
+        // Sample the first committed home layout rather than sleeping for a
+        // fraction of the animation. The old scroll must survive this layout.
+        try await waitUntil("The home toolbar must replace the detail toolbar") {
+            view.layoutSubtreeIfNeeded()
+            return model.detail == nil && frames["toolbar-tabs"] != nil
+        }
+        XCTAssertTrue(detail.isDescendant(of: view), "The settled detail should animate out on Back")
+        try await waitUntil("The outgoing detail must be removed after Back") {
+            view.layoutSubtreeIfNeeded()
+            return !detail.isDescendant(of: view) && !presentation.isTransitioning
+        }
         await model.shutdown()
     }
 

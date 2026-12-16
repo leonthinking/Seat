@@ -54,6 +54,23 @@ struct SeatMark: View {
     }
 }
 
+/// Navigation reads these measurements at the time of a keyboard or detail
+/// action. Moving the divider must not rebuild the root for every card frame.
+private final class BrowseNavigationGeometry {
+    var contentFrame = CGRect.zero
+    var sourceFrames: [String: CGRect] = [:]
+    var tracksOpenDivider = false
+}
+
+/// Keep menu state current without rebuilding all browse routes on a toggle.
+private struct NavigationCommandsModifier: ViewModifier {
+    let actions: @MainActor () -> SeatNavigationActions
+
+    func body(content: Content) -> some View {
+        content.focusedSceneValue(\.seatNavigationActions, actions())
+    }
+}
+
 struct SeatRootView: View {
     @ObservedObject var model: ApplicationModel
     @State private var removing: ServerConnection?
@@ -72,25 +89,24 @@ struct SeatRootView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @FocusState private var toolbarFocused: Bool
     @State private var leadingHovered = false
-    @State private var toolbarTracksOpenDivider = false
     @State private var trailingHovered = false
     @FocusState private var searchFocused: Bool
-    @State private var sourceFrames: [String: CGRect] = [:]
+    @State private var navigationGeometry = BrowseNavigationGeometry()
     @State private var rootBounds = CGRect.zero
-    @State private var contentFrame = CGRect.zero
     @State private var navigationError: String?
     @State private var searchRecommendationOffset = 0
     private var searchPage: BrowseDestination? {
         BrowseDestination(rawValue: model.page).flatMap { $0.isSearch ? $0 : nil }
     }
-    private var sidebarCollapsed: Bool { model.applicationPreferences.sidebarCollapsed }
+    private var sidebarCollapsed: Bool { model.sidebarPreferences.sidebarCollapsed }
     private var detailContext: String {
         var parts = [model.page, libraryScrollScope]
         if searchPage != nil { parts.append(model.searchTerm) }
         return String(reflecting: parts)
     }
     private var presentationBounds: CGRect {
-        CGRect(x: contentFrame.minX, y: rootBounds.minY, width: contentFrame.width, height: rootBounds.height)
+        let content = navigationGeometry.contentFrame
+        return CGRect(x: content.minX, y: rootBounds.minY, width: content.width, height: rootBounds.height)
     }
     private var navigationAllowed: Bool {
         !model.showLogin && model.recoveryPrompt == nil && !model.launchingPlayback
@@ -238,8 +254,13 @@ struct SeatRootView: View {
         rootLayout
         .ignoresSafeArea(.container, edges: .top)
         .onPreferenceChange(NavigationLayoutKey.self) { rootBounds = $0 }
-        .onPreferenceChange(SeatSidebarFrameKey.self) { if let frame = $0["content"] { contentFrame = frame } }
-        .onPreferenceChange(DetailSourceFrameKey.self) { sourceFrames = $0 }
+        .onPreferenceChange(SeatSidebarFrameKey.self) { frames in
+            guard let frame = frames["content"], frame != navigationGeometry.contentFrame else { return }
+            let previous = presentationBounds
+            navigationGeometry.contentFrame = frame
+            if presentationBounds != previous { synchronizeDetail() }
+        }
+        .onPreferenceChange(DetailSourceFrameKey.self) { navigationGeometry.sourceFrames = $0 }
         .onPreferenceChange(LightDetailTitleKey.self) { lightDetailTitleID = $0 }
         .onPreferenceChange(ScrolledDetailKey.self) { scrolledDetailID = $0 }
         .onPreferenceChange(DetailWindowPaletteKey.self) { palette in
@@ -247,12 +268,12 @@ struct SeatRootView: View {
         }
         .environment(\.detailInteractionActions, DetailInteractionActions(open: openDetail, goBack: goBack, showSeries: showSeries))
         .environment(\.detailFocusContext, DetailFocusContext(request: detailPresentation.returnFocusRequest,
-            consume: { sourceID, frame in
+            consume: { sourceID in
                 detailPresentation.consumeReturnFocus(sourceID: sourceID, scope: HomeArtworkScope(model: model),
                     context: detailContext, detailID: model.detail?.id, isVisible: navigationAllowed,
-                    frame: frame, viewport: presentationBounds)
+                    frame: navigationGeometry.sourceFrames[sourceID], viewport: presentationBounds)
             }, cancel: { detailPresentation.cancelReturnFocus() }))
-        .focusedSceneValue(\.seatNavigationActions, navigationActions)
+        .modifier(NavigationCommandsModifier(actions: { navigationActions }))
         .onChange(of: HomeArtworkScope(model: model)) { _, _ in navigation.invalidate(); synchronizeDetail() }
         .onChange(of: libraryKeyboardScope) { _, _ in reconcileLibraryKeyboard() }
         .onChange(of: libraryIDs) { _, _ in reconcileLibraryKeyboard() }
@@ -265,7 +286,7 @@ struct SeatRootView: View {
             if value != nil { libraryKeyboard.invalidatePendingFocus() }
             synchronizeDetail()
         }
-        .onChange(of: presentationBounds) { _, _ in synchronizeDetail() }
+        .onChange(of: rootBounds) { _, _ in synchronizeDetail() }
         .onChange(of: reduceMotion) { _, _ in synchronizeDetail() }
         .onChange(of: navigationAllowed) { _, allowed in
             if !allowed { navigation.invalidate(); detailPresentation.cancelReturnFocus(); searchFocused = false; libraryKeyboard.invalidatePendingFocus() }
@@ -283,13 +304,17 @@ struct SeatRootView: View {
             guard !Task.isCancelled else { return }
             detailPresentation.finish(generation: token)
         }
+        .onChange(of: model.preferencesError) { _, error in
+            if error == nil { navigationError = nil }
+        }
         .overlay(alignment: .bottom) {
-            if let navigationError {
+            if let navigationError, navigationError == model.preferencesError {
                 HStack {
                     Label(navigationError, systemImage: "exclamationmark.circle").textSelection(.enabled)
                     Button("关闭") { self.navigationError = nil }.buttonStyle(.plain)
                 }.font(.callout).padding(14).seatSurface(role: .popover)
                     .padding(20).accessibilityIdentifier("navigation-error")
+                    .background(SeatSidebarGeometry(id: "navigation-error"))
             }
         }
     }
@@ -389,7 +414,7 @@ struct SeatRootView: View {
     }
 
     private func moveLibrarySelection(_ direction: MoveCommandDirection) {
-        let columns = max(1, Int((max(0, contentFrame.width - 12 - 48) + 18)
+        let columns = max(1, Int((max(0, navigationGeometry.contentFrame.width - 12 - 48) + 18)
             / (model.applicationPreferences.posterSize.gridMinimum + 18)))
         switch direction {
         case .left: moveLibrarySelection(-1)
@@ -416,7 +441,7 @@ struct SeatRootView: View {
     private func openDetail(_ item: MediaItem, sourceID: String, keyboardOrigin: Bool) {
         navigation.invalidate(); searchFocused = false
         detailPresentation.prepareOpen(itemID: item.id, from: model.detail?.id, sourceID: sourceID,
-            scope: HomeArtworkScope(model: model), context: detailContext, sourceFrame: sourceFrames[sourceID],
+            scope: HomeArtworkScope(model: model), context: detailContext, sourceFrame: navigationGeometry.sourceFrames[sourceID],
             bounds: presentationBounds, reduceMotion: reduceMotion, restoreFocus: keyboardOrigin)
         withAnimation(detailPresentation.motion.animation) { model.showDetail(item) }
     }
@@ -426,7 +451,7 @@ struct SeatRootView: View {
         navigation.invalidate()
         guard let currentID = model.detail?.id else { model.navigateBack(); return }
         detailPresentation.prepareBack(from: currentID, to: model.backNavigationDetailID,
-            scope: HomeArtworkScope(model: model), context: detailContext, sourceFrames: sourceFrames,
+            scope: HomeArtworkScope(model: model), context: detailContext, sourceFrames: navigationGeometry.sourceFrames,
             bounds: presentationBounds, reduceMotion: reduceMotion)
         withAnimation(detailPresentation.motion.animation) { model.navigateBack() }
     }
@@ -442,7 +467,7 @@ struct SeatRootView: View {
         guard let seriesID = episode.seriesID else { model.showSeries(for: episode); return }
         if let currentID = model.detail?.id, model.hasDetailHistory(itemID: seriesID) {
             detailPresentation.prepareBack(from: currentID, to: seriesID, scope: HomeArtworkScope(model: model),
-                context: detailContext, sourceFrames: sourceFrames, bounds: presentationBounds, reduceMotion: reduceMotion)
+                context: detailContext, sourceFrames: navigationGeometry.sourceFrames, bounds: presentationBounds, reduceMotion: reduceMotion)
             withAnimation(detailPresentation.motion.animation) { model.showSeries(for: episode) }
         } else {
             // Resolve the parent first. A failed or cancelled lookup must not
@@ -462,11 +487,11 @@ struct SeatRootView: View {
         // Cap long server names so the centered tabs and trailing controls fit.
         let leadingInset: CGFloat = 94
         let sourceLimit = min(200, max(80, windowWidth / 2 - leadingInset - 220))
-        let expandedWidth = SidebarLayout.effectiveWidth(preferredWidth: model.applicationPreferences.sidebarWidth,
+        let expandedWidth = SidebarLayout.effectiveWidth(preferredWidth: model.sidebarPreferences.sidebarWidth,
                                                         availableWidth: windowWidth)
         let leading = SidebarToolbarLeadingLayout(paneWidth: paneWidth, expandedPaneWidth: expandedWidth,
                                                  leadingInset: leadingInset, collapsed: sidebarCollapsed,
-                                                 trackingOpenDivider: toolbarTracksOpenDivider)
+                                                 trackingOpenDivider: navigationGeometry.tracksOpenDivider)
         return ZStack {
             HStack(spacing: 8) {
                 leading {
@@ -493,10 +518,10 @@ struct SeatRootView: View {
                 // Divider drags keep the source hidden and follow the user's width
                 // before AppKit commits the new preference on mouse-up.
                 .onChange(of: sidebarCollapsed, initial: true) { _, collapsed in
-                    if collapsed { toolbarTracksOpenDivider = false }
+                    if collapsed { navigationGeometry.tracksOpenDivider = false }
                 }
                 .onChange(of: !sidebarCollapsed && abs(paneWidth - expandedWidth) < 0.5, initial: true) { _, atOpenEdge in
-                    if atOpenEdge { toolbarTracksOpenDivider = true }
+                    if atOpenEdge { navigationGeometry.tracksOpenDivider = true }
                 }
 
                 if !isHomeTabRoot, model.canNavigateBack || model.canNavigateForward {
@@ -738,131 +763,138 @@ struct SeatRootView: View {
     }
 
     private var homeContent: some View {
-      GeometryReader { geometry in
         let appearance = validHomeArtwork(homeArtwork)?.homeAppearance ?? .neutral
-        let caption = homeCaption(appearance)
-        let contentInset: CGFloat = geometry.size.width < 760 ? 24 : 40
-        ScrollView {
-            VStack(alignment: .leading, spacing: HomeHeroCarousel.shelfGap) {
-                if homeHasHero {
-                    Group {
-                        if model.homeRecommendations.isEmpty {
-                            ShelfRefreshSkeleton(.hero)
-                                .accessibilityRepresentation { Text("正在加载推荐影片") }
-                        } else {
-                            HomeHeroCarousel(model: model, items: model.homeRecommendations,
-                                             libraryName: model.selectedLibrary?.name ?? "当前媒体库",
-                                             isVisible: model.page == "home" && model.detail == nil,
-                                             toolbarInteracting: model.isToolbarRefreshing || toolbarFocused || leadingHovered || trailingHovered,
-                                             toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight)
+        // A moving divider changes insets and the banner size. Keep shelf
+        // construction, including sorting recent items, outside that callback.
+        let shelves = homeShelves(appearance)
+        return GeometryReader { geometry in
+            let contentInset: CGFloat = geometry.size.width < 760 ? 24 : 40
+            ScrollView {
+                VStack(alignment: .leading, spacing: HomeHeroCarousel.shelfGap) {
+                    if homeHasHero {
+                        Group {
+                            if model.homeRecommendations.isEmpty {
+                                ShelfRefreshSkeleton(.hero)
+                                    .accessibilityRepresentation { Text("正在加载推荐影片") }
+                            } else {
+                                HomeHeroCarousel(model: model, items: model.homeRecommendations,
+                                                 libraryName: model.selectedLibrary?.name ?? "当前媒体库",
+                                                 isVisible: model.page == "home" && model.detail == nil,
+                                                 toolbarInteracting: model.isToolbarRefreshing || toolbarFocused || leadingHovered || trailingHovered,
+                                                 toolbarBottom: rootBounds.minY + SeatSidebarMetrics.titlebarHeight)
+                            }
+                        }.padding(.horizontal, -contentInset).padding(.top, -24)
+                    } else {
+                      HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("开始观看").font(.system(size: 30, weight: .semibold)).shelfRefreshRegion()
+                            Text("接着上次的故事，或挑一部新的。").font(.system(size: 14)).foregroundStyle(SeatChrome.secondaryText)
                         }
-                    }.padding(.horizontal, -contentInset).padding(.top, -24)
-                } else {
-                  HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("开始观看").font(.system(size: 30, weight: .semibold)).shelfRefreshRegion()
-                        Text("接着上次的故事，或挑一部新的。").font(.system(size: 14)).foregroundStyle(SeatChrome.secondaryText)
+                        Spacer()
+                        Button { model.navigate(to: "library") } label: {
+                            Label("浏览片库", systemImage: "arrow.right")
+                        }
+                            .buttonStyle(.plain).foregroundStyle(appearance.accentText)
+                      }
+                    }
+                    shelves
+                }
+                .environment(\.colorScheme, appearance.isLight ? .light : .dark)
+                .padding(.horizontal, contentInset).padding(.vertical, 24)
+                .backgroundPreferenceValue(HomeShelfArtworkKey.self, alignment: .top) { artwork in
+                    // Even a missing or pending banner ends on the neutral canvas.
+                    // Do not expose the previous film's window tint below that edge.
+                    if homeHasHero {
+                        let size = CGSize(width: geometry.size.width, height: HomeHeroCarousel.height(for: geometry.size.width))
+                        let fields = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
+                                                      incoming: validHomeArtwork(artwork.incoming), progress: artwork.progress)
+                        HomeShelfWash(heroSize: size, artwork: fields, inkChanged: { homeArtwork = $0 })
+                            .onDisappear { homeArtwork = nil }
+                            // Only the wash fills unusually tall windows. Proposing
+                            // a minimum document height stretches loading placeholders.
+                            .frame(minHeight: geometry.size.height, alignment: .top)
+                            // The hero paints this same field under its measured
+                            // title. Leave the shared window header unobscured.
+                            .padding(.top, HomeHeroCarousel.copyBottomInset - size.height)
+                            .clipped()
+                            .padding(.top, size.height - HomeHeroCarousel.copyBottomInset)
+                    }
+                }
+                .background {
+                    BrowseScrollRestoration(memory: scrollMemory, scope: "home|\(browseScope)",
+                        provisionalScope: "home|\(model.connection?.id.uuidString ?? "")|",
+                        isReady: { model.homeContentReady && !model.isToolbarRefreshing }, isVisible: { model.page == "home" && model.detail == nil })
+                        .frame(width: 0, height: 0).accessibilityHidden(true)
+                }
+            }.coordinateSpace(name: "home-scroll-viewport")
+                .accessibilityIdentifier("home-scroll")
+        }
+    }
+
+    @ViewBuilder private func homeShelves(_ appearance: DetailArtworkAppearance) -> some View {
+        let caption = homeCaption(appearance)
+        VStack(alignment: .leading, spacing: 16) {
+            sectionTitle("继续观看", caption: caption, subtitle: model.connection?.compatibilityMode == true ? "当前媒体库" : "当前服务器 · 已选媒体库")
+            if model.displayedContinuing.isEmpty && model.continuingContentPending && homeHasLibrarySection && model.canBrowseCurrentMedia {
+                ShelfRefreshSkeleton(.continuingRail)
+                    .accessibilityRepresentation { Text("正在加载继续观看") }
+            } else if model.displayedContinuing.isEmpty {
+                let failed = model.continuingContentFailed
+                HStack(spacing: 14) {
+                    Image(systemName: failed ? "exclamationmark.circle" : "play.circle")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(appearance.accentText)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(failed ? "暂时无法读取继续观看" : "从片库开始观看")
+                        Text(failed ? "可刷新媒体库重试。" : "有播放进度的内容会显示在这里。")
+                            .font(.caption).foregroundStyle(appearance.hasArtwork ? appearance.secondaryText : SeatChrome.secondaryText)
                     }
                     Spacer()
-                    Button { model.navigate(to: "library") } label: {
-                        Label("浏览片库", systemImage: "arrow.right")
-                    }
-                        .buttonStyle(.plain).foregroundStyle(appearance.accentText)
-                  }
-                }
-                VStack(alignment: .leading, spacing: 16) {
-                    sectionTitle("继续观看", caption: caption, subtitle: model.connection?.compatibilityMode == true ? "当前媒体库" : "当前服务器 · 已选媒体库")
-                    if model.displayedContinuing.isEmpty && model.continuingContentPending && homeHasLibrarySection && model.canBrowseCurrentMedia {
-                        ShelfRefreshSkeleton(.continuingRail)
-                            .accessibilityRepresentation { Text("正在加载继续观看") }
-                    } else if model.displayedContinuing.isEmpty {
-                        let failed = model.continuingContentFailed
-                        HStack(spacing: 14) {
-                            Image(systemName: failed ? "exclamationmark.circle" : "play.circle")
-                                .font(.system(size: 28, weight: .light))
-                                .foregroundStyle(appearance.accentText)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(failed ? "暂时无法读取继续观看" : "从片库开始观看")
-                                Text(failed ? "可刷新媒体库重试。" : "有播放进度的内容会显示在这里。")
-                                    .font(.caption).foregroundStyle(appearance.hasArtwork ? appearance.secondaryText : SeatChrome.secondaryText)
-                            }
-                            Spacer()
-                        }.padding(22).frame(maxWidth: .infinity)
-                            .background(!appearance.hasArtwork && !hasBrowsePoster && !reduceTransparency && contrast != .increased
-                                        ? Color.white.opacity(0.065) : appearance.panelFill,
-                                        in: RoundedRectangle(cornerRadius: 14))
-                            .shelfRefreshRegion(cornerRadius: 14)
-                    } else {
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 16) {
-                                ForEach(model.displayedContinuing) { item in
-                                    ContinueCard(model: model, item: item, kind: "home-continue", appearance: appearance).frame(width: 254)
-                                }
-                            }.padding(.bottom, 4)
-                        }.scrollIndicators(.hidden)
-                    }
-                }.accessibilityIdentifier("home-continue-watching")
-                if homeHasLibrarySection {
-                    VStack(alignment: .leading, spacing: 14) {
-                        sectionTitle("我的媒体库", caption: caption, subtitle: model.libraries.isEmpty ? "" : "\(model.libraries.count) 个")
-                        if model.libraries.isEmpty {
-                            ShelfRefreshSkeleton(.libraryTiles(count: model.connection?.libraryIDs.count ?? 0))
-                                .accessibilityRepresentation { Text("正在加载媒体库") }
-                        } else {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
-                                ForEach(model.libraries) { library in
-                                    Button {
-                                        model.navigate(to: "library", libraryID: library.id)
-                                    } label: {
-                                        HStack(spacing: 12) {
-                                            Image(systemName: library.collectionType == "tvshows" ? "tv" : "film")
-                                                .font(.system(size: 20)).foregroundStyle(appearance.accentText)
-                                            Text(library.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                                            Spacer(minLength: 0)
-                                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(appearance.secondaryText)
-                                        }.padding(17).background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 12)).shelfRefreshRegion(cornerRadius: 12)
-                                    }.buttonStyle(.plain).help("浏览 \(library.name)")
-                                }
-                            }
+                }.padding(22).frame(maxWidth: .infinity)
+                    .background(!appearance.hasArtwork && !hasBrowsePoster && !reduceTransparency && contrast != .increased
+                                ? Color.white.opacity(0.065) : appearance.panelFill,
+                                in: RoundedRectangle(cornerRadius: 14))
+                    .shelfRefreshRegion(cornerRadius: 14)
+            } else {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 16) {
+                        ForEach(model.displayedContinuing) { item in
+                            ContinueCard(model: model, item: item, kind: "home-continue", appearance: appearance).frame(width: 254)
+                        }
+                    }.padding(.bottom, 4)
+                }.scrollIndicators(.hidden)
+            }
+        }.accessibilityIdentifier("home-continue-watching")
+        if homeHasLibrarySection {
+            VStack(alignment: .leading, spacing: 14) {
+                sectionTitle("我的媒体库", caption: caption, subtitle: model.libraries.isEmpty ? "" : "\(model.libraries.count) 个")
+                if model.libraries.isEmpty {
+                    ShelfRefreshSkeleton(.libraryTiles(count: model.connection?.libraryIDs.count ?? 0))
+                        .accessibilityRepresentation { Text("正在加载媒体库") }
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
+                        ForEach(model.libraries) { library in
+                            Button {
+                                model.navigate(to: "library", libraryID: library.id)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: library.collectionType == "tvshows" ? "tv" : "film")
+                                        .font(.system(size: 20)).foregroundStyle(appearance.accentText)
+                                    Text(library.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                                    Spacer(minLength: 0)
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(appearance.secondaryText)
+                                }.padding(17).background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 12)).shelfRefreshRegion(cornerRadius: 12)
+                            }.buttonStyle(.plain).help("浏览 \(library.name)")
                         }
                     }
-                    if model.applicationPreferences.showRecentlyAdded { homeLibraryRail(appearance) }
-                } else if !model.libraryListPending && !model.catalogFailed {
-                    emptyState(icon: "rectangle.stack", title: "还没有可浏览的媒体库", text: "为此连接选择媒体库后，即可开始浏览。",
-                               caption: caption)
-                    Button("选择媒体库") { model.reauthenticate = model.connection; model.showLogin = true }
                 }
             }
-            .environment(\.colorScheme, appearance.isLight ? .light : .dark)
-            .padding(.horizontal, contentInset).padding(.vertical, 24)
-            .backgroundPreferenceValue(HomeShelfArtworkKey.self, alignment: .top) { artwork in
-                // Even a missing or pending banner ends on the neutral canvas.
-                // Do not expose the previous film's window tint below that edge.
-                if homeHasHero {
-                    let size = CGSize(width: geometry.size.width, height: HomeHeroCarousel.height(for: geometry.size.width))
-                    let fields = HomeShelfArtwork(outgoing: validHomeArtwork(artwork.outgoing),
-                                                  incoming: validHomeArtwork(artwork.incoming), progress: artwork.progress)
-                    HomeShelfWash(heroSize: size, artwork: fields, inkChanged: { homeArtwork = $0 })
-                        .onDisappear { homeArtwork = nil }
-                        // Only the wash fills unusually tall windows. Proposing
-                        // a minimum document height stretches loading placeholders.
-                        .frame(minHeight: geometry.size.height, alignment: .top)
-                        // The hero paints this same field under its measured
-                        // title. Leave the shared window header unobscured.
-                        .padding(.top, HomeHeroCarousel.copyBottomInset - size.height)
-                        .clipped()
-                        .padding(.top, size.height - HomeHeroCarousel.copyBottomInset)
-                }
-            }
-            .background {
-                BrowseScrollRestoration(memory: scrollMemory, scope: "home|\(browseScope)",
-                    provisionalScope: "home|\(model.connection?.id.uuidString ?? "")|",
-                    isReady: { model.homeContentReady && !model.isToolbarRefreshing }, isVisible: { model.page == "home" && model.detail == nil })
-                    .frame(width: 0, height: 0).accessibilityHidden(true)
-            }
-        }.coordinateSpace(name: "home-scroll-viewport")
-            .accessibilityIdentifier("home-scroll")
-      }
+            if model.applicationPreferences.showRecentlyAdded { homeLibraryRail(appearance) }
+        } else if !model.libraryListPending && !model.catalogFailed {
+            emptyState(icon: "rectangle.stack", title: "还没有可浏览的媒体库", text: "为此连接选择媒体库后，即可开始浏览。",
+                       caption: caption)
+            Button("选择媒体库") { model.reauthenticate = model.connection; model.showLogin = true }
+        }
     }
 
     private func homeLibraryRail(_ appearance: DetailArtworkAppearance) -> some View {
@@ -1599,6 +1631,9 @@ private struct MediaDetailView: View {
     }
 
     var body: some View {
+        // Changing the viewport moves these sections without changing their data.
+        let sections = VStack(alignment: .leading, spacing: 28) { detailSections }
+            .opacity(model.isToolbarRefreshing ? 0 : 1)
         GeometryReader { viewport in
             let inset: CGFloat = viewport.size.width >= 760 ? 32 : 20
             let topInset = model.errorMessage == nil ? SeatSidebarMetrics.titlebarHeight : 0
@@ -1622,8 +1657,7 @@ private struct MediaDetailView: View {
                                 .padding(.top, topInset + 24)
                         }
                     }
-                    VStack(alignment: .leading, spacing: 28) { detailSections }
-                        .opacity(model.isToolbarRefreshing ? 0 : 1)
+                    sections
                         .padding(.horizontal, inset)
                         .padding(.top, model.seriesPresentation.showsAll ? topInset + 24 : 20)
                         .padding(.bottom, 36)

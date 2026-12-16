@@ -4,7 +4,7 @@ import SeatCore
 
 struct DetailFocusContext {
     var request: DetailReturnFocusRequest?
-    var consume: (String, CGRect) -> Bool = { _, _ in false }
+    var consume: (String) -> Bool = { _ in false }
     var cancel: () -> Void = {}
 }
 
@@ -73,7 +73,6 @@ struct DetailEntryButton<Label: View>: View {
     @Environment(\.detailFocusContext) private var focusContext
     @Environment(\.isEnabled) private var isEnabled
     @FocusState private var focused: Bool
-    @State private var sourceFrame = CGRect.zero
     private var sourceID: String { DetailSourceKey(kind: kind, itemID: item.id).id }
 
     @ViewBuilder var body: some View {
@@ -110,7 +109,6 @@ struct DetailEntryButton<Label: View>: View {
             return .handled
         }
         .detailSource(id: sourceID)
-        .onPreferenceChange(DetailSourceFrameKey.self) { sourceFrame = $0[sourceID] ?? .zero }
         .onChange(of: focused) { _, value in
             focusChanged(value)
             if value { focusContext.cancel() }
@@ -127,7 +125,7 @@ struct DetailEntryButton<Label: View>: View {
             // who has already focused another control takes precedence.
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, isEnabled, NSApp.keyWindow?.firstResponder === responder else { return }
-            if focusContext.consume(sourceID, sourceFrame) { focused = true }
+            if focusContext.consume(sourceID) { focused = true }
         }
     }
 

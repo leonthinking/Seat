@@ -58,6 +58,8 @@ extension EnvironmentValues {
 /// A restrained hint of the originating control's direction. It deliberately
 /// does not pretend a landscape banner and a portrait poster are the same image.
 struct DetailTransitionMotion: Equatable {
+    static let idle = DetailTransitionMotion(sourceFrame: nil, bounds: .zero, reduceMotion: true)
+
     let offset: CGSize
     let scale: CGFloat
     let anchor: UnitPoint
@@ -113,12 +115,13 @@ final class DetailPresentation: ObservableObject {
     private struct Visit {
         let itemID: String
         let sourceID: String?
+        let sourceBounds: CGRect
         let restoresFocus: Bool
     }
 
     @Published private(set) var generation = UUID()
     @Published private(set) var isTransitioning = false
-    @Published private(set) var motion = DetailTransitionMotion(sourceFrame: nil, bounds: .zero, reduceMotion: true)
+    @Published private(set) var motion = DetailTransitionMotion.idle
     @Published private(set) var returnFocusRequest: DetailReturnFocusRequest?
     private var visits: [Visit] = []
     private var scope: HomeArtworkScope?
@@ -141,9 +144,9 @@ final class DetailPresentation: ObservableObject {
         if currentDetailID == nil {
             visits = []
         } else if visits.last?.itemID != currentDetailID {
-            visits = [Visit(itemID: currentDetailID!, sourceID: nil, restoresFocus: false)]
+            visits = [Visit(itemID: currentDetailID!, sourceID: nil, sourceBounds: bounds, restoresFocus: false)]
         }
-        visits.append(Visit(itemID: itemID, sourceID: normalized(sourceID), restoresFocus: restoreFocus))
+        visits.append(Visit(itemID: itemID, sourceID: normalized(sourceID), sourceBounds: bounds, restoresFocus: restoreFocus))
         detailID = itemID
         return start(sourceFrame: scope == nil ? nil : sourceFrame, bounds: bounds, reduceMotion: reduceMotion)
     }
@@ -170,7 +173,11 @@ final class DetailPresentation: ObservableObject {
         } else { visits = [] }
         detailID = targetDetailID
         let sourceID = origin?.sourceID
-        let token = start(sourceFrame: scope == nil ? nil : sourceID.flatMap { sourceFrames[$0] },
+        // Hidden browse grids keep their old layout during sidebar motion. A
+        // different viewport invalidates the animation anchor, not the ID used
+        // for keyboard focus after the grid resumes live layout.
+        let hasCurrentLayout = scope != nil && origin?.sourceBounds == bounds
+        let token = start(sourceFrame: hasCurrentLayout ? sourceID.flatMap { sourceFrames[$0] } : nil,
                           bounds: bounds, reduceMotion: reduceMotion)
         if let sourceID, origin?.restoresFocus == true, let scope {
             returnFocusRequest = DetailReturnFocusRequest(id: UUID(), sourceID: sourceID, scope: scope,
@@ -187,25 +194,33 @@ final class DetailPresentation: ObservableObject {
         let geometryChanged = self.bounds != bounds
         let motionChanged = self.reduceMotion != reduceMotion
         setEnvironment(scope: scope, context: context, bounds: bounds, reduceMotion: reduceMotion)
-        if environmentChanged || self.detailID != detailID {
+        if environmentChanged {
+            // setEnvironment already invalidated the old route and its completion.
+            self.detailID = detailID
+        } else if self.detailID != detailID {
             visits = []
             self.detailID = detailID
             cancelMotion()
-            returnFocusRequest = nil
-        } else if geometryChanged || motionChanged {
+            cancelReturnFocus()
+        } else if motionChanged || (geometryChanged && (isTransitioning || returnFocusRequest != nil)) {
+            // Each divider step changes bounds. Only an active transition or
+            // pending keyboard return still depends on the previous geometry.
             cancelMotion()
-            returnFocusRequest = nil
+            cancelReturnFocus()
         }
     }
 
     @discardableResult
     func finish(generation token: UUID) -> Bool {
         guard token == generation else { return false }
-        isTransitioning = false
+        // Keep the mounted view's transition until its next navigation event.
+        if isTransitioning { isTransitioning = false }
         return true
     }
 
-    func cancelReturnFocus() { returnFocusRequest = nil }
+    func cancelReturnFocus() {
+        if returnFocusRequest != nil { returnFocusRequest = nil }
+    }
 
     /// A late catalog reply or stale hidden surface cannot consume the request.
     /// The caller sets its local FocusState only after this returns true.
@@ -229,7 +244,10 @@ final class DetailPresentation: ObservableObject {
 
     private func setEnvironment(scope: HomeArtworkScope?, context: String, bounds: CGRect, reduceMotion: Bool) {
         if !hasEnvironment || self.scope != scope || self.context != context {
-            visits = []; detailID = nil; returnFocusRequest = nil; cancelMotion()
+            visits = []
+            detailID = nil
+            cancelReturnFocus()
+            cancelMotion()
         }
         self.scope = scope; self.context = context; self.bounds = bounds
         self.reduceMotion = reduceMotion; hasEnvironment = true
@@ -243,7 +261,8 @@ final class DetailPresentation: ObservableObject {
     }
 
     private func cancelMotion() {
-        generation = UUID(); isTransitioning = false
-        motion = DetailTransitionMotion(sourceFrame: nil, bounds: .zero, reduceMotion: true)
+        generation = UUID()
+        if isTransitioning { isTransitioning = false }
+        if motion != .idle { motion = .idle }
     }
 }

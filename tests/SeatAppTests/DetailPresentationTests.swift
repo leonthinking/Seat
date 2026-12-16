@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import XCTest
 @testable import SeatApp
@@ -123,7 +124,67 @@ final class DetailPresentationTests: XCTestCase {
         XCTAssertFalse(presentation.finish(generation: entering))
         presentation.prepareBack(from: "movie", to: nil, scope: scope, context: context,
             sourceFrames: ["card": card], bounds: resized, reduceMotion: false, now: 10)
+        XCTAssertTrue(DetailTransitionMotion.isVisible(card, in: resized))
+        XCTAssertEqual(presentation.motion, DetailTransitionMotion(sourceFrame: nil, bounds: resized, reduceMotion: false),
+                       "The old layout's card can still intersect the new viewport without being the correct anchor")
         XCTAssertEqual(presentation.returnFocusRequest?.sourceID, "card")
+        XCTAssertTrue(presentation.consumeReturnFocus(sourceID: "card", scope: scope, context: context, detailID: nil,
+            isVisible: true, frame: card.offsetBy(dx: 58, dy: 0), viewport: resized, now: 10.2))
+    }
+
+    func testSidebarResizingDoesNotPublishOnIdleBrowseOrSettledDetail() {
+        let presentation = DetailPresentation(), scope = identity()
+        presentation.synchronize(scope: scope, context: context, detailID: nil, bounds: bounds, reduceMotion: false)
+        var publications = 0
+        let subscription = presentation.objectWillChange.sink { _ in publications += 1 }
+        defer { subscription.cancel() }
+
+        for detailID: String? in [nil, "movie"] {
+            if let detailID {
+                let entering = open(presentation, item: detailID, source: "card", scope: scope)
+                let transition = presentation.motion
+                XCTAssertTrue(presentation.finish(generation: entering))
+                XCTAssertFalse(presentation.isTransitioning)
+                XCTAssertEqual(presentation.motion, transition)
+            }
+            let original = presentation.generation
+            publications = 0
+            presentation.cancelReturnFocus()
+            for x in [128, 64, 0, 64, 128, 192] {
+                let frame = CGRect(x: CGFloat(x), y: 0, width: bounds.maxX - CGFloat(x), height: bounds.height)
+                presentation.synchronize(scope: scope, context: context, detailID: detailID,
+                                         bounds: frame, reduceMotion: false)
+            }
+            // The root's completion task can also run for an idle generation.
+            presentation.finish(generation: original)
+            XCTAssertEqual(presentation.generation, original)
+            XCTAssertEqual(publications, 0, "Resizing an idle page must not invalidate its root view")
+        }
+        back(presentation, from: "movie", to: nil, scope: scope, frames: ["card": card])
+        XCTAssertEqual(presentation.motion, DetailTransitionMotion(sourceFrame: card, bounds: bounds, reduceMotion: false),
+                       "An unchanged final viewport should retain its directional animation")
+        XCTAssertEqual(presentation.returnFocusRequest?.sourceID, "card")
+    }
+
+    func testSidebarResizingCancelsSettledReturnFocusOnlyOnceIncludingReducedMotion() {
+        let scope = identity()
+        for reduced in [false, true] {
+            let presentation = DetailPresentation()
+            presentation.prepareOpen(itemID: "movie", from: nil, sourceID: "card", scope: scope,
+                context: context, sourceFrame: card, bounds: bounds, reduceMotion: reduced)
+            let returning = presentation.prepareBack(from: "movie", to: nil, scope: scope, context: context,
+                sourceFrames: ["card": card], bounds: bounds, reduceMotion: reduced)
+            presentation.finish(generation: returning)
+            XCTAssertNotNil(presentation.returnFocusRequest)
+            presentation.synchronize(scope: scope, context: context, detailID: nil,
+                                     bounds: bounds.offsetBy(dx: -16, dy: 0), reduceMotion: reduced)
+            XCTAssertNil(presentation.returnFocusRequest)
+            XCTAssertFalse(presentation.finish(generation: returning))
+            let settled = presentation.generation
+            presentation.synchronize(scope: scope, context: context, detailID: nil,
+                                     bounds: bounds.offsetBy(dx: -32, dy: 0), reduceMotion: reduced)
+            XCTAssertEqual(presentation.generation, settled)
+        }
     }
 
     func testReduceMotionChangeImmediatelySettlesAndInvalidatesOldCompletion() {

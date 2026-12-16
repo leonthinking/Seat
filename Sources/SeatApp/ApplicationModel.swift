@@ -1,10 +1,33 @@
 import SwiftUI
 import SeatCore
 
+// The split and toolbar track this signal. Media rows observe the model
+// but do not need to rebuild when only the divider preference changes.
+@Observable private final class SidebarChanges {
+    var revision: UInt = 0
+}
+
 @MainActor
 final class ApplicationModel: ObservableObject {
-    @Published var saved = SavedApplication() {
+    private let sidebarChanges = SidebarChanges()
+    var sidebarPreferences: ApplicationPreferences {
+        _ = sidebarChanges.revision
+        return applicationPreferences
+    }
+
+    var saved: SavedApplication {
+        get { storedApplication }
+        set {
+            objectWillChange.send()
+            storedApplication = newValue
+        }
+    }
+    private var storedApplication = SavedApplication() {
         didSet {
+            if oldValue.applicationPreferences.sidebarCollapsed != applicationPreferences.sidebarCollapsed ||
+                oldValue.applicationPreferences.sidebarWidth != applicationPreferences.sidebarWidth {
+                sidebarChanges.revision &+= 1
+            }
             if let session = toolbarRefreshSession, session.connection != connection { endToolbarRefresh() }
         }
     }
@@ -352,7 +375,21 @@ final class ApplicationModel: ObservableObject {
         candidate.applicationPreferences = preferences.normalized
         do {
             try write(candidate)
-            saved = candidate; preferencesError = nil
+            // Compare the entire normalized preference set so future settings
+            // still invalidate all consumers when changed alongside the sidebar.
+            var sidebarOnly = applicationPreferences
+            sidebarOnly.sidebarWidth = candidate.applicationPreferences.sidebarWidth
+            sidebarOnly.sidebarCollapsed = candidate.applicationPreferences.sidebarCollapsed
+            let layoutOnly = candidate.applicationPreferences == sidebarOnly
+            if layoutOnly {
+                storedApplication = candidate
+            } else {
+                saved = candidate
+            }
+            if preferencesError != nil { preferencesError = nil }
+            // A divider edit cannot change playback policy or supersede a
+            // pending volume save from the active playback session.
+            if layoutOnly { return true }
             player?.updateInterfacePreferences(candidate.applicationPreferences)
             if !candidate.applicationPreferences.rememberVolume {
                 volumeSaveTask?.cancel(); volumeSaveTask = nil; pendingPlaybackVolume = nil
