@@ -38,6 +38,10 @@ if [[ "$signing_mode" == local && ( "${SEATSIX_SIGNING_IDENTITY+x}" == x || "${T
   echo 'Seat signing: unset signing identity overrides when using --local.' >&2
   exit 2
 fi
+if [[ "$(uname -m)" != arm64 ]]; then
+  echo 'Seat requires an Apple Silicon Mac. Run the build in a native arm64 shell.' >&2
+  exit 1
+fi
 build_app() {
   configuration="$1"
   signing_mode="$2"
@@ -49,7 +53,7 @@ build_app() {
   fi
   unset SEATSIX_SYSTEM_PLAYER
   if [[ "$signing_mode" == full ]]; then
-    export SEATSIX_DECODER_PREFIX="${SEATSIX_DECODER_PREFIX:?Set SEATSIX_DECODER_PREFIX to the prepared universal decoder SDK}"
+    export SEATSIX_DECODER_PREFIX="${SEATSIX_DECODER_PREFIX:?Set SEATSIX_DECODER_PREFIX to the prepared decoder SDK}"
     SEATSIX_DECODER_PREFIX="$(cd "$SEATSIX_DECODER_PREFIX" && pwd -P)"
     notices="${SEATSIX_DECODER_NOTICES:-$SEATSIX_DECODER_PREFIX/ThirdPartyNotices}"
     if [[ ! -f "$SEATSIX_DECODER_PREFIX/include/mpv/client.h" || ! -f "$SEATSIX_DECODER_PREFIX/lib/libmpv.dylib" || ! -d "$notices" ]]; then
@@ -101,30 +105,26 @@ build_app() {
   trap cleanup EXIT
   trap 'exit 130' INT
   mkdir -p "$staging_app/Contents/MacOS" "$staging_app/Contents/Resources"
+  args=(-c "$configuration" --arch arm64)
+  build_args=(--disable-sandbox --product Seat)
   if [[ "$distribution" == true ]]; then
-    slices=()
+    args+=(--scratch-path "$PWD/.build/$signing_mode")
+    build_args+=(-Xswiftc -file-prefix-map -Xswiftc "$PWD=." -Xcc "-ffile-prefix-map=$PWD=." -Xlinker -S)
+  fi
+  swift build "${args[@]}" "${build_args[@]}"
+  bin_path="$(swift build "${args[@]}" --show-bin-path)"
+  executable="$staging_app/Contents/MacOS/Seat"
+  cp "$bin_path/Seat" "$executable"
+  if [[ "$distribution" == true ]]; then
     player=system
     if [[ "$signing_mode" == full ]]; then player=full; fi
-    for cpu in arm64 x86_64; do
-      args=(--scratch-path "$PWD/.build/$signing_mode" -c release --arch "$cpu")
-      swift build --disable-sandbox "${args[@]}" --product Seat \
-        -Xswiftc -file-prefix-map -Xswiftc "$PWD=." -Xcc "-ffile-prefix-map=$PWD=." -Xlinker -S
-      bin_path="$(swift build "${args[@]}" --show-bin-path)"
-      slice="$staging_root/Seat-$cpu"
-      cp "$bin_path/Seat" "$slice"
-      python3 scripts/bundle-media-libraries.py "--prepare-$player-slice" "$slice"
-      slices+=("$slice")
-    done
-    lipo -create "${slices[@]}" -output "$staging_app/Contents/MacOS/Seat"
+    python3 scripts/bundle-media-libraries.py "--prepare-$player-slice" "$executable"
     cp LICENSE "$staging_app/Contents/Resources/LICENSE"
     if [[ "$signing_mode" == full ]]; then
       python3 scripts/bundle-media-libraries.py --install-full-sdk "$SEATSIX_DECODER_PREFIX" "$staging_app"
       cp -R "$notices" "$staging_app/Contents/Resources/ThirdPartyNotices"
     fi
   else
-    swift build --disable-sandbox -c "$configuration" --product Seat
-    bin_path="$(swift build -c "$configuration" --show-bin-path)"
-    cp "$bin_path/Seat" "$staging_app/Contents/MacOS/Seat"
     cp -R "$bin_path/Seat_SeatApp.bundle" "$staging_app/Contents/Resources/"
   fi
   /bin/bash scripts/build-icon.sh icon/Seat.png "$staging_root" "$staging_app/Contents/Resources/Seat.icns"

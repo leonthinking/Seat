@@ -2,12 +2,7 @@
 import PackageDescription
 import Foundation
 
-#if arch(arm64)
-let defaultBrewPrefix = "/opt/homebrew"
-#else
-let defaultBrewPrefix = "/usr/local"
-#endif
-let brewPrefix = ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"] ?? defaultBrewPrefix
+let brewPrefix = ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"] ?? "/opt/homebrew"
 let decoderPrefix = ProcessInfo.processInfo.environment["SEATSIX_DECODER_PREFIX"]
 let mpvPrefix = decoderPrefix ?? (brewPrefix + "/opt/mpv")
 let systemPlayer = ProcessInfo.processInfo.environment["SEATSIX_SYSTEM_PLAYER"] == "1"

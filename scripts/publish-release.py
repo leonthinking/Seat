@@ -16,12 +16,16 @@ def validate(directory, tag, allow_previous_format=False):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError(f"Expected a release directory: {directory}")
     files = {p.name: p for p in directory.iterdir()}
-    legacy_prefix = "SeatSix-" + tag[1:]
-    if allow_previous_format and legacy_prefix + "-universal.dmg" in files:
-        prefix = legacy_prefix
-    names = [prefix + "-universal.dmg", prefix + "-decoder-sources.tar.gz"]
-    if allow_previous_format and set(files) == {names[0], names[0] + ".sha256"}:
-        names = names[:1]
+    names = [prefix + "-arm64.dmg", prefix + "-decoder-sources.tar.gz"]
+    # Only a previous local release can use a historical name or omit the source.
+    if allow_previous_format:
+        for previous in (prefix, "SeatSix-" + tag[1:]):
+            image = previous + "-universal.dmg"
+            if image in files:
+                names = [image]
+                if set(files) != {image, image + ".sha256"}:
+                    names.append(previous + "-decoder-sources.tar.gz")
+                break
     if (set(files) != {item for name in names for item in (name, name + ".sha256")}
             or any(p.is_symlink() or not p.is_file() for p in files.values())):
         raise ValueError(f"Unexpected or missing release assets in {directory}")

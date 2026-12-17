@@ -162,14 +162,39 @@ Load command 4
         with self.assertRaisesRegex(bundle.BundleError, "provenance"):
             bundle.installed_formula(Path("/Applications/SomeApp.app/Contents/Frameworks/libmpv.dylib"))
 
-    def test_universal_system_app_verifies_both_slices_and_rejects_private_paths(self):
+    def test_copy_arm64_library_extracts_only_arm64_and_preserves_input(self):
+        source = self.file("sdk/lib/libmpv.2.dylib")
+        destination = self.root / "staged.dylib"
+        with mock.patch.object(bundle, "run", return_value="x86_64"), \
+                self.assertRaisesRegex(bundle.BundleError, "Missing arm64"):
+            bundle.copy_arm64_library(source, destination)
+        self.assertFalse(destination.exists())
+        with mock.patch.object(bundle, "run", return_value="arm64") as run:
+            bundle.copy_arm64_library(source, destination)
+            run.assert_called_once_with("/usr/bin/lipo", "-archs", source)
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+        destination.unlink()
+
+        def lipo(*args):
+            if args == ("/usr/bin/lipo", "-archs", source):
+                return "x86_64 arm64"
+            self.assertEqual(args, ("/usr/bin/lipo", source, "-thin", "arm64", "-output", destination))
+            destination.write_text("only-arm64")
+
+        with mock.patch.object(bundle, "run", side_effect=lipo):
+            bundle.copy_arm64_library(source, destination)
+        self.assertEqual(source.read_text(), "original")
+        self.assertEqual(destination.read_text(), "only-arm64")
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o755)
+
+    def test_system_app_requires_arm64_only_and_rejects_private_paths(self):
         app = self.app.parents[2]
         self.install_distribution_metadata()
         clean = bundle.Metadata(("/usr/lib/libSystem.B.dylib",), (), minimum_macos="14.0")
-        with mock.patch.object(bundle, "run", return_value="arm64 x86_64"), \
+        with mock.patch.object(bundle, "run", return_value="arm64"), \
                 mock.patch.object(bundle, "metadata", return_value=clean) as read:
             bundle.verify_system_app(app)
-            self.assertEqual([call.args[1] for call in read.call_args_list], ["arm64", "x86_64"])
+            read.assert_called_once_with(self.app, "arm64")
             self.app.write_bytes(b"/Users/example/checkout/.build")
             with self.assertRaisesRegex(bundle.BundleError, "developer-machine"):
                 bundle.verify_system_app(app)
@@ -177,14 +202,16 @@ Load command 4
         for bad in (bundle.Metadata(("/opt/homebrew/lib/extra.dylib",), ()),
                     bundle.Metadata(clean.dependencies, ("@loader_path",)),
                     bundle.Metadata(clean.dependencies, (), minimum_macos="15.0")):
-            with self.subTest(bad=bad), mock.patch.object(bundle, "run", return_value="arm64 x86_64"), \
-                    mock.patch.object(bundle, "metadata", side_effect=[clean, bad]), \
+            with self.subTest(bad=bad), mock.patch.object(bundle, "run", return_value="arm64"), \
+                    mock.patch.object(bundle, "metadata", return_value=bad), \
                     self.assertRaises(bundle.BundleError):
                 bundle.verify_system_app(app)
-        with mock.patch.object(bundle, "run", return_value="arm64"), self.assertRaisesRegex(bundle.BundleError, "universal"):
-            bundle.verify_system_app(app)
+        for archs in ("x86_64", "arm64 x86_64", ""):
+            with self.subTest(archs=archs), mock.patch.object(bundle, "run", return_value=archs), \
+                    self.assertRaisesRegex(bundle.BundleError, "arm64 only"):
+                bundle.verify_system_app(app)
 
-    def test_full_bundle_checks_the_transitive_graph_for_each_architecture_and_initializes_libmpv(self):
+    def test_full_bundle_requires_arm64_only_and_checks_transitive_graph_and_libmpv(self):
         app = self.app.parents[2]
         self.install_distribution_metadata()
         self.file("app/Contents/Resources/LICENSE")
@@ -196,13 +223,12 @@ Load command 4
             mpv: bundle.Metadata(("@rpath/" + codec.name,), ("@loader_path",), "@rpath/" + mpv.name, "11.0"),
             codec: bundle.Metadata(("/usr/lib/libSystem.B.dylib",), (), "@rpath/" + codec.name, "11.0")
         }
-        with mock.patch.object(bundle, "run", return_value="arm64 x86_64"), \
+        with mock.patch.object(bundle, "run", return_value="arm64"), \
                 mock.patch.object(bundle, "test_bundled_mpv") as initialize, \
                 mock.patch.object(bundle, "metadata", side_effect=lambda path, cpu: good[path]) as read:
             bundle.verify_full_app(app)
             initialize.assert_called_once_with(mpv)
-            self.assertEqual({call.args for call in read.call_args_list},
-                             {(path, cpu) for path in good for cpu in ("arm64", "x86_64")})
+            self.assertEqual({call.args for call in read.call_args_list}, {(path, "arm64") for path in good})
         for dep, rpaths, minimum in [
             ("/opt/homebrew/lib/extra.dylib", (), "11.0"),
             ("@rpath/../libmpv.2.dylib", (), "11.0"),
@@ -212,15 +238,19 @@ Load command 4
         ]:
             bad = bundle.Metadata((dep,), rpaths, "@rpath/" + codec.name, minimum)
             with self.subTest(dep=dep, rpaths=rpaths, minimum=minimum), \
-                    mock.patch.object(bundle, "run", return_value="arm64 x86_64"), \
+                    mock.patch.object(bundle, "run", return_value="arm64"), \
                     mock.patch.object(bundle, "metadata", side_effect=lambda path, cpu:
-                                      bad if cpu == "x86_64" and path == codec else good[path]), \
+                                      bad if path == codec else good[path]), \
                     mock.patch.object(bundle, "test_bundled_mpv") as initialize, self.assertRaises(bundle.BundleError):
                 bundle.verify_full_app(app)
             initialize.assert_not_called()
-        with mock.patch.object(bundle, "run", side_effect=lambda cmd, option, path:
-                               "arm64" if path == codec else "arm64 x86_64"), self.assertRaisesRegex(bundle.BundleError, "universal"):
-            bundle.verify_full_app(app)
+        for target in good:
+            for archs in ("x86_64", "arm64 x86_64"):
+                with self.subTest(target=target, archs=archs), \
+                        mock.patch.object(bundle, "architectures", side_effect=lambda path:
+                                          archs.split() if path == target else ["arm64"]), \
+                        self.assertRaisesRegex(bundle.BundleError, "arm64 only"):
+                    bundle.verify_full_app(app)
         (app / "Contents/Resources/ThirdPartyNotices/unsafe").symlink_to("/example")
         with self.assertRaisesRegex(bundle.BundleError, "ThirdPartyNotices"):
             bundle.verify_full_app(app)

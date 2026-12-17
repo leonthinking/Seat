@@ -15,13 +15,18 @@ if [[ -n "$identity" && -z "$profile" || -z "$identity" && -n "$profile" ]]; the
   echo 'For notarization set both SEATSIX_DEVELOPER_ID and SEATSIX_NOTARY_PROFILE.' >&2
   exit 2
 fi
+if [[ "$(uname -m)" != arm64 ]]; then
+  echo 'Seat requires an Apple Silicon Mac. Run the build in a native arm64 shell.' >&2
+  exit 1
+fi
 
 output="$PWD/build/releases"
 mkdir -p "$output"
 stage=$(mktemp -d "$output/.stage.XXXXXX")
 assets="$stage/assets"
-name="Seat-$version-universal.dmg"
+name="Seat-$version-arm64.dmg"
 source_name="Seat-$version-decoder-sources.tar.gz"
+universal_name="Seat-$version-universal.dmg"
 previous_name="SeatSix-$version-universal.dmg"
 previous_source_name="SeatSix-$version-decoder-sources.tar.gz"
 cleanup() {
@@ -30,6 +35,7 @@ cleanup() {
   # An atomic exchange leaves the old release here. Preserve extra user files.
   if [[ -d "$assets" ]]; then
     rm -f "$assets/$name" "$assets/$name.sha256" "$assets/$source_name" "$assets/$source_name.sha256"
+    rm -f "$assets/$universal_name" "$assets/$universal_name.sha256"
     rm -f "$assets/$previous_name" "$assets/$previous_name.sha256" \
       "$assets/$previous_source_name" "$assets/$previous_source_name.sha256"
     rmdir "$assets" || return 1

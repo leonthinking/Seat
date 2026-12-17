@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - id: revision
         run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Package the Universal player and corresponding decoder source
+      - name: Package the Apple Silicon player and corresponding decoder source
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: ./scripts/package-release.sh "$RELEASE_TAG"
@@ -34,10 +34,7 @@ jobs:
           compression-level: 0
   playback:
     needs: build
-    strategy:
-      matrix:
-        runner: [macos-26, macos-26-intel]
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,7 +50,7 @@ jobs:
         run: |
           python3 scripts/publish-release.py --check assets "$RELEASE_TAG"
           mount=$(mktemp -d)
-          hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "assets/Seat-${RELEASE_TAG#v}-universal.dmg"
+          hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "assets/Seat-${RELEASE_TAG#v}-arm64.dmg"
           trap 'hdiutil detach -quiet "$mount"' EXIT
           install_dir=$(mktemp -d)
           mkdir -p "$install_dir/Applications"
@@ -62,6 +59,7 @@ jobs:
           hdiutil detach -quiet "$mount"
           trap - EXIT
           codesign --verify --deep --strict "$app"
+          python3 scripts/bundle-media-libraries.py --verify-full-app "$app"
           swiftc -parse-as-library scripts/verify-installed-app.swift -o "$install_dir/verify"
           "$install_dir/verify" "$app" "$install_dir/profile"
           ln -s Seat.app "$install_dir/Applications/SeatSix.app"

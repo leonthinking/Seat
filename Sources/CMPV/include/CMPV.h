@@ -1,5 +1,11 @@
 #ifndef SEAT_MPV_H
 #define SEAT_MPV_H
+
+// Check the target even when SwiftPM or Xcode is invoked directly.
+#if !defined(__APPLE__) || !defined(__arm64__)
+#error "Seat requires an Apple Silicon (arm64) target."
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 typedef struct seat_mpv seat_mpv;

@@ -75,19 +75,21 @@ def event(message):
 '''
         swift = self.root / "tools/swift"
         swift.write_text(f"#!{sys.executable}\n" + common + '''
-binary_dir = root / "fake-bin"
-if "--arch" in sys.argv:
-    cpu = sys.argv[sys.argv.index("--arch") + 1]
-    edition = "system" if os.environ.get("SEATSIX_SYSTEM_PLAYER") == "1" else "full"
-    if edition == "full":
-        assert Path(os.environ["SEATSIX_DECODER_PREFIX"]).samefile(root / "decoder-sdk")
-    binary_dir = root / ("fake-bin-" + cpu)
-    if "--show-bin-path" not in sys.argv:
-        event(edition + "-" + cpu)
+assert sys.argv.count("--arch") == 1
+cpu = sys.argv[sys.argv.index("--arch") + 1]
+assert cpu == "arm64"
+binary_dir = root / ("fake-bin-" + cpu)
 binary_dir.mkdir(exist_ok=True)
 if "--show-bin-path" in sys.argv:
     print(binary_dir)
 else:
+    edition = "local"
+    if os.environ.get("SEATSIX_SYSTEM_PLAYER") == "1":
+        edition = "system"
+    elif "SEATSIX_DECODER_PREFIX" in os.environ:
+        assert Path(os.environ["SEATSIX_DECODER_PREFIX"]).samefile(root / "decoder-sdk")
+        edition = "full"
+    event(edition + "-" + cpu)
     event("build")
     event("configuration=" + sys.argv[sys.argv.index("-c") + 1])
     assert sys.argv[sys.argv.index("--product") + 1] == "Seat"
@@ -96,12 +98,9 @@ else:
     (binary_dir / "Theater_TheaterApp.bundle").mkdir(exist_ok=True)
 ''')
         swift.chmod(0o755)
-        lipo = self.root / "tools/lipo"
-        lipo.write_text(f"#!{sys.executable}\n" + common + '''
-assert [Path(path).name for path in sys.argv[2:4]] == ["Seat-arm64", "Seat-x86_64"]
-Path(sys.argv[sys.argv.index("-output") + 1]).write_text("universal")
-''')
-        lipo.chmod(0o755)
+        uname = self.root / "tools/uname"
+        uname.write_text('#!/bin/sh\necho "${SEATSIX_TEST_ARCH:-arm64}"\n')
+        uname.chmod(0o755)
         python = self.root / "tools/python3"
         python.write_text(f"#!{sys.executable}\n" + common + '''
 if len(sys.argv) > 1 and sys.argv[1] == "-":
@@ -214,9 +213,34 @@ event("signed")
         self.assertIn("recovery:previous=old", self.events())
         self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "recovery")
 
+    def test_player_bridge_requires_an_apple_arm64_target(self):
+        header = BUILD_SCRIPT.parents[1] / "Sources/CMPV/include/CMPV.h"
+        clang = ["xcrun", "--sdk", "macosx", "clang", "-arch", "arm64", "-E", "-x", "c"]
+        subprocess.run([*clang, header], check=True, stdout=subprocess.DEVNULL)
+        # Simulate missing target macros without compiling code for another architecture.
+        for macro in ("__arm64__", "__APPLE__"):
+            with self.subTest(macro=macro):
+                rejected = subprocess.run([*clang, "-U" + macro, header], text=True,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("Seat requires an Apple Silicon (arm64) target.", rejected.stderr)
+
+    def test_intel_host_is_rejected_before_build(self):
+        with mock.patch.dict(os.environ, {"SEATSIX_TEST_ARCH": "x86_64"}):
+            for mode in ("--local", "--public", "--full"):
+                with self.subTest(mode=mode):
+                    failed = self.start_build("intel", arguments=("release", mode))
+                    _, errors = failed.communicate(timeout=10)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn("Apple Silicon", errors)
+                    self.assertEqual(self.events(), [])
+                    self.assertTrue((self.app / "original-marker").exists())
+
     def test_explicit_local_release_is_forwarded_and_publishes_verified_bundle(self):
         local = self.start_build("local", arguments=("release", "--local"))
         self.complete(local)
+        self.assertIn("local:local-arm64", self.events())
+        self.assertEqual(self.events().count("local:build"), 1)
         self.assertIn("local:configuration=release", self.events())
         self.assertIn("local:mode=local", self.events())
         self.assertIn("local:verify", self.events())
@@ -235,13 +259,13 @@ event("signed")
         self.assertFalse((resources / "Theater_TheaterApp.bundle").exists())
         self.assertEqual(list((self.root / "build").glob(".Seat.*")), [])
 
-    def test_public_release_is_universal_and_keeps_local_app_separate(self):
+    def test_public_release_is_arm64_only_and_keeps_local_app_separate(self):
         self.complete(self.start_build("public", arguments=("release", "--public")))
         self.assertIn("public:system-arm64", self.events())
-        self.assertIn("public:system-x86_64", self.events())
+        self.assertEqual(self.events().count("public:build"), 1)
         self.assertIn("public:mode=public", self.events())
         app = self.root / "build/public/Seat.app"
-        self.assertEqual((app / "Contents/MacOS/Seat").read_text(), "universal")
+        self.assertEqual((app / "Contents/MacOS/Seat").read_text(), "public")
         self.assertEqual((app / "Contents/Resources/LICENSE").read_text(), "test license")
         self.assertFalse((app / "Contents/Frameworks").exists())
         self.assertFalse((app / "Contents/Resources/Third-Party-Media.md").exists())
@@ -249,7 +273,7 @@ event("signed")
         self.assertFalse((app.parent / "SeatSix.app").is_symlink())
         self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "old")
 
-    def test_full_release_uses_universal_sdk_and_embeds_third_party_notices(self):
+    def test_full_release_is_arm64_only_and_embeds_third_party_notices(self):
         sdk = self.root / "decoder-sdk"
         for path in ("include/mpv/client.h", "lib/libmpv.dylib", "ThirdPartyNotices/COPYING"):
             (sdk / path).parent.mkdir(parents=True, exist_ok=True)
@@ -257,11 +281,11 @@ event("signed")
         with mock.patch.dict(os.environ, {"SEATSIX_DECODER_PREFIX": str(sdk), "SEATSIX_SYSTEM_PLAYER": "1"}):
             self.complete(self.start_build("full", arguments=("release", "--full")))
         self.assertIn("full:full-arm64", self.events())
-        self.assertIn("full:full-x86_64", self.events())
+        self.assertEqual(self.events().count("full:build"), 1)
         self.assertIn("full:mode=public", self.events())
         app = self.root / "build/full/Seat.app"
         self.assertEqual((app / "Contents/Resources/ThirdPartyNotices/COPYING").read_text(), "fixture")
-        self.assertEqual((app / "Contents/MacOS/Seat").read_text(), "universal")
+        self.assertEqual((app / "Contents/MacOS/Seat").read_text(), "full")
         self.assertFalse((app.parent / "Theater.app").exists())
         self.assertFalse((app.parent / "SeatSix.app").exists())
         self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "old")

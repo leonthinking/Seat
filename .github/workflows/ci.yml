@@ -9,10 +9,7 @@ permissions:
   statuses: read
 jobs:
   system-player:
-    strategy:
-      matrix:
-        runner: [macos-26, macos-26-intel]
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:

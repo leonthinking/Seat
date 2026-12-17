@@ -17,6 +17,29 @@ mac_spec.loader.exec_module(mac_regression)
 
 
 class PhysicalMacRegressionTests(unittest.TestCase):
+    def test_report_rejects_non_native_hosts_before_git_or_github(self):
+        for system, machine in (("Darwin", "x86_64"), ("Linux", "arm64")):
+            with self.subTest(system=system, machine=machine), \
+                    mock.patch.object(mac_regression.platform, "system", return_value=system), \
+                    mock.patch.object(mac_regression.platform, "machine", return_value=machine), \
+                    mock.patch.object(mac_regression, "output") as command, \
+                    mock.patch.object(mac_regression, "record_run") as record:
+                with self.assertRaisesRegex(SystemExit, "Apple Silicon"):
+                    mac_regression.report("owner/Seat", "a" * 40)
+                command.assert_not_called()
+                record.assert_not_called()
+
+    def test_verify_can_read_owner_status_on_linux(self):
+        passed = {"state": "success", "context": mac_regression.CONTEXT, "creator": {"login": "owner"},
+                  "description": "Full regression passed; log SHA-256 " + "a" * 64}
+        with mock.patch.object(mac_regression.platform, "system", return_value="Linux"), \
+                mock.patch.object(mac_regression.platform, "machine", return_value="x86_64"), \
+                mock.patch.object(mac_regression, "statuses_for", return_value=[passed]) as statuses, \
+                mock.patch.object(mac_regression.time, "sleep", side_effect=AssertionError), \
+                mock.patch("builtins.print"):
+            mac_regression.verify("owner/Seat", "b" * 40)
+            statuses.assert_called_once_with("owner/Seat", "b" * 40)
+
     def test_local_and_release_runs_ignore_inherited_player_overrides(self):
         keys = ("SEATSIX_SYSTEM_PLAYER", "SEATSIX_DECODER_PREFIX", "SEAT_EXPECTED_SDK")
         with mock.patch.dict("os.environ", dict.fromkeys(keys, "1")):

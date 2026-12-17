@@ -4,16 +4,18 @@ Seat 是一款开源的原生 macOS 播放器，可以连接自己的 Emby 或 J
 
 ## 下载与安装
 
+**v0.1.2 之后的新版本仅支持搭载 Apple 芯片（Apple Silicon）的 Mac，系统要求为 macOS 14 或更高版本。** 已发布的 [v0.1.2](https://github.com/leonthinking/Seat/releases/tag/v0.1.2) 仍提供 Universal 安装包，可在 Apple 芯片和 Intel Mac 上使用。
+
 **从 SeatSix 升级**时，请先按 ⌘Q 完全退出 SeatSix。只关闭窗口会让旧版留在后台。安装并打开 Seat，核对原有服务器连接、登录状态、播放设置和观看进度。两版共用数据，请勿同时运行，确认无误后仅将旧的 `SeatSix.app` 移到废纸篓，勿用清理工具删除关联数据。
 
-1. 打开[最新发行版](https://github.com/leonthinking/Seat/releases/latest)或[官网](https://seat-mac.vercel.app/)，下载 `Seat-版本-universal.dmg`。已发布的 v0.1.0 安装包和应用仍使用发布时的名称 **SeatSix**。同一个安装包适用于 **macOS 14 或更高版本**的 Apple Silicon 和 Intel Mac。
+1. 打开[最新发行版](https://github.com/leonthinking/Seat/releases/latest)或[官网](https://seat-mac.vercel.app/)，下载对应版本的 DMG。新版本使用 `Seat-版本-arm64.dmg`，v0.1.2 及更早版本沿用 `-universal.dmg` 后缀，v0.1.0 仍使用原名 **SeatSix**。
 2. 打开 DMG，把应用拖到 **Applications（应用程序）**，推出磁盘映像后，从“应用程序”打开。
 3. 首次安装时，点击“添加服务器”，选择 Emby 或 Jellyfin，输入服务器地址与账户，登录后勾选要浏览的媒体库。通过局域网连接时，请允许 macOS 的本地网络访问请求。
 
 发布说明列有签名状态。对于标明 **ad-hoc 签名、未经 Apple 公证** 的版本，先将同一 Release 的 DMG 与 `.dmg.sha256` 下载到同一目录，运行以下命令核对文件。若首次打开时 macOS 提示无法验证开发者，确认下载来源后，可在“系统设置 → 隐私与安全性”中对该应用选择“仍要打开”。在仅包含本次下载文件的目录执行校验。[Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)
 
 ```sh
-shasum -a 256 -c Seat-*-universal.dmg.sha256
+shasum -a 256 -c Seat*.dmg.sha256
 ```
 
 ## 播放
@@ -22,7 +24,7 @@ shasum -a 256 -c Seat-*-universal.dmg.sha256
 
 ## 从源码构建
 
-准备一台安装了 Xcode 26 或更高版本、Python 3.10 或更高版本的 Mac，并选用 Xcode 的命令行工具。在项目根目录执行以下命令，会下载并校验固定版本的解码库和第三方源码，生成与 Releases 相同配置的 Universal 安装包。
+在搭载 Apple 芯片的 Mac 上安装 Xcode 26 或更高版本、Python 3.10 或更高版本，并选用 Xcode 的命令行工具。在项目根目录执行以下命令，会下载并校验固定版本的解码库和第三方源码，生成 arm64 安装包。
 
 ```sh
 ./scripts/package-release.sh

@@ -14,6 +14,22 @@ PACKAGE = ROOT / "scripts/package-release.sh"
 
 
 class PublicReleaseTests(unittest.TestCase):
+    def test_ci_and_installed_player_checks_use_apple_silicon(self):
+        workflows = ROOT / ".github/workflows"
+        ci = (workflows / "ci.yml").read_text()
+        release = (workflows / "release.yml").read_text()
+        for workflow, jobs in ((ci, ("system-player", "hosted-regression")), (release, ("build", "playback"))):
+            self.assertNotIn("macos-26-intel", workflow)
+            for job in jobs:
+                with self.subTest(job=job):
+                    section = workflow.split(f"\n  {job}:\n", 1)[1].split("    steps:", 1)[0]
+                    self.assertIn("    runs-on: macos-26\n", section)
+        self.assertIn('assets/Seat-${RELEASE_TAG#v}-arm64.dmg', release)
+        self.assertIn('scripts/bundle-media-libraries.py --verify-full-app "$app"', release)
+        self.assertIn('scripts/test-release-decoder.py "$app"', release)
+        for workflow in (ci, release):
+            self.assertIn('scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"', workflow)
+
     def test_version_and_upgrade_guidance_are_current(self):
         subprocess.run([sys.executable, ROOT / "scripts/sync-version.py", "--check"], check=True)
         readme = (ROOT / "README.md").read_text()
@@ -41,9 +57,30 @@ class PublicReleaseTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("set both", result.stderr)
 
+    def test_non_native_packaging_stops_before_staging_or_downloading(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            package = shutil.copy2(PACKAGE, scripts)
+            shutil.copy2(ROOT / "scripts/Info.plist", scripts)
+            uname = root / "uname"
+            uname.write_text("#!/bin/sh\necho x86_64\n")
+            uname.chmod(0o755)
+            env = dict(self.env, PATH=str(root) + os.pathsep + self.env["PATH"])
+            for args, settings, code, message in (
+                    (["v999.999.999"], {}, 2, "Expected release tag"),
+                    ([], {"SEATSIX_DEVELOPER_ID": "example"}, 2, "set both"),
+                    ([], {}, 1, "Apple Silicon")):
+                with self.subTest(message=message):
+                    result = subprocess.run([package, *args], env={**env, **settings}, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, code)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse((root / "build").exists())
+
 
 class AtomicReleaseTests(unittest.TestCase):
-    name = "Seat-0.1.0-universal.dmg"
+    name = "Seat-0.1.0-arm64.dmg"
     source = "Seat-0.1.0-decoder-sources.tar.gz"
 
     def setUp(self):
@@ -53,9 +90,9 @@ class AtomicReleaseTests(unittest.TestCase):
         self.target = self.root / "v0.1.0"
         self.publisher = ROOT / "scripts/publish-release.py"
 
-    def assets(self, directory, data, legacy=False, brand="Seat", version="0.1.0"):
+    def assets(self, directory, data, legacy=False, brand="Seat", version="0.1.0", arch="arm64"):
         directory.mkdir()
-        dmg = f"{brand}-{version}-universal.dmg"
+        dmg = f"{brand}-{version}-{arch}.dmg"
         payloads = {dmg: data}
         if not legacy:
             payloads[f"{brand}-{version}-decoder-sources.tar.gz"] = b"source for " + data
@@ -82,19 +119,37 @@ class AtomicReleaseTests(unittest.TestCase):
         self.assertEqual((self.target / self.source).read_bytes(), b"source for second")
 
     def test_full_assets_upgrade_previous_local_format_and_require_source(self):
-        self.assets(self.target, b"system", legacy=True)
+        previous_name = "Seat-0.1.0-universal.dmg"
+        self.assets(self.target, b"system", legacy=True, arch="universal")
         missing = self.assets(self.root / "two", b"system", legacy=True)
         self.assertNotEqual(self.publish(missing).returncode, 0)
-        self.assertEqual((self.target / self.name).read_bytes(), b"system")
+        self.assertEqual((self.target / previous_name).read_bytes(), b"system")
         candidate = self.assets(self.root / "full", b"full")
         self.publish(candidate).check_returncode()
         self.assertEqual((self.target / self.source).read_bytes(), b"source for full")
-        self.assertEqual({p.name for p in candidate.iterdir()}, {self.name, self.name + ".sha256"})
+        self.assertEqual({p.name for p in candidate.iterdir()}, {previous_name, previous_name + ".sha256"})
+
+    def test_universal_is_accepted_only_as_a_previous_local_release(self):
+        previous = self.assets(self.target, b"previous", arch="universal")
+        candidate = self.assets(self.root / "candidate", b"new", arch="universal")
+        self.assertNotEqual(self.publish(candidate).returncode, 0)
+        result = subprocess.run([sys.executable, self.publisher, "--check", previous, self.target.name],
+                                capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        current = self.assets(self.root / "current", b"arm64")
+        self.publish(current).check_returncode()
+        self.assertEqual((self.target / self.name).read_bytes(), b"arm64")
+        self.assertEqual((current / "Seat-0.1.0-universal.dmg").read_bytes(), b"previous")
+
+    def test_incomplete_arm64_set_cannot_be_mistaken_for_a_legacy_installer(self):
+        self.assets(self.target, b"partial", legacy=True)
+        self.assertNotEqual(self.publish(self.assets(self.root / "new", b"full")).returncode, 0)
+        self.assertEqual((self.target / self.name).read_bytes(), b"partial")
 
     def test_rebranding_upgrades_verified_seatsix_release_only_as_previous_local_set(self):
         previous_name = "SeatSix-0.1.0-universal.dmg"
-        self.assets(self.target, b"previous", brand="SeatSix")
-        legacy_candidate = self.assets(self.root / "legacy", b"bad", brand="SeatSix")
+        self.assets(self.target, b"previous", brand="SeatSix", arch="universal")
+        legacy_candidate = self.assets(self.root / "legacy", b"bad", brand="SeatSix", arch="universal")
         self.assertNotEqual(self.publish(legacy_candidate).returncode, 0)
         bad = self.target / "SeatSix-0.1.0-decoder-sources.tar.gz.sha256"
         original = bad.read_bytes()
@@ -200,14 +255,14 @@ elif os.environ.get("IMAGE_VERIFY_FAILURE") == "1":
         version = plistlib.loads((scripts / "Info.plist").read_bytes())["CFBundleShortVersionString"]
         published = self.root / "build/releases" / ("v" + version)
         published.parent.mkdir(parents=True)
-        self.assets(published, b"previous", legacy=True, brand="SeatSix", version=version)
+        self.assets(published, b"previous", legacy=True, brand="SeatSix", version=version, arch="universal")
         runs = [subprocess.Popen([scripts / "package-release.sh"], cwd=self.root, env=environment,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 for environment in (signed, dict(env, BUILD_LABEL="adhoc"))]
         for process in runs:
             output, errors = process.communicate(timeout=20)
             self.assertEqual(process.returncode, 0, (output, errors))
-        image = published / f"Seat-{version}-universal.dmg"
+        image = published / f"Seat-{version}-arm64.dmg"
         data = image.read_bytes()
         self.assertIn(data, (b"signed\n", b"adhoc\n"))
         self.assertEqual((published / (image.name + ".sha256")).read_text(),

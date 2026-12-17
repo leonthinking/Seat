@@ -21,8 +21,8 @@ def output(*args):
 
 
 def report(repository, commit):
-    if platform.system() != "Darwin":
-        raise SystemExit("Run the regression on a Mac with accelerated OpenGL.")
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise SystemExit("Run the regression natively on an Apple Silicon Mac with accelerated OpenGL.")
     if output("git", "rev-parse", "HEAD") != commit or output("git", "status", "--porcelain"):
         raise SystemExit("Run from a clean checkout of the reviewed public commit.")
     if output("git", "remote", "get-url", "origin") not in {

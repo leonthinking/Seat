@@ -22,7 +22,6 @@ from dataclasses import dataclass
 SYSTEM_ROOTS = ("/usr/lib/", "/System/Library/", "/Library/Apple/System/Library/")
 MPV_LIBRARY = "libmpv.2.dylib"
 FRAMEWORK_PREFIX = "@executable_path/../Frameworks/"
-UNIVERSAL_ARCHS = {"arm64", "x86_64"}
 
 
 class BundleError(RuntimeError):
@@ -32,6 +31,28 @@ class BundleError(RuntimeError):
 def run(*args):
     return subprocess.run([str(arg) for arg in args], check=True, capture_output=True,
                           text=True).stdout
+
+
+def architectures(path):
+    return run("/usr/bin/lipo", "-archs", path).split()
+
+
+def require_arm64_only(path):
+    archs = architectures(path)
+    if archs != ["arm64"]:
+        raise BundleError(f"Expected arm64 only in {path.name}, found {archs}")
+
+
+def copy_arm64_library(source, destination):
+    # Preserve the pinned decoder SDK and Homebrew inputs. Thin only the staged copy.
+    archs = architectures(source)
+    if "arm64" not in archs:
+        raise BundleError(f"Missing arm64 in {source.name}, found {archs}")
+    if archs == ["arm64"]:
+        shutil.copyfile(source, destination)
+    else:
+        run("/usr/bin/lipo", source, "-thin", "arm64", "-output", destination)
+    destination.chmod(0o755)
 
 
 def is_system(path):
@@ -297,19 +318,16 @@ def verify_distribution_metadata(app):
 def verify_system_app(app):
     executable = app / "Contents/MacOS/Seat"
     declared = verify_distribution_metadata(app)
-    architectures = set(run("/usr/bin/lipo", "-archs", executable).split())
-    if architectures != UNIVERSAL_ARCHS:
-        raise BundleError(f"Expected an arm64 and x86_64 universal executable: {architectures}")
+    require_arm64_only(executable)
     if (app / "Contents/Frameworks").exists():
         raise BundleError("The system player must use only macOS frameworks")
-    for cpu in sorted(architectures):
-        info = metadata(executable, cpu)
-        if not info.dependencies or any(not is_system(dep) for dep in info.dependencies + info.rpaths):
-            raise BundleError(f"External dependency or search path in {cpu} system player")
-        if not info.minimum_macos or version_key(info.minimum_macos) > version_key(declared):
-            raise BundleError(f"{cpu} requires macOS {info.minimum_macos}, Info.plist declares {declared}")
+    info = metadata(executable, "arm64")
+    if not info.dependencies or any(not is_system(dep) for dep in info.dependencies + info.rpaths):
+        raise BundleError("External dependency or search path in arm64 system player")
+    if not info.minimum_macos or version_key(info.minimum_macos) > version_key(declared):
+        raise BundleError(f"arm64 requires macOS {info.minimum_macos}, Info.plist declares {declared}")
     verify_no_checkout_path(executable)
-    print(f"Verified universal macOS system player (macOS {declared}+).")
+    print(f"Verified arm64 macOS system player (macOS {declared}+).")
 
 
 def verify_no_checkout_path(executable):
@@ -319,7 +337,7 @@ def verify_no_checkout_path(executable):
 
 
 def install_full_sdk(app, sdk):
-    """Install the pinned IINA SDK's flat universal libraries without following linker aliases."""
+    """Install the arm64 slice of each pinned IINA library, skipping linker aliases."""
     source = sdk / "lib"
     libraries = sorted(path for path in source.glob("*.dylib") if not path.is_symlink())
     if source / MPV_LIBRARY not in libraries:
@@ -327,9 +345,7 @@ def install_full_sdk(app, sdk):
     frameworks = app / "Contents/Frameworks"
     frameworks.mkdir()
     for library in libraries:
-        destination = frameworks / library.name
-        shutil.copyfile(library, destination)
-        destination.chmod(0o755)
+        copy_arm64_library(library, frameworks / library.name)
     # All pinned dylibs use @rpath/<sibling>. This search path is inherited by
     # the whole libmpv dependency chain, including in a standalone dlopen.
     run("/usr/bin/install_name_tool", "-add_rpath", "@loader_path", frameworks / MPV_LIBRARY)
@@ -363,41 +379,39 @@ def verify_full_app(app):
     if not isinstance(declared, str) or version_key(declared) != version_key("14.0"):
         raise BundleError("The full application must support macOS 14.0")
     for path in [executable, *libraries.values()]:
-        if set(run("/usr/bin/lipo", "-archs", path).split()) != UNIVERSAL_ARCHS:
-            raise BundleError(f"Expected two universal slices in {path.name}")
+        require_arm64_only(path)
     verify_no_checkout_path(executable)
-    for cpu in sorted(UNIVERSAL_ARCHS):
-        remaining = [executable]
-        visited = set()
-        while remaining:
-            path = remaining.pop()
-            if path in visited:
-                continue
-            visited.add(path)
-            info = metadata(path, cpu)
-            if not info.minimum_macos or version_key(info.minimum_macos) > version_key(declared):
-                raise BundleError(f"{path.name} ({cpu}) requires macOS {info.minimum_macos}")
-            expected_rpaths = ("@loader_path",) if path.name == MPV_LIBRARY else ()
-            if info.rpaths != expected_rpaths:
-                raise BundleError(f"Unexpected search path in {path.name} ({cpu}): {info.rpaths}")
-            deps = [dep for dep in info.dependencies if not is_system(dep)]
-            if path == executable:
-                if deps != [FRAMEWORK_PREFIX + MPV_LIBRARY]:
-                    raise BundleError(f"The {cpu} executable must link the embedded libmpv: {deps}")
-                remaining.append(libraries[MPV_LIBRARY])
-            else:
-                if info.install_id != "@rpath/" + path.name:
-                    raise BundleError(f"Unexpected install ID in {path.name} ({cpu})")
-                for dep in deps:
-                    name = Path(dep).name
-                    if dep != "@rpath/" + name or name not in libraries:
-                        raise BundleError(f"External dependency in {path.name} ({cpu}): {dep}")
-                    remaining.append(libraries[name])
-        if visited != {executable, *libraries.values()}:
-            raise BundleError(f"Unreferenced library in the {cpu} full application")
+    remaining = [executable]
+    visited = set()
+    while remaining:
+        path = remaining.pop()
+        if path in visited:
+            continue
+        visited.add(path)
+        info = metadata(path, "arm64")
+        if not info.minimum_macos or version_key(info.minimum_macos) > version_key(declared):
+            raise BundleError(f"{path.name} requires macOS {info.minimum_macos}")
+        expected_rpaths = ("@loader_path",) if path.name == MPV_LIBRARY else ()
+        if info.rpaths != expected_rpaths:
+            raise BundleError(f"Unexpected search path in {path.name}: {info.rpaths}")
+        deps = [dep for dep in info.dependencies if not is_system(dep)]
+        if path == executable:
+            if deps != [FRAMEWORK_PREFIX + MPV_LIBRARY]:
+                raise BundleError(f"The executable must link the embedded libmpv: {deps}")
+            remaining.append(libraries[MPV_LIBRARY])
+        else:
+            if info.install_id != "@rpath/" + path.name:
+                raise BundleError(f"Unexpected install ID in {path.name}")
+            for dep in deps:
+                name = Path(dep).name
+                if dep != "@rpath/" + name or name not in libraries:
+                    raise BundleError(f"External dependency in {path.name}: {dep}")
+                remaining.append(libraries[name])
+    if visited != {executable, *libraries.values()}:
+        raise BundleError("Unreferenced library in the full application")
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
     test_bundled_mpv(libraries[MPV_LIBRARY])
-    print(f"Verified universal macOS {declared}+ full application, {len(libraries)} embedded libraries; libmpv initialization passed.")
+    print(f"Verified arm64 macOS {declared}+ full application, {len(libraries)} embedded libraries; libmpv initialization passed.")
 
 
 def bundle(app):
@@ -408,7 +422,8 @@ def bundle(app):
     # Stage fresh app bundles in build-app.sh. Refuse destructive reuse here.
     if frameworks.exists():
         raise BundleError("Frameworks already exists; use a fresh staging app bundle")
-    closure = collect_closure(executable)
+    # Universal input libraries may have different dependencies on each architecture.
+    closure = collect_closure(executable, lambda path: metadata(path, "arm64"))
     mpv = [path for path in closure.libraries.values() if path.name.startswith("libmpv.")]
     if len(mpv) != 1:
         raise BundleError("Expected exactly one libmpv in application dependency closure")
@@ -418,8 +433,7 @@ def bundle(app):
     copies = {closure.executable: executable}
     for source in closure.libraries.values():
         destination = frameworks / source.name
-        shutil.copy2(source, destination)
-        destination.chmod(0o755)
+        copy_arm64_library(source, destination)
         copies[source] = destination
     for source, destination in copies.items():
         args = []
@@ -442,6 +456,7 @@ def bundle(app):
     names = {path.name for path in closure.libraries.values()}
     verify_relocated(executable, frameworks, names)
     for destination in copies.values():
+        require_arm64_only(destination)
         run("/usr/bin/codesign", "--force", "--sign", "-", destination)
         run("/usr/bin/codesign", "--verify", "--strict", destination)
     proof = test_bundled_mpv(frameworks / mpv[0].name)

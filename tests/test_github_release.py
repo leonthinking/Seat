@@ -9,9 +9,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLISH = ROOT / "scripts/publish-github-release.sh"
-NAME = "Seat-0.1.2-universal.dmg"
-SOURCE = "Seat-0.1.2-decoder-sources.tar.gz"
-TAG = "v0.1.2"
+TAG = "v0.1.3"
+NAME = f"Seat-{TAG[1:]}-arm64.dmg"
+SOURCE = f"Seat-{TAG[1:]}-decoder-sources.tar.gz"
 
 # Model draft creation, upload, download, publication, and an interruption.
 GH = r'''
@@ -25,10 +25,11 @@ if args[0] == "api":
         print(state.read_text())
 elif args[:2] == ["release", "create"]:
     assert "--draft" in args and not state.exists()
-    assert args[args.index("--title") + 1] == "Seat 0.1.2"
+    assert args[args.index("--title") + 1] == "Seat " + args[2][1:]
     notes = Path(args[args.index("--notes-file") + 1]).read_text()
     assert "把 Seat 拖入" in notes
-    assert "⌘Q" in notes and "SeatSix.app" in notes and "保留共享数据" in notes
+    assert "Apple Silicon" in notes and "Intel" not in notes
+    assert "⌘Q" in notes and notes.count("SeatSix.app") == 1 and "保留共享数据" in notes
     state.write_text("resume")
 elif args[:2] == ["release", "upload"]:
     assert state.read_text() == "resume"
@@ -44,7 +45,7 @@ elif args[:2] == ["release", "download"]:
     if os.environ.get("CORRUPT_DOWNLOAD"):
         (output / os.environ["CORRUPT_DOWNLOAD"]).write_bytes(b"corrupt")
     if os.environ.get("MOVE_TAG"):
-        subprocess.run(["git", "-C", os.environ["REMOTE_FIXTURE"], "tag", "-f", "v0.1.2", "HEAD~1"], check=True)
+        subprocess.run(["git", "-C", os.environ["REMOTE_FIXTURE"], "tag", "-f", args[2], "HEAD~1"], check=True)
 elif args[:2] == ["release", "edit"]:
     assert "--draft=false" in args and state.read_text() == "resume"
     state.write_text("existing")
