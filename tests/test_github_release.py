@@ -30,6 +30,7 @@ elif args[:2] == ["release", "create"]:
     assert "把 Seat 拖入" in notes
     assert "Apple Silicon" in notes and "Intel" not in notes
     assert "⌘Q" in notes and notes.count("SeatSix.app") == 1 and "保留共享数据" in notes
+    (store.parent / "notes.md").write_text(notes)
     state.write_text("resume")
 elif args[:2] == ["release", "upload"]:
     assert state.read_text() == "resume"
@@ -91,6 +92,15 @@ class GitHubReleaseTests(unittest.TestCase):
     def publish(self, **settings):
         return subprocess.run([PUBLISH, TAG, self.commit, self.assets], cwd=self.checkout,
                               capture_output=True, text=True, env={**self.env, **settings})
+
+    def test_v013_notes_explain_highlights_and_apple_silicon_requirement(self):
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = (self.store.parent / "notes.md").read_text()
+        for phrase in ("首页", "详情页", "Logo", "侧边栏", "音轨和字幕", "选集"):
+            self.assertIn(phrase, notes)
+        self.assertIn("仅适用于运行 macOS 14 或更高版本的 Apple Silicon Mac", notes)
+        self.assertEqual(notes.count("下载 DMG"), 1)
 
     def test_interrupted_upload_can_resume_matching_draft(self):
         self.assertNotEqual(self.publish(INTERRUPT_UPLOAD="1").returncode, 0)

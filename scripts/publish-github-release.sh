@@ -31,6 +31,17 @@ case "$state" in
       printf '%s\n\n' 'SeatSix 现已更名为 Seat，图标保留红色影院座椅，去掉了数字 6。' > "$work/notes.md"
     elif [[ "$tag" == v0.1.2 ]]; then
       printf '%s\n\n' '优化部分 Mac 的播放起步和音画同步，新增正式解码库的真机回归。' > "$work/notes.md"
+    elif [[ "$tag" == v0.1.3 ]]; then
+      cat > "$work/notes.md" <<'HIGHLIGHTS'
+## 本次更新
+
+- 首页精选和详情页优先显示同一个影片 Logo，缺失时显示片名。进入详情页时，高清海报会渐显替换原图。
+- 侧边栏随海报柔和变色，展开和收起更流畅。
+- 播放器可直接选集、设置片头片尾跳过时间，并在这台 Mac 上按影片或分集版本记住音轨和字幕选择。
+
+## 系统要求与安装
+
+HIGHLIGHTS
     fi
     cat >> "$work/notes.md" <<NOTES
 仅适用于运行 macOS 14 或更高版本的 Apple Silicon Mac。下载 DMG，把 Seat 拖入“应用程序”，然后添加自己的 Emby 或 Jellyfin 服务器。
