@@ -316,13 +316,22 @@ final class SidebarLayoutTests: XCTestCase {
         try trackDivider(in: split, window: window, dragOffsets: [20, 50])
         try await waitForLayout(window) { showsError && abs(content.frame.minX - original) <= 0.5 }
         XCTAssertNotNil(model.preferencesError)
+        XCTAssertEqual(model.applicationPreferences.sidebarWidth, Double(original))
+        XCTAssertEqual(storage.saved.applicationPreferences.sidebarWidth, Double(original))
         XCTAssertEqual(storage.writes, 0)
 
         storage.failWrites = false
+        let target = original + 50
         try trackDivider(in: split, window: window, dragOffsets: [20, 50])
-        try await waitForLayout(window) { storage.writes == 1 && !showsError }
+        // Clearing the error can precede AppKit's layout of the restored split.
+        try await waitForLayout(window) {
+            storage.writes == 1 && !showsError && abs(content.frame.minX - target) <= 0.5
+        }
         XCTAssertNil(model.preferencesError)
-        XCTAssertEqual(content.frame.minX, original + 50, accuracy: 0.5)
+        XCTAssertEqual(content.frame.minX, target, accuracy: 0.5)
+        XCTAssertEqual(model.applicationPreferences.sidebarWidth, Double(target))
+        XCTAssertEqual(storage.saved.applicationPreferences.sidebarWidth, Double(target))
+        XCTAssertEqual(storage.writes, 1, "Retrying and laying out the split must persist the new width only once")
     }
 
     func testNativeLayoutKeepsPreferredWidthAndAccessibilityResizePersists() async throws {
