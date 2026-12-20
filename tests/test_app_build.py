@@ -170,6 +170,35 @@ event("signed")
         self.assertEqual(process.returncode, 0, errors)
         self.assertEqual(output.count("Built: "), 1)
 
+    def assert_only_seat(self, app):
+        self.assertTrue(app.is_dir())
+        self.assertFalse(app.is_symlink())
+        # Include dangling links, which would pass an exists() check.
+        self.assertEqual(list(app.parent.glob("*.app")), [app])
+
+    def test_clean_and_repeated_local_builds_publish_only_seat(self):
+        self.app.rename(self.root / "fixture.app")
+        for build_id, arguments in (("debug", ("debug", "--local")),
+                                    ("release", ("release", "--local")),
+                                    ("certificate", ())):
+            with self.subTest(build_id=build_id):
+                self.complete(self.start_build(build_id, arguments=arguments))
+                self.assert_only_seat(self.app)
+                self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), build_id)
+
+    def test_local_build_removes_only_known_legacy_links(self):
+        self.previous_brand.symlink_to(self.app.name)
+        self.legacy.symlink_to(self.app.name)
+        self.complete(self.start_build("cleanup", arguments=("release", "--local")))
+        self.assert_only_seat(self.app)
+
+        # An older build could leave a chain of broken links after removal.
+        self.app.rename(self.root / "removed.app")
+        self.previous_brand.symlink_to(self.app.name)
+        self.legacy.symlink_to(self.previous_brand.name)
+        self.complete(self.start_build("restore"))
+        self.assert_only_seat(self.app)
+
     def test_concurrent_builds_serialize_from_swift_through_publication(self):
         first = self.start_build("A", block_sign=True)
         self.wait_for("A:sign-start")
@@ -246,9 +275,7 @@ event("signed")
         self.assertIn("local:verify", self.events())
         self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "local")
         self.assertTrue((self.app / "test-signature.json").exists())
-        self.assertEqual(os.readlink(self.legacy), "Seat.app")
-        self.assertEqual(os.readlink(self.previous_brand), "Seat.app")
-        self.assertEqual(self.previous_brand.resolve(), self.app.resolve())
+        self.assert_only_seat(self.app)
         plist = plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
         self.assertEqual([plist[key] for key in ("CFBundleExecutable", "CFBundleDisplayName", "CFBundleName")],
                          ["Seat"] * 3)
@@ -260,6 +287,7 @@ event("signed")
         self.assertEqual(list((self.root / "build").glob(".Seat.*")), [])
 
     def test_public_release_is_arm64_only_and_keeps_local_app_separate(self):
+        self.previous_brand.symlink_to(self.app.name)
         self.complete(self.start_build("public", arguments=("release", "--public")))
         self.assertIn("public:system-arm64", self.events())
         self.assertEqual(self.events().count("public:build"), 1)
@@ -269,11 +297,12 @@ event("signed")
         self.assertEqual((app / "Contents/Resources/LICENSE").read_text(), "test license")
         self.assertFalse((app / "Contents/Frameworks").exists())
         self.assertFalse((app / "Contents/Resources/Third-Party-Media.md").exists())
-        self.assertFalse((app.parent / "Theater.app").is_symlink())
-        self.assertFalse((app.parent / "SeatSix.app").is_symlink())
+        self.assert_only_seat(app)
+        self.assertEqual(os.readlink(self.previous_brand), self.app.name)
         self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "old")
 
     def test_full_release_is_arm64_only_and_embeds_third_party_notices(self):
+        self.legacy.symlink_to(self.app.name)
         sdk = self.root / "decoder-sdk"
         for path in ("include/mpv/client.h", "lib/libmpv.dylib", "ThirdPartyNotices/COPYING"):
             (sdk / path).parent.mkdir(parents=True, exist_ok=True)
@@ -286,11 +315,13 @@ event("signed")
         app = self.root / "build/full/Seat.app"
         self.assertEqual((app / "Contents/Resources/ThirdPartyNotices/COPYING").read_text(), "fixture")
         self.assertEqual((app / "Contents/MacOS/Seat").read_text(), "full")
-        self.assertFalse((app.parent / "Theater.app").exists())
-        self.assertFalse((app.parent / "SeatSix.app").exists())
+        self.assert_only_seat(app)
+        self.assertEqual(os.readlink(self.legacy), self.app.name)
         self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "old")
 
     def test_local_signing_and_verification_failure_preserve_published_bundle(self):
+        self.previous_brand.symlink_to(self.app.name)
+        self.legacy.symlink_to(self.previous_brand.name)
         before = {str(path.relative_to(self.app)): path.read_bytes()
                   for path in self.app.rglob("*") if path.is_file()}
         for phase in ("sign", "verify"):
@@ -303,9 +334,12 @@ event("signed")
                 after = {str(path.relative_to(self.app)): path.read_bytes()
                          for path in self.app.rglob("*") if path.is_file()}
                 self.assertEqual(after, before)
+                self.assertEqual(os.readlink(self.previous_brand), self.app.name)
+                self.assertEqual(os.readlink(self.legacy), self.previous_brand.name)
                 self.assertEqual(list((self.root / "build").glob(".Seat.*")), [])
         recovery = self.start_build("recovery", arguments=("--local",))
         self.complete(recovery)
+        self.assert_only_seat(self.app)
         self.assertIn("recovery:configuration=debug", self.events())
         self.assertIn("recovery:previous=old", self.events())
 
@@ -346,88 +380,123 @@ event("signed")
         self.assertTrue((self.legacy / "original-marker").is_file())
         self.complete(self.start_build("upgrade"))
         self.assertIn("upgrade:previous=old", self.events())
-        self.assertEqual(os.readlink(self.legacy), "Seat.app")
-        self.assertEqual((self.legacy / "Contents/MacOS/Seat").read_text(), "upgrade")
+        self.assertFalse(self.legacy.is_symlink())
+        self.assertEqual((self.legacy / "Contents/MacOS/Theater").read_text(), "old")
+        self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "upgrade")
+        self.assertFalse(os.path.lexists(self.previous_brand))
 
-    def test_renamed_local_build_replaces_verified_seatsix_and_updates_theater_link(self):
+    def test_local_build_preserves_real_seatsix_bundle_and_removes_theater_link(self):
         self.install_legacy_bundle(self.previous_brand, "SeatSix")
         self.legacy.symlink_to(self.previous_brand.name)
         self.complete(self.start_build("seat", arguments=("release", "--local")))
         self.assertIn("seat:previous=old", self.events())
-        for path in (self.previous_brand, self.legacy):
-            self.assertEqual(os.readlink(path), self.app.name)
-            self.assertEqual((path / "Contents/MacOS/Seat").read_text(), "seat")
+        self.assertFalse(os.path.lexists(self.legacy))
+        self.assertFalse(self.previous_brand.is_symlink())
+        self.assertEqual((self.previous_brand / "Contents/MacOS/SeatSix").read_text(), "old")
+        self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "seat")
 
-    def test_interrupted_publication_preserves_both_original_app_entries(self):
-        # Interrupt the real publisher immediately after a successful filesystem
-        # rename, before it has a chance to register a rollback callback.
+    def check_interrupted_publication(self, cause):
+        # Interrupt each real rename before the publisher can register its rollback.
         publisher = self.root / "scripts/publish-app.py"
         original = publisher.read_text()
-        wrapper = '''import os, signal
+        wrapper = '''import os, signal, sys
 from pathlib import Path
 rename = Path.rename
 def interrupt_after_rename(source, target):
     result = rename(source, target)
     if source.name == {source!r} and target.name == {target!r}:
-        os.kill(os.getpid(), signal.SIGTERM)
+        print("interrupting publication", file=sys.stderr, flush=True)
+        {interrupt}
     return result
 Path.rename = interrupt_after_rename
 '''
-        self.install_legacy_bundle(self.previous_brand, "SeatSix")
-        self.legacy.symlink_to(self.previous_brand.name)
-        for source, target in [("Seat.app", "Seat.app"),
-                               ("SeatSix.app", "previous-SeatSix.app"),
-                               ("link-SeatSix.app", "SeatSix.app"),
-                               ("Theater.app", "previous-Theater.app"),
-                               ("link-Theater.app", "Theater.app")]:
-            with self.subTest(source=source, target=target):
-                publisher.write_text(wrapper.format(source=source, target=target) + original)
-                failed = self.start_build("interrupted")
-                self.assertNotEqual(failed.wait(timeout=10), 0)
-                self.assertFalse(self.app.exists())
-                self.assertFalse(self.previous_brand.is_symlink())
-                self.assertEqual(os.readlink(self.legacy), self.previous_brand.name)
-                self.assertEqual((self.legacy / "Contents/MacOS/SeatSix").read_text(), "old")
-                self.assertEqual(list(self.app.parent.glob(".Seat.*")), [])
+        interrupt = ("os.killpg(os.getpgrp(), signal.SIGINT)" if cause == signal.SIGINT
+                     else "os.kill(os.getpid(), signal.SIGTERM)")
 
-        publisher.write_text(original)
-        self.complete(self.start_build("first-upgrade"))
-        publisher.write_text(wrapper.format(source="Seat.app", target="Seat.app") + original)
-        self.assertNotEqual(self.start_build("next-upgrade").wait(timeout=10), 0)
-        self.assertEqual(os.readlink(self.legacy), self.app.name)
-        self.assertEqual(os.readlink(self.previous_brand), self.app.name)
-        self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "first-upgrade")
-
-    def test_ctrl_c_during_publication_restores_original_entries(self):
-        self.install_legacy_bundle(self.previous_brand, "SeatSix")
-        self.legacy.symlink_to(self.previous_brand.name)
-        publisher = self.root / "scripts/publish-app.py"
-        original = publisher.read_text()
-        wrapper = '''import os, signal
-from pathlib import Path
-rename = Path.rename
-def interrupt_after_rename(source, target):
-    result = rename(source, target)
-    if source.name == {source!r} and target.name == {target!r}:
-        os.killpg(os.getpgrp(), signal.SIGINT)
-    return result
-Path.rename = interrupt_after_rename
-'''
-        for source, target in [("Seat.app", "Seat.app"),
-                               ("SeatSix.app", "previous-SeatSix.app"),
-                               ("link-SeatSix.app", "SeatSix.app"),
-                               ("Theater.app", "previous-Theater.app"),
-                               ("link-Theater.app", "Theater.app")]:
-            with self.subTest(source=source, target=target):
-                publisher.write_text(wrapper.format(source=source, target=target) + original)
-                build = self.start_build("ctrl-c", start_new_session=True)
-                build.communicate(timeout=10)
+        def interrupt_at(source, target):
+            publisher.write_text(wrapper.format(source=source, target=target, interrupt=interrupt) + original)
+            build = self.start_build("interrupted", start_new_session=True)
+            output, errors = build.communicate(timeout=10)
+            self.assertIn("interrupting publication", errors)
+            self.assertNotIn("Built: ", output)
+            if cause == signal.SIGINT:
                 self.assertEqual(build.returncode, 130)
+            else:
+                self.assertNotEqual(build.returncode, 0)
+            self.assertEqual(list(self.app.parent.glob(".Seat.*")), [])
+
+        self.previous_brand.symlink_to(self.app.name)
+        self.legacy.symlink_to(self.previous_brand.name)
+        for source, target in [("Seat.app", "previous-Seat.app"),
+                               ("Seat.app", "Seat.app"),
+                               ("SeatSix.app", "previous-SeatSix.app"),
+                               ("Theater.app", "previous-Theater.app")]:
+            with self.subTest(source=source, target=target):
+                interrupt_at(source, target)
+                self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "old")
+                self.assertEqual(os.readlink(self.previous_brand), self.app.name)
+                self.assertEqual(os.readlink(self.legacy), self.previous_brand.name)
+
+        # A first upgrade has no previous Seat.app to restore.
+        self.previous_brand.unlink()
+        self.install_legacy_bundle(self.previous_brand, "SeatSix")
+        for source, target in [("Seat.app", "Seat.app"), ("Theater.app", "previous-Theater.app")]:
+            with self.subTest(first_upgrade=True, source=source, target=target):
+                interrupt_at(source, target)
                 self.assertFalse(os.path.lexists(self.app))
                 self.assertFalse(self.previous_brand.is_symlink())
                 self.assertEqual(os.readlink(self.legacy), self.previous_brand.name)
-                self.assertEqual((self.legacy / "Contents/MacOS/SeatSix").read_text(), "old")
-                self.assertEqual(list(self.app.parent.glob(".Seat.*")), [])
+                self.assertEqual((self.previous_brand / "Contents/MacOS/SeatSix").read_text(), "old")
+
+        publisher.write_text(original)
+        self.complete(self.start_build("recovery"))
+        self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "recovery")
+        self.assertEqual((self.previous_brand / "Contents/MacOS/SeatSix").read_text(), "old")
+        self.assertFalse(os.path.lexists(self.legacy))
+
+    def test_interrupted_publication_preserves_both_original_app_entries(self):
+        self.check_interrupted_publication(signal.SIGTERM)
+
+    def test_ctrl_c_during_publication_restores_original_entries(self):
+        self.check_interrupted_publication(signal.SIGINT)
+
+    def test_interrupted_retirement_preserves_replaced_file_and_collision(self):
+        publisher = self.root / "scripts/publish-app.py"
+        original = publisher.read_text()
+        wrapper = '''import os, signal, sys
+from pathlib import Path
+rename = Path.rename
+def race_with_retirement(source, target):
+    if source.name != "SeatSix.app" or target.name != "previous-SeatSix.app":
+        return rename(source, target)
+    source.unlink()
+    source.write_text("replacement")
+    rename(source, target)
+    if {collision}:
+        source.write_text("new occupant")
+    print("interrupting retirement", file=sys.stderr, flush=True)
+    os.kill(os.getpid(), signal.SIGTERM)
+Path.rename = race_with_retirement
+'''
+        for collision in (False, True):
+            with self.subTest(collision=collision):
+                self.previous_brand.symlink_to(self.app.name)
+                publisher.write_text(wrapper.format(collision=collision) + original)
+                build = self.start_build("race", arguments=("release", "--local"))
+                _, errors = build.communicate(timeout=10)
+                self.assertIn("interrupting retirement", errors)
+                self.assertNotEqual(build.returncode, 0)
+                self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "old")
+                staging = list(self.app.parent.glob(".Seat.*"))
+                if collision:
+                    self.assertEqual(self.previous_brand.read_text(), "new occupant")
+                    self.assertEqual(len(staging), 1)
+                    self.assertEqual((staging[0] / "previous-SeatSix.app").read_text(), "replacement")
+                    self.assertIn(staging[0].name, errors)
+                else:
+                    self.assertEqual(self.previous_brand.read_text(), "replacement")
+                    self.assertEqual(staging, [])
+                self.previous_brand.unlink()
 
     def test_missing_icon_stops_publication_before_signing(self):
         (self.root / "icon/Seat.png").unlink()
@@ -448,11 +517,14 @@ Path.rename = interrupt_after_rename
                 self.assertTrue((self.app / "original-marker").exists())
                 moved = self.root / path.name
                 path.rename(moved)
-                path.symlink_to(moved)
-                self.assertNotEqual(self.start_build("symlink").wait(timeout=10), 0)
-                self.assertEqual(os.readlink(path), str(moved))
-                self.assertTrue((self.app / "original-marker").exists())
-                path.unlink()
+                # An absolute user link may resolve to the same bundle but
+                # was never written by the build script.
+                for target in (moved, self.app):
+                    path.symlink_to(target)
+                    self.assertNotEqual(self.start_build("symlink").wait(timeout=10), 0)
+                    self.assertEqual(os.readlink(path), str(target))
+                    self.assertTrue((self.app / "original-marker").exists())
+                    path.unlink()
 
     def test_master_icon_has_full_macos_resolution(self):
         source = BUILD_SCRIPT.parents[1] / "icon/Seat.png"

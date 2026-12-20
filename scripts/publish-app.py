@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish Seat.app and local compatibility links under the build lock."""
+"""Publish Seat.app under the build lock and retire old local launch links."""
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -20,26 +20,28 @@ def check_previous(path, executable):
         raise ValueError(f"Refusing to replace an unrelated bundle: {path}")
 
 
-def publish(candidate, directory, *, legacy_links=True):
+def restore_backup(backup, destination):
+    # The shell will retain and report any backups that cannot be restored.
+    if not os.path.lexists(destination):
+        backup.rename(destination)
+
+
+def publish(candidate, directory, *, retire_legacy_links=True):
     current = directory / "Seat.app"
     check_previous(current, "Seat")
     staging = candidate.parent
-    aliases = []
-    if legacy_links:
+    obsolete_links = []
+    if retire_legacy_links:
         for previous in ("SeatSix", "Theater"):
             legacy = directory / f"{previous}.app"
-            if legacy.is_symlink():
-                target = os.readlink(legacy)
-                if target == current.name:
-                    continue
-                if previous != "Theater" or target != "SeatSix.app":
-                    raise ValueError(f"Unexpected legacy app link: {legacy}")
-            else:
+            if not legacy.is_symlink():
+                # A real older app can supply a signing identity. Leave it intact.
                 check_previous(legacy, previous)
-            alias = staging / f"link-{legacy.name}"
-            alias.symlink_to(current.name)
-            (staging / f"replace-{legacy.name}").touch()
-            aliases.append((legacy, alias))
+                continue
+            target = os.readlink(legacy)
+            if target != current.name and not (previous == "Theater" and target == "SeatSix.app"):
+                raise ValueError(f"Unexpected legacy app link: {legacy}")
+            obsolete_links.append((legacy, target))
     # The shell owns the staging directory and can recover even if this child
     # is terminated before Python gets to unwind the ExitStack.
     transaction = staging / "publishing"
@@ -48,22 +50,21 @@ def publish(candidate, directory, *, legacy_links=True):
         if current.exists():
             previous = staging / f"previous-{current.name}"
             current.rename(previous)
-            rollback.callback(previous.rename, current)
+            rollback.callback(restore_backup, previous, current)
         candidate.rename(current)
         rollback.callback(current.rename, candidate)
-        for legacy, alias in aliases:
-            if os.path.lexists(legacy):
-                previous = staging / f"previous-{legacy.name}"
-                legacy.rename(previous)
-                rollback.callback(previous.rename, legacy)
-            alias.rename(legacy)
-            rollback.callback(legacy.rename, alias)
+        for legacy, target in obsolete_links:
+            backup = staging / f"previous-{legacy.name}"
+            legacy.rename(backup)
+            rollback.callback(restore_backup, backup, legacy)
+            if not backup.is_symlink() or os.readlink(backup) != target:
+                raise ValueError(f"Legacy link changed during publication: {legacy}")
         transaction.unlink()
         rollback.pop_all()
 
 
 if __name__ == "__main__":
     try:
-        publish(Path(sys.argv[1]), Path(sys.argv[2]), legacy_links="--public" not in sys.argv[3:])
+        publish(Path(sys.argv[1]), Path(sys.argv[2]), retire_legacy_links="--public" not in sys.argv[3:])
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
         sys.exit(f"Could not publish Seat: {error}")

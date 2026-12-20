@@ -78,28 +78,29 @@ build_app() {
     done
   fi
   cleanup() {
-    # A missing staged candidate or link means that rename already happened.
-    # Undo those moves before restoring the backups of the original entries.
+    # Only an interrupted publish restores backups. On success the retired
+    # compatibility links leave with the staging directory.
     if [[ -f "$staging_root/publishing" ]]; then
-      for name in Theater.app SeatSix.app; do
-        alias="$staging_root/link-$name"
+      local restore_failed=false
+      if [[ ! -e "$staging_app" && -d "$app_path" ]]; then
+        mv "$app_path" "$staging_app" || restore_failed=true
+      fi
+      for name in Seat.app SeatSix.app Theater.app; do
+        backup="$staging_root/previous-$name"
         target="$output_dir/$name"
-        if [[ -f "$staging_root/replace-$name" && ! -L "$alias" && -L "$target" &&
-              "$(readlink "$target")" == "Seat.app" ]]; then
-          mv "$target" "$alias" || return 1
+        if [[ -e "$backup" || -L "$backup" ]]; then
+          # mv -n can report success while leaving a conflicting backup behind.
+          if [[ -e "$target" || -L "$target" ]] || ! mv -n "$backup" "$target" ||
+             [[ -e "$backup" || -L "$backup" ]]; then
+            restore_failed=true
+          fi
         fi
       done
-      if [[ ! -e "$staging_app" && -d "$app_path" ]]; then
-        mv "$app_path" "$staging_app" || return 1
+      if [[ "$restore_failed" == true ]]; then
+        printf 'Incomplete rollback. Backups retained in %s\n' "$staging_root" >&2
+        return 1
       fi
     fi
-    for name in Seat.app SeatSix.app Theater.app; do
-      backup="$staging_root/previous-$name"
-      target="$output_dir/$name"
-      if [[ ( -d "$backup" || -L "$backup" ) && ! -e "$target" && ! -L "$target" ]]; then
-        mv "$backup" "$target" || return 1
-      fi
-    done
     rm -rf "$staging_root"
   }
   trap cleanup EXIT
