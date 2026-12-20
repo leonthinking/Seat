@@ -3432,11 +3432,19 @@ final class BrowseViewLayoutTests: XCTestCase {
         assertSameColor(try sampleBackgroundColor(view), neutral, "The pending banner must not reveal the previous red")
         pending.resume()
         released = true
-        try await waitUntil("The new home recommendation supplies its artwork") {
-            guard banner?.itemID == newID, let tint = try? self.sampleBackgroundColor(view) else { return false }
+        // SwiftUI can publish the banner a layout pass before the window
+        // accepts it. An offscreen host has no display link to flush that pass.
+        try await waitUntil("The visible banner and window agree on the new home artwork") {
+            view.layoutSubtreeIfNeeded()
+            return banner?.itemID == newID && cold.windowPalette?.itemID == newID
+                && cold.windowPalette?.source == .recommendation && cold.windowPalette?.sidebarField != nil
+        }
+        try await settleNavigationChange(view)
+        try await waitUntil("The new banner has painted the sidebar before leaving Home") {
+            view.layoutSubtreeIfNeeded()
+            guard let tint = try? self.sampleBackgroundColor(view) else { return false }
             return tint.blueComponent > tint.redComponent + 0.03
         }
-        try await settle(view)
         let blue = try sampleBackgroundColor(view)
         XCTAssertGreaterThan(blue.blueComponent - blue.redComponent, 0.03, "The reopened sidebar follows its new blue banner")
         XCTAssertNotNil(cold.windowColorField)
