@@ -74,6 +74,7 @@ private struct NavigationCommandsModifier: ViewModifier {
 struct SeatRootView: View {
     @ObservedObject var model: ApplicationModel
     @State private var removing: ServerConnection?
+    @State private var initialLoginSource: ServerLoginSource = .emby
     @State private var revokingTrust: ServerConnection?
     @State private var filtersExpanded = false
     @StateObject private var scrollMemory = BrowseScrollMemory()
@@ -383,8 +384,11 @@ struct SeatRootView: View {
                 }
             }.ignoresSafeArea(.container, edges: .top)
         }
-        .sheet(isPresented: $model.showLogin, onDismiss: { model.reauthenticate = nil }) {
-            ServerLoginView(model: model, existing: model.reauthenticate)
+        .sheet(isPresented: $model.showLogin, onDismiss: {
+            model.reauthenticate = nil
+            initialLoginSource = .emby
+        }) {
+            ServerLoginView(model: model, existing: model.reauthenticate, initialSource: initialLoginSource)
         }
         .confirmationDialog("解除此服务器连接？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
             Button("解除连接", role: .destructive) {
@@ -812,15 +816,34 @@ struct SeatRootView: View {
             Spacer()
             SeatMark().frame(width: 72, height: 72)
             Text("好电影，\n在这里继续。").font(.system(size: 47, weight: .semibold)).lineSpacing(8)
-            Text("连接你的 Emby 或 Jellyfin 媒体服务器，\n浏览媒体库、播放影片，并同步观看进度。")
+            Text("连接你的媒体服务器，\n浏览媒体库、播放影片，并同步观看进度。")
                 .font(.system(size: 14)).lineSpacing(8).foregroundStyle(SeatStyle.secondary)
             Button { model.showLogin = true } label: { Label("添加媒体服务器", systemImage: "plus").padding(.horizontal, 14).padding(.vertical, 7) }
                 .buttonStyle(.borderedProminent)
-            HStack(spacing: 18) { Label("Emby", systemImage: "server.rack"); Label("Jellyfin", systemImage: "server.rack") }
-                .font(.system(size: 11)).foregroundStyle(SeatStyle.secondary).padding(.top, 8)
+            VStack(alignment: .leading, spacing: 9) {
+                serverShortcuts([.emby, .jellyfin, .plex])
+                serverShortcuts([.fnos, .zspace, .ugreen, .kinoflow])
+            }.padding(.top, 4)
             Spacer()
             Text("仅呈现你已连接服务器中的真实媒体").font(.system(size: 10)).foregroundStyle(SeatStyle.secondary).padding(.bottom, 30)
         }.padding(.horizontal, 64).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func serverShortcuts(_ sources: [ServerLoginSource]) -> some View {
+        HStack(spacing: 8) {
+            ForEach(sources) { source in
+                Button {
+                    initialLoginSource = source
+                    model.reauthenticate = nil
+                    model.showLogin = true
+                } label: {
+                    Label(source.name, systemImage: source.kind.symbol)
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+                .accessibilityLabel("添加" + source.name)
+                .accessibilityIdentifier("welcome-add-" + source.rawValue)
+            }
+        }
     }
 
     private var detailHeroPreview: HomeArtworkSnapshot? {
@@ -942,7 +965,7 @@ struct SeatRootView: View {
 
     private func homeContinuingRail(_ appearance: DetailArtworkAppearance) -> some View {
         let caption = homeCaption(appearance)
-        let compatible = model.connection?.compatibilityMode == true
+        let compatible = model.connection?.usesCatalogResume == true
         let scope = compatible ? selectedLibraryTitle : "已选片库"
         let continuing = model.displayedContinuing
         return VStack(alignment: .leading, spacing: HomeHeroCarousel.continuingSpacing) {
@@ -1521,13 +1544,15 @@ struct SeatRootView: View {
                         .accessibilityIdentifier("library-sort-order")
                         .help("对当前片库的全部匹配结果排序，没有年份的内容排在最后")
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    filterLabel("收藏")
-                    Toggle("只看收藏", isOn: $model.favoritesOnly)
-                        .toggleStyle(.checkbox)
-                        .accessibilityLabel("收藏筛选")
-                        .accessibilityIdentifier("library-favorites-filter")
-                        .help("只显示当前片库中已在服务器收藏的内容，可与其他筛选条件组合使用")
+                if model.connection?.kind.supportsFavorites != false {
+                    VStack(alignment: .leading, spacing: 6) {
+                        filterLabel("收藏")
+                        Toggle("只看收藏", isOn: $model.favoritesOnly)
+                            .toggleStyle(.checkbox)
+                            .accessibilityLabel("收藏筛选")
+                            .accessibilityIdentifier("library-favorites-filter")
+                            .help("只显示当前片库中已在服务器收藏的内容，可与其他筛选条件组合使用")
+                    }
                 }
             }
         }
@@ -1601,7 +1626,7 @@ struct SeatRootView: View {
                     Spacer()
                     Button { model.reauthenticate = nil; model.showLogin = true } label: { Label("添加服务器", systemImage: "plus") }.buttonStyle(.borderedProminent)
                 }.padding(.bottom, 8)
-                if model.saved.connections.isEmpty { emptyState(icon: "server.rack", title: "尚未添加服务器", text: "连接 Emby 或 Jellyfin，把你的媒体库带到这里。") }
+                if model.saved.connections.isEmpty { emptyState(icon: "server.rack", title: "尚未添加服务器", text: "添加媒体服务器，把你的电影与剧集带到这里。") }
                 let titles = model.serverTitles
                 ForEach(model.saved.connections) { connection in
                     let title = titles[connection.id] ?? connection.name
@@ -1612,7 +1637,10 @@ struct SeatRootView: View {
                                 .lineLimit(2).truncationMode(.middle).accessibilityLabel(title).help(title)
                             Text("\(connection.kind.name) · \(connection.username) · \(connection.libraryIDs.count) 个媒体库").font(.system(size: 11)).foregroundStyle(SeatStyle.secondary)
                             Text(connection.baseURL.absoluteString).font(.system(size: 10)).foregroundStyle(SeatStyle.secondary).textSelection(.enabled)
-                            if connection.compatibilityMode { Text("Emby 兼容接口 · 仅支持原始媒体直放").font(.system(size: 10)).foregroundStyle(SeatStyle.accent) }
+                            if connection.directPlayOnly {
+                                Text(connection.kind == .plex ? "仅支持原片直放" : "兼容接口 · 仅支持原片直放")
+                                    .font(.system(size: 10)).foregroundStyle(SeatStyle.accent)
+                            }
                             if let pin = connection.certificatePin {
                                 Label("使用你确认的自定义证书", systemImage: "lock.trianglebadge.exclamationmark")
                                     .font(.system(size: 10)).foregroundStyle(.orange)
@@ -1660,11 +1688,11 @@ private extension SeatRootView {
 }
 
 private func serverIcon(_ kind: ServerKind, size: CGFloat) -> some View {
-    Image(systemName: kind == .emby ? "play.fill" : "triangle.fill")
+    Image(systemName: kind.symbol)
         .font(.system(size: size * 0.42, weight: .medium))
-        .foregroundStyle(kind == .emby ? Color.green.opacity(0.8) : Color.purple.opacity(0.85))
+        .foregroundStyle(kind.tint.opacity(0.85))
         .frame(width: size, height: size)
-        .background((kind == .emby ? Color.green : Color.purple).opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .background(kind.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
 }
 
 func durationText(_ seconds: Double) -> String {
@@ -2063,13 +2091,13 @@ private struct MediaDetailView: View {
                         .background(SeatSidebarGeometry(id: "detail-primary-play"))
                         .shelfRefreshRegion()
                         .disabled(needsVersionChoice)
-                    if !item.userData.played && item.userData.playbackPositionTicks > 0 {
+                    if item.userData.resumePositionTicks > 0 {
                         DetailPlaybackMenu(title: restart ? "继续播放" : "从头播放") { play(fromBeginning: !restart) }
                             .frame(width: 32, height: 32)
                             .background(SeatSidebarGeometry(id: "detail-more-playback"))
                             .disabled(needsVersionChoice)
                     }
-                    if model.connection?.compatibilityMode != true { playbackModeMenu }
+                    if model.connection?.directPlayOnly != true { playbackModeMenu }
                     if model.launchingPlayback || model.detailLoading { ProgressView().controlSize(.small) }
                 }
                 .disabled(model.launchingPlayback || model.detailLoading || model.userStateBusy || model.userStateNeedsRefresh)
@@ -2170,7 +2198,7 @@ private struct MediaDetailView: View {
             // Keep the existing note's space while the refresh skeleton covers the header.
             Text("播放时将向服务器确认可用资源。").font(.caption).foregroundStyle(headerAppearance.secondaryText)
         }
-        if model.connection?.compatibilityMode == true {
+        if model.connection?.directPlayOnly == true {
             Label(LocalPlaybackEngine.isAvailable
                   ? "仅支持原画直放，在 Mac 本地解码 MKV、HEVC 等常见格式。"
                   : "仅支持原画直放。请选择 H.264 视频和 AAC 音频的 MP4、M4V 或 MOV 版本。",
@@ -2299,7 +2327,7 @@ private struct MediaDetailView: View {
 
     private func play(fromBeginning: Bool) {
         guard isCurrentPresentation, !needsVersionChoice, model.detail?.mediaSources == item.mediaSources else { return }
-        model.requestPlayback(item, mode: model.connection?.compatibilityMode == true ? .automatic : mode, mediaSourceID: selectedSourceID.isEmpty ? nil : selectedSourceID, fromBeginning: fromBeginning)
+        model.requestPlayback(item, mode: model.connection?.directPlayOnly == true ? .automatic : mode, mediaSourceID: selectedSourceID.isEmpty ? nil : selectedSourceID, fromBeginning: fromBeginning)
     }
 
     private func updateSourceSelection() {

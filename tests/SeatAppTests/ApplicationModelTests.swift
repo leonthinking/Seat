@@ -109,6 +109,70 @@ final class ApplicationModelTests: XCTestCase {
         ApplicationModel(storage: storage, credentials: vault.access, clientFactory: { MediaServerClient(connection: $0, token: $1, deviceID: $2, session: session) }, focusPlayback: focus, playbackLauncher: launch)
     }
 
+    func testPlexRouteChangeKeepsAccountButBlocksOldAddressesFromReadingNewCredentials() async throws {
+        let server = ServerConnection(kind: .plex, name: "Server", baseURL: URL(string: "https://old.test")!,
+            serverID: "plex:fixture", userID: "account:1", username: "viewer", libraryIDs: ["1"])
+        let vault = TestCredentialVault(), storage = MemoryApplicationStorage(configured(server)), transport = session()
+        vault.tokens[server.id] = "old"
+        ModelURLProtocol.handler = { _ in .init(body: ["MediaContainer": ["size": 0]]) }
+        let model = makeModel(storage: storage, vault: vault, session: transport)
+        var new = server
+        new.id = UUID()
+        new.baseURL = URL(string: "https://new.test")!
+        try model.add(AuthenticatedServer(connection: new, token: "new"), libraryIDs: ["1"], name: "Updated")
+        XCTAssertEqual(model.saved.connections.count, 1)
+        XCTAssertEqual(model.connection?.id, server.id)
+        XCTAssertEqual(model.connection?.baseURL, new.baseURL)
+        XCTAssertEqual(vault.tokens[server.id], "new")
+        XCTAssertThrowsError(try model.client(for: server)) { XCTAssertEqual($0 as? MediaServerError, .invalidScope) }
+        XCTAssertNoThrow(try model.client(for: XCTUnwrap(model.connection)))
+        new.userID = "account:2"
+        try model.add(AuthenticatedServer(connection: new, token: "second"), libraryIDs: ["1"], name: "Second")
+        XCTAssertEqual(model.saved.connections.count, 2)
+        XCTAssertEqual(vault.tokens[server.id], "new")
+        XCTAssertEqual(vault.tokens[new.id], "second")
+        await model.shutdown()
+        transport.invalidateAndCancel()
+    }
+
+    func testPlexRestoresOnlySupportedDestinationsAndResumesAnActiveRewatch() async throws {
+        let server = ServerConnection(kind: .plex, name: "Server", baseURL: URL(string: "https://pms.test")!,
+            serverID: "plex:fixture", userID: "account:1", username: "viewer", libraryIDs: ["1"])
+        let vault = TestCredentialVault(), transport = session()
+        vault.tokens[server.id] = "fixture"
+        let storage = MemoryApplicationStorage(configured(server))
+        storage.value.applicationPreferences.startupPage = .lastBrowsed
+        storage.value.browsingLocations = [.init(connection: server, page: "favorites", libraryID: "1")]
+        var offsets: [Int64] = []
+        ModelURLProtocol.handler = { request in
+            if request.url?.path == "/library/sections" {
+                return .init(body: ["MediaContainer": ["size": 1, "Directory": [["type": "movie", "key": "1", "title": "Movie"]]]])
+            }
+            return .init(body: ["MediaContainer": ["size": 1, "Metadata": [
+                ["ratingKey": "11", "type": "movie", "title": "Rewatch", "viewCount": 2, "viewOffset": 32_000]
+            ]]])
+        }
+        let model = makeModel(storage: storage, vault: vault, session: transport, launch: { _, _, _, _, ticks in
+            offsets.append(ticks)
+        })
+        XCTAssertEqual(model.page, "home", "Cold launch cannot briefly render unsupported routes")
+        model.refresh()
+        try await waitUntil("Library should load") { model.catalogComplete }
+        XCTAssertEqual(model.page, "home")
+        model.navigate(to: "favorites")
+        XCTAssertEqual(model.page, "home")
+        XCTAssertFalse(SeatNavigationEntry.common(for: server).contains { $0.destination == .favorites })
+        let item = try XCTUnwrap(model.items.first)
+        XCTAssertTrue(item.userData.played)
+        model.requestPlayback(item)
+        try await waitUntil("Plex rewatch") { offsets.count == 1 }
+        model.requestPlayback(item, fromBeginning: true)
+        try await waitUntil("Explicit restart") { offsets.count == 2 }
+        XCTAssertEqual(offsets, [320_000_000, 0])
+        await model.shutdown()
+        transport.invalidateAndCancel()
+    }
+
     func testPendingPlaybackKeepsDefaultsFromItsNewSession() async throws {
         let connection = connection(), vault = TestCredentialVault(); vault.tokens[connection.id] = "test-token"
         let storage = MemoryApplicationStorage(configured(connection)), session = session()

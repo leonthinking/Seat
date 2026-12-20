@@ -4,7 +4,7 @@ import SeatCore
 /// first episode is useful in a detail page but is not always a safe one-click resume.
 enum BrowseResumeSelection {
     static func target(in sequence: EpisodeSequence, rawEpisodes: [MediaItem]) -> MediaItem? {
-        let progressing = sequence.orderedEpisodes.filter { !$0.userData.played && $0.userData.playbackPositionTicks > 0 }
+        let progressing = sequence.orderedEpisodes.filter { $0.userData.resumePositionTicks > 0 }
         let candidate: MediaItem?
         if progressing.count == 1 {
             candidate = progressing.first

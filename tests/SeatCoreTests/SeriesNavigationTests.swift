@@ -15,7 +15,7 @@ final class SeriesNavigationTests: XCTestCase {
     override func tearDown() { session.invalidateAndCancel(); SeriesURLProtocol.handler = nil; super.tearDown() }
 
     func testBothServerKindsEnumerateAllEpisodePagesWithAuthenticatedUserAndBasePath() async throws {
-        for kind in ServerKind.allCases {
+        for kind in [ServerKind.emby, .jellyfin] {
             let requests = SeriesRequestRecorder()
             SeriesURLProtocol.handler = { request in
                 requests.append(request)
@@ -38,7 +38,7 @@ final class SeriesNavigationTests: XCTestCase {
     }
 
     func testJellyfinSeasonsAreUnpagedAndEmbySeasonsUsePagination() async throws {
-        for kind in ServerKind.allCases {
+        for kind in [ServerKind.emby, .jellyfin] {
             let requests = SeriesRequestRecorder()
             SeriesURLProtocol.handler = { request in
                 requests.append(request)

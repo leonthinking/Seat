@@ -11,6 +11,6 @@
   <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>连接你添加的 Emby 或 Jellyfin 服务器，浏览片库和播放影片。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>连接你添加的局域网媒体服务器，浏览片库和播放影片。</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
 </dict></plist>

@@ -80,7 +80,7 @@ public struct EpisodeSequence: Sendable {
     /// This is deterministic selection; it does not claim to know the last episode viewed elsewhere.
     public var resumeCandidate: MediaItem? {
         let regular = orderedEpisodes.filter { (coordinates[$0.id]?.season ?? 0) > 0 }
-        return regular.first { !$0.userData.played && $0.userData.playbackPositionTicks > 0 }
+        return regular.first { $0.userData.resumePositionTicks > 0 }
             ?? regular.first { !$0.userData.played }
             ?? regular.first
     }

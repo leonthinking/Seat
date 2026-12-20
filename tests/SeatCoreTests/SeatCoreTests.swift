@@ -31,8 +31,18 @@ final class SeatCoreTests: XCTestCase {
         XCTAssertThrowsError(try ServerEndpoint(address: "http://172.32.1.2", allowInsecureHTTP: true))
     }
 
+    func testLocalHTTPRejectsAmbiguousAndMalformedNumericAddresses() throws {
+        for host in ["010.0.0.1", "10.0.0.01", "10..0.0.1", "10.0.0.1.", "10.0.0.+1", "0x0a.0.0.1"] {
+            XCTAssertFalse(ServerEndpoint.isLocalHost(host), host)
+            XCTAssertThrowsError(try ServerEndpoint(address: "http://" + host + ":8005", allowInsecureHTTP: true), host)
+        }
+        for host in ["10.0.0.1", "172.16.10.1", "192.168.0.4", "[fd11::2]", "[fe80::4]"] {
+            XCTAssertTrue(ServerEndpoint.isLocalHost(host), host)
+        }
+    }
+
     func testBothServerKindsAuthenticateWithPascalCaseAndNoPasswordPersistence() async throws {
-        for kind in ServerKind.allCases {
+        for kind in [ServerKind.emby, .jellyfin] {
             let recorder = self.recorder!
             StubURLProtocol.handler = { request in
                 recorder.append(request)
@@ -154,7 +164,7 @@ final class SeatCoreTests: XCTestCase {
     func testAutomaticSystemPlaybackNegotiatesHLSForMKVOnEmbyAndJellyfin() async throws {
         let recorder = self.recorder!
         StubURLProtocol.handler = { request in recorder.append(request); return .json(Self.localPlaybackJSON()) }
-        for kind in ServerKind.allCases {
+        for kind in [ServerKind.emby, .jellyfin] {
             var connection = makeConnection()
             connection.kind = kind
             let client = MediaServerClient(connection: connection, token: "fixture", deviceID: "test", session: session)
@@ -305,7 +315,7 @@ final class SeatCoreTests: XCTestCase {
     func testLocalDecoderRequestsOnlyOriginalBytesForBothServerKinds() async throws {
         let recorder = self.recorder!
         StubURLProtocol.handler = { request in recorder.append(request); return .json(Self.localPlaybackJSON()) }
-        for kind in ServerKind.allCases {
+        for kind in [ServerKind.emby, .jellyfin] {
             var connection = makeConnection(); connection.kind = kind
             let client = MediaServerClient(connection: connection, token: "secret", deviceID: "test", session: session)
             let plan = try await client.playbackPlan(item: movie(), startTicks: 987_000_000, capability: .localDecoder)

@@ -19,7 +19,7 @@ final class ServerSubtitleTests: XCTestCase {
     }
 
     func testStandardServerKindsDownloadSelectedSourceWithCurrentAuthentication() async throws {
-        for kind in ServerKind.allCases {
+        for kind in [ServerKind.emby, .jellyfin, .fnos, .zspace, .kinoflow] {
             var requestedSubtitle = false
             SubtitleURLProtocol.handler = { request in
                 if request.url!.path.hasSuffix("PlaybackInfo") {
@@ -164,7 +164,8 @@ final class ServerSubtitleTests: XCTestCase {
         return try XCTUnwrap(plan.externalSubtitles.first)
     }
     private func makeClient(kind: ServerKind = .emby, compatibility: Bool = false, id: UUID? = nil, pin: CertificatePin? = nil) -> MediaServerClient {
-        let connection = ServerConnection(id: id ?? connectionID, kind: kind, name: "Fixture", baseURL: URL(string: "https://media.example:9443/base")!, serverID: "server-1", userID: "user-1", username: "fixture", compatibilityMode: compatibility, certificatePin: pin)
+        let address = kind == .kinoflow ? "https://example.kinoflow.cn/base" : "https://media.example:9443/base"
+        let connection = ServerConnection(id: id ?? connectionID, kind: kind, name: "Fixture", baseURL: URL(string: address)!, serverID: "server-1", userID: "user-1", username: "fixture", compatibilityMode: compatibility, certificatePin: pin)
         return MediaServerClient(connection: connection, token: "current-fixture-token", deviceID: "fixture-device", session: session)
     }
     private func movie() throws -> MediaItem { try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: ["Id": "movie-1", "Name": "Fixture", "Type": "Movie"])) }

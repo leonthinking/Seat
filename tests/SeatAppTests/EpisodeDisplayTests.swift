@@ -1,11 +1,24 @@
 import XCTest
-import SeatCore
+@testable import SeatCore
 @testable import SeatApp
 
 final class EpisodeDisplayTests: XCTestCase {
     private func item(_ fields: [String: Any]) throws -> MediaItem {
         try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: ["Id": "sample", "Type": "Episode"].merging(fields) { _, new in new }))
     }
+    func testPlexRewatchKeepsTheProgressActionAndTimeWithoutLosingWatchedState() throws {
+        var episode = try item(["SeriesId": "33", "ParentIndexNumber": 1, "IndexNumber": 3, "RunTimeTicks": 1_800_000_000])
+        episode.userData = MediaUserData(playbackPositionTicks: 700_000_000, played: true)
+        XCTAssertEqual(EpisodeDisplay.playAction(episode), "重看本集")
+        episode.userData.permitsRewatchProgress = true
+        XCTAssertTrue(episode.userData.played)
+        XCTAssertEqual(EpisodeDisplay.playAction(episode), "续播本集")
+        XCTAssertTrue(BrowsePresentation.playbackTitle(episode).contains("继续"))
+        XCTAssertTrue(EpisodeDisplay.status(episode)?.contains("01:10") == true)
+        let sequence = EpisodeSequence(seriesID: "33", episodes: [episode], seasons: [])
+        XCTAssertEqual(BrowseResumeSelection.target(in: sequence, rawEpisodes: [episode])?.id, episode.id)
+    }
+
     func testEmptyCompatibilitySeasonNameUsesMetadataAndSpecialsStayExplicit() throws {
         XCTAssertEqual(EpisodeDisplay.season(try item(["Name": "", "IndexNumber": 2])), "第 2 季")
         XCTAssertEqual(EpisodeDisplay.season(try item(["Name": "", "IndexNumber": 0])), "特别篇")

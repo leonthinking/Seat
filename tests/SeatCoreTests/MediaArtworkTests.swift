@@ -158,6 +158,9 @@ final class MediaArtworkTests: XCTestCase {
             for compatibility in [false, true] {
                 let fixture = makeClient(kind: kind, compatibility: compatibility)
                 defer { fixture.session.invalidateAndCancel() }
+                let saved = try JSONEncoder().encode(fixture.client.connection)
+                let restored = try JSONDecoder().decode(ServerConnection.self, from: saved)
+                XCTAssertEqual(restored.compatibilityMode, compatibility)
                 let first = MediaArtworkSource(itemID: "parent", type: .backdrop, tag: "first", index: 0)
                 let later = MediaArtworkSource(itemID: "parent", type: .backdrop, tag: "later", index: 2)
                 XCTAssertEqual(fixture.client.imageURL(source: first)?.path,

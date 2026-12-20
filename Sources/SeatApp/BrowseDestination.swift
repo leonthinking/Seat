@@ -1,4 +1,5 @@
 import Foundation
+import SeatCore
 
 /// Stable route identifiers shared by navigation, restoration and detail return.
 enum BrowseDestination: String, CaseIterable {
@@ -31,4 +32,8 @@ enum BrowseDestination: String, CaseIterable {
     var isSearchableList: Bool { isLibraryList || (isServerBrowse && !isSearch) }
     var isSearch: Bool { self == .searchList || self == .searchLibrary || self == .searchServer }
     var isRestorable: Bool { self != .servers && !isSearch }
+
+    func isAvailable(on connection: ServerConnection?) -> Bool {
+        self != .favorites || connection?.kind.supportsFavorites != false
+    }
 }

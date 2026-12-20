@@ -14,35 +14,77 @@ public struct MediaServerClient: Sendable {
             configuration.timeoutIntervalForRequest = 15
             configuration.timeoutIntervalForResource = 25
             configuration.urlCache = nil
+            configuration.urlCredentialStorage = nil
             configuration.httpCookieStorage = nil
             configuration.httpShouldSetCookies = false
             self.session = CertificateSessionFactory.makeSession(pin: connection.certificatePin, configuration: configuration)
         }
     }
 
-    public static func authenticate(kind: ServerKind, address: String, username: String, password: String, allowInsecureHTTP: Bool = false, deviceID: String, compatibilityMode: Bool = false, certificatePin: CertificatePin? = nil, session: URLSession? = nil) async throws -> AuthenticatedServer {
+    public static func authenticate(kind: ServerKind, address: String, username: String, password: String, allowInsecureHTTP: Bool = false, deviceID: String, compatibilityMode: Bool = false, certificatePin: CertificatePin? = nil, plexResource: PlexServerResource? = nil, session: URLSession? = nil) async throws -> AuthenticatedServer {
         let endpoint = try ServerEndpoint(address: address, allowInsecureHTTP: allowInsecureHTTP)
         if let certificatePin, (try? CertificatePin.origin(for: endpoint.baseURL)) != certificatePin.origin { throw MediaServerError.certificate(.originMismatch) }
+        if kind == .plex {
+            return try await authenticatePlex(endpoint: endpoint, resource: plexResource, manualToken: password,
+                                              deviceID: deviceID, pin: certificatePin, session: session)
+        }
+        guard plexResource == nil else { throw MediaServerError.wrongServerKind }
+        if kind == .kinoflow {
+            guard KinoFlowRedirect.acceptsServer(endpoint.baseURL), certificatePin == nil, !password.isEmpty else {
+                throw MediaServerError.invalidAddress
+            }
+        }
         let seed = ServerConnection(kind: kind, name: kind.name, baseURL: endpoint.baseURL, serverID: "", userID: "", username: username, compatibilityMode: compatibilityMode, certificatePin: certificatePin)
         let client = MediaServerClient(connection: seed, token: "", deviceID: deviceID, session: session)
-        let info: PublicServerInfo = compatibilityMode ? PublicServerInfo() : try await client.decode(path: ["System", "Info", "Public"])
+        let info: PublicServerInfo = (seed.compatibilityMode || kind.isMediaBrowserPreset) ? PublicServerInfo() : try await client.decode(path: ["System", "Info", "Public"])
         if let product = info.productName?.lowercased(), (kind == .emby && product.contains("jellyfin")) || (kind == .jellyfin && product.contains("emby")) { throw MediaServerError.wrongServerKind }
         let result: AuthenticationResponse = try await client.decode(path: ["Users", "AuthenticateByName"], method: "POST", body: ["Username": username, "Pw": password])
-        guard !result.accessToken.isEmpty, !result.user.id.isEmpty, let serverID = result.serverID ?? info.id, !serverID.isEmpty else { throw MediaServerError.invalidResponse }
+        // Some NAS builds omit ServerId or return the viewer as a top-level UserId.
+        // Keep the ordinary Emby/Jellyfin identity contract strict.
+        let userID = result.user?.id ?? (kind.isMediaBrowserPreset ? result.userID : nil)
+        guard !result.accessToken.isEmpty, !result.accessToken.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let userID, !userID.isEmpty, result.userID == nil || result.userID == userID else { throw MediaServerError.invalidResponse }
+        // NAS implementations may use the same small numeric IDs on unrelated
+        // machines. Keep pending progress separate per product and endpoint.
+        // UGREEN connections with a real server ID retain their legacy scope.
+        let serverID: String
+        if kind.usesStaticStream || (kind == .ugreen && result.serverID == nil) {
+            let hostScope = kind.rawValue + ":" + endpoint.baseURL.absoluteString
+            serverID = hostScope + "|" + (result.serverID ?? "")
+        } else {
+            guard let id = result.serverID ?? info.id, !id.isEmpty else { throw MediaServerError.invalidResponse }
+            serverID = id
+        }
         if let publicID = info.id, let authID = result.serverID, publicID != authID { throw MediaServerError.invalidResponse }
-        let connection = ServerConnection(kind: kind, name: info.serverName ?? kind.name, baseURL: endpoint.baseURL, serverID: serverID, userID: result.user.id, username: result.user.name ?? username, compatibilityMode: compatibilityMode, certificatePin: certificatePin)
+        let connection = ServerConnection(kind: kind, name: info.serverName ?? kind.name, baseURL: endpoint.baseURL, serverID: serverID, userID: userID, username: result.user?.name ?? username, compatibilityMode: compatibilityMode, certificatePin: certificatePin)
         return AuthenticatedServer(connection: connection, token: result.accessToken)
     }
 
     public func identity(for item: MediaItem) -> MediaIdentity { MediaIdentity(serverID: connection.serverID, userID: connection.userID, itemID: item.id) }
 
     public func libraries() async throws -> [MediaLibrary] {
+        if connection.kind == .plex { return try await plexLibraries() }
         let result: LibraryResult = try await decode(path: ["Users", connection.userID, "Views"])
-        return result.items.filter { $0.collectionType == nil || ["movies", "tvshows", "mixed", "homevideos", "boxsets"].contains($0.collectionType!.lowercased()) }
+        return result.items.filter { library in
+            let type = library.collectionType?.lowercased() ?? ""
+            return type.isEmpty || ["movies", "tvshows", "mixed", "homevideos", "boxsets"].contains(type)
+        }
     }
 
     public func items(libraryID: String, startIndex: Int = 0, search: String? = nil) async throws -> MediaPage {
         guard connection.libraryIDs.contains(libraryID) else { throw MediaServerError.invalidScope }
+        if connection.kind == .plex {
+            let offset = max(0, startIndex)
+            let page = try await plexSectionPage(libraryID: libraryID, offset: offset, search: search)
+            return MediaPage(items: page.items, totalRecordCount: page.totalRecordCount ?? offset + page.items.count, startIndex: offset)
+        }
+        if connection.kind == .fnos || connection.kind == .zspace {
+            let catalog = try await libraryCatalog(libraryID: libraryID)
+            let terms = LibrarySearchTerms(search ?? "")
+            let rows = catalog.items.filter { terms.matches($0.name) }
+            let offset = max(0, startIndex)
+            return MediaPage(items: Array(rows.dropFirst(offset).prefix(60)), totalRecordCount: rows.count, startIndex: offset)
+        }
         var query = ["ParentId": libraryID, "Recursive": "true", "IncludeItemTypes": "Movie,Series,Video", "Fields": "Overview,MediaSources,DateCreated,PrimaryImageAspectRatio", "EnableImages": "true", "EnableUserData": "true", "StartIndex": String(max(0, startIndex)), "Limit": "60", "SortBy": "DateCreated,SortName", "SortOrder": "Descending"]
         if connection.compatibilityMode { query["IncludeItemTypes"] = "Movie,Series" }
         else if let term = search?.trimmingCharacters(in: .whitespacesAndNewlines), !term.isEmpty { query["SearchTerm"] = term }
@@ -50,7 +92,8 @@ public struct MediaServerClient: Sendable {
     }
 
     public func item(id: String) async throws -> MediaItem {
-        try await decode(path: ["Users", connection.userID, "Items", id])
+        if connection.kind == .plex { return try await plexItem(id: id) }
+        return try await decode(path: ["Users", connection.userID, "Items", id])
     }
 
     public func setFavorite(item: MediaItem, isFavorite: Bool) async throws -> MediaItem {
@@ -65,11 +108,13 @@ public struct MediaServerClient: Sendable {
 
     private func mutateUserState(item original: MediaItem, action: MediaUserStateAction) async throws -> MediaItem {
         try Task.checkCancellation()
-        let endpoint = try url(path: ["Users", connection.userID, action.resource, original.id])
+        let plex = connection.kind == .plex
+        let endpoint = try plex ? plexPlayedURL(id: original.id, played: action.enabled)
+            : url(path: ["Users", connection.userID, action.resource, original.id])
         do {
             // A successful HTTP response is only an acknowledgement. Some servers
             // return UserData, others an empty body; always confirm with a fresh GET.
-            _ = try await request(url: endpoint, method: action.enabled ? "POST" : "DELETE", body: nil)
+            _ = try await request(url: endpoint, method: plex ? "PUT" : (action.enabled ? "POST" : "DELETE"), body: nil)
         } catch let error as MediaServerError {
             switch error {
             case .network, .invalidResponse: throw MediaUserStateError.outcomeUncertain
@@ -85,7 +130,7 @@ public struct MediaServerClient: Sendable {
             let refreshed = try await item(id: original.id)
             guard refreshed.id == original.id, refreshed.type == original.type,
                   refreshed.userData.playbackPositionKnown, refreshed.userData.playbackPositionTicks >= 0,
-                  refreshed.userData.playedKnown, refreshed.userData.isFavoriteKnown,
+                  refreshed.userData.playedKnown, (!connection.kind.supportsFavorites || refreshed.userData.isFavoriteKnown),
                   action.isConfirmed(by: refreshed.userData) else { throw MediaUserStateError.outcomeUncertain }
             return refreshed
         } catch {
@@ -99,26 +144,44 @@ public struct MediaServerClient: Sendable {
     public func libraryCatalog(libraryID: String, requestFavorites: Bool = false, maximumItems: Int = 100_000, onProgress: @escaping @Sendable (LibraryCatalogSnapshot) async -> Void = { _ in }) async throws -> LibraryCatalogSnapshot {
         guard connection.libraryIDs.contains(libraryID) else { throw MediaServerError.invalidScope }
         let maximumItems = min(100_000, max(0, maximumItems))
+        if requestFavorites && !connection.kind.supportsFavorites { throw MediaUserStateError.unsupportedAction }
+        if connection.kind == .fnos || connection.kind == .zspace {
+            return try await nasCatalog(libraryID: libraryID, maximumItems: maximumItems, onProgress: onProgress)
+        }
+        let types = connection.compatibilityMode ? "Movie,Series" : (requestFavorites ? "Movie,Series,Video,Episode" : "Movie,Series,Video")
+        return try await readCatalog(libraryID: libraryID, types: types, requestFavorites: requestFavorites,
+                                     maximumItems: maximumItems, onProgress: onProgress)
+    }
+
+    func readCatalog(libraryID: String, types: String, requestFavorites: Bool, maximumItems: Int,
+                     onProgress: @escaping @Sendable (LibraryCatalogSnapshot) async -> Void) async throws -> LibraryCatalogSnapshot {
         var items: [MediaItem] = []
         var seen: Set<String> = []
         var expectedTotal: Int?
-        let types: String
-        if connection.compatibilityMode { types = "Movie,Series" }
-        else { types = requestFavorites ? "Movie,Series,Video,Episode" : "Movie,Series,Video" }
         while true {
             try Task.checkCancellation()
             let offset = items.count
             var query = ["ParentId": libraryID, "Recursive": "true", "IncludeItemTypes": types, "Fields": "Overview,Genres,SortName,DateCreated,PrimaryImageAspectRatio", "EnableImages": "true", "EnableUserData": "true", "EnableTotalRecordCount": "true", "StartIndex": String(offset), "Limit": "60", "SortBy": "SortName", "SortOrder": "Ascending"]
             if requestFavorites { query["Filters"] = "IsFavorite" }
-            let page: SeriesPage = try await decode(path: ["Users", connection.userID, "Items"], query: query)
+            let page: SeriesPage
+            if connection.kind == .plex {
+                page = try await plexSectionPage(libraryID: libraryID, offset: offset)
+            } else {
+                page = try await decode(path: ["Users", connection.userID, "Items"], query: query)
+            }
             try Task.checkCancellation()
-            guard let total = page.totalRecordCount, total >= 0,
-                  page.startIndex == nil || page.startIndex == offset else { throw LibraryCatalogError.invalidPage }
-            guard total <= maximumItems else { throw LibraryCatalogError.tooLarge }
-            if let expectedTotal, expectedTotal != total { throw LibraryCatalogError.changedDuringLoading }
-            expectedTotal = total
-            guard page.items.count <= total - offset,
-                  !page.items.isEmpty || offset == total else { throw LibraryCatalogError.invalidPage }
+            guard page.startIndex == nil || page.startIndex == offset else { throw LibraryCatalogError.invalidPage }
+            if let total = page.totalRecordCount {
+                guard total >= 0 else { throw LibraryCatalogError.invalidPage }
+                guard total <= maximumItems else { throw LibraryCatalogError.tooLarge }
+                if let expectedTotal, expectedTotal != total { throw LibraryCatalogError.changedDuringLoading }
+                expectedTotal = total
+            } else if connection.kind == .zspace {
+                if expectedTotal == nil, page.items.count < 60 { expectedTotal = offset + page.items.count }
+            } else if connection.kind != .plex { throw LibraryCatalogError.invalidPage }
+            guard page.items.count <= maximumItems - offset else { throw LibraryCatalogError.tooLarge }
+            guard expectedTotal.map({ page.items.count <= $0 - offset }) ?? true,
+                  !page.items.isEmpty || offset == expectedTotal else { throw LibraryCatalogError.invalidPage }
             // Validate the entire page before publishing or accepting any of its rows.
             var pageIDs: Set<String> = []
             for item in page.items {
@@ -126,7 +189,7 @@ public struct MediaServerClient: Sendable {
             }
             seen.formUnion(pageIDs)
             items.append(contentsOf: page.items)
-            let snapshot = LibraryCatalogSnapshot(items: items, total: total, isComplete: items.count == total)
+            let snapshot = LibraryCatalogSnapshot(items: items, total: expectedTotal ?? 0, isComplete: items.count == expectedTotal)
             await onProgress(snapshot)
             try Task.checkCancellation()
             if snapshot.isComplete { return snapshot }
@@ -146,6 +209,9 @@ public struct MediaServerClient: Sendable {
     /// Return a complete list or fail. A truncated queue must never select a false next episode.
     private func seriesChildren(seriesID: String, seasonID: String?, kind: String, paginated: Bool) async throws -> [MediaItem] {
         guard Self.validPlaybackIdentifier(seriesID), seasonID.map(Self.validPlaybackIdentifier) ?? true else { throw MediaServerError.invalidResponse }
+        if connection.kind == .plex {
+            return try await plexChildren(seriesID: seriesID, seasonID: seasonID, seasons: kind == "Seasons")
+        }
         var query = ["UserId": connection.userID, "Fields": "Overview,MediaSources,MediaStreams,ParentId,PrimaryImageAspectRatio", "EnableImages": "true", "EnableUserData": "true"]
         if let seasonID { query["SeasonId"] = seasonID }
         if !connection.compatibilityMode { query["IsMissing"] = "false" }
@@ -157,7 +223,12 @@ public struct MediaServerClient: Sendable {
         for _ in 0..<100 {
             try Task.checkCancellation()
             if paginated { query["StartIndex"] = String(offset); query["Limit"] = "100" }
-            let page: SeriesPage = try await decode(path: ["Shows", seriesID, kind], query: query)
+            let page: SeriesPage
+            do {
+                page = try await decode(path: ["Shows", seriesID, kind], query: query)
+            } catch let error as MediaServerError where offset == 0 && connection.kind.usesStaticStream && error.isMissingMediaBrowserRoute {
+                return try await nasChildren(seriesID: seriesID, seasonID: seasonID, seasons: kind == "Seasons")
+            }
             guard page.startIndex == nil || page.startIndex == offset,
                   page.items.count <= maximumItems - offset else { throw MediaServerError.invalidResponse }
             if let total = page.totalRecordCount {
@@ -166,8 +237,9 @@ public struct MediaServerClient: Sendable {
                 expectedTotal = total
             }
             for item in page.items {
-                guard Self.validPlaybackIdentifier(item.id), seen.insert(item.id).inserted,
-                      item.seriesID == nil || item.seriesID == seriesID else { throw MediaServerError.invalidResponse }
+                guard Self.validPlaybackIdentifier(item.id), seen.insert(item.id).inserted else { throw MediaServerError.invalidResponse }
+                if connection.kind.usesStaticStream && item.type != (kind == "Seasons" ? "Season" : "Episode") { continue }
+                guard item.seriesID == nil || item.seriesID == seriesID else { throw MediaServerError.invalidResponse }
                 if kind == "Seasons", let parent = item.parentID, parent != seriesID { throw MediaServerError.invalidResponse }
                 if let seasonID, item.type == "Episode" {
                     guard item.seasonID == nil || item.seasonID == seasonID,
@@ -181,6 +253,7 @@ public struct MediaServerClient: Sendable {
                 return result
             }
             if let expectedTotal, offset == expectedTotal { return result }
+            if expectedTotal == nil, connection.kind == .zspace, page.items.count < 100 { return result }
             if page.items.isEmpty {
                 guard expectedTotal == nil else { throw MediaServerError.invalidResponse }
                 return result
@@ -196,12 +269,17 @@ public struct MediaServerClient: Sendable {
     public func resumeItems(libraryIDs: [String]) async throws -> [MediaItem] {
         guard libraryIDs.allSatisfy(connection.libraryIDs.contains) else { throw MediaServerError.invalidScope }
         // This subset does not promise ParentId filtering on Resume; never leak other libraries.
-        if connection.compatibilityMode { return [] }
+        if connection.usesCatalogResume { return [] }
         var result: [MediaItem] = []
         var seen: Set<String> = []
         var libraries: Set<String> = []
         for libraryID in libraryIDs where libraries.insert(libraryID).inserted {
             try Task.checkCancellation()
+            if connection.kind == .plex {
+                let rows = try await plexResume(libraryID: libraryID, limit: 20)
+                for item in rows where seen.insert(item.id).inserted { result.append(item) }
+                continue
+            }
             let page: MediaPage = try await decode(path: ["Users", connection.userID, "Items", "Resume"], query: ["ParentId": libraryID, "Limit": "20", "MediaTypes": "Video", "Fields": "Overview,MediaSources,PrimaryImageAspectRatio", "EnableImages": "true", "EnableUserData": "true"])
             for item in page.items where seen.insert(item.id).inserted { result.append(item) }
         }
@@ -214,13 +292,21 @@ public struct MediaServerClient: Sendable {
     public func completeResumeItems(libraryIDs: [String], maximumItems: Int = 100_000,
                                     onProgress: @escaping @Sendable ([MediaItem]) async -> Void = { _ in }) async throws -> [MediaItem] {
         guard libraryIDs.allSatisfy(connection.libraryIDs.contains) else { throw MediaServerError.invalidScope }
-        if connection.compatibilityMode { return [] }
+        if connection.usesCatalogResume { return [] }
         let maximumItems = min(100_000, max(0, maximumItems))
         var uniqueLibraries: Set<String> = []
         var result: [MediaItem] = []
         var seenAcrossLibraries: Set<String> = []
         var acceptedCount = 0
         for libraryID in libraryIDs where uniqueLibraries.insert(libraryID).inserted {
+            if connection.kind == .plex {
+                let rows = try await plexResume(libraryID: libraryID, maximumItems: maximumItems - acceptedCount)
+                acceptedCount += rows.count
+                for item in rows where seenAcrossLibraries.insert(item.id).inserted { result.append(item) }
+                await onProgress(result)
+                try Task.checkCancellation()
+                continue
+            }
             var offset = 0
             var expectedTotal: Int?
             var seenInLibrary: Set<String> = []
@@ -262,6 +348,7 @@ public struct MediaServerClient: Sendable {
 
     public func imageURL(source: MediaArtworkSource, width: Int = 600, role: MediaArtworkRole = .poster) -> URL? {
         guard source.isValid else { return nil }
+        if connection.kind == .plex { return try? plexImageURL(source: source) }
         var path = ["Items", source.itemID, "Images", source.type.rawValue]
         // Compatible NAS interfaces expose the first backdrop at the unindexed
         // endpoint; /Backdrop/0 is not necessarily implemented by that subset.
@@ -295,6 +382,13 @@ public struct MediaServerClient: Sendable {
         if local && mode != .automatic { throw MediaServerError.unsupportedLocalMedia }
         guard Self.validPlaybackIdentifier(item.id), mediaSourceID.map(Self.validPlaybackIdentifier) ?? true else { throw MediaServerError.invalidResponse }
         if connection.compatibilityMode && mode == .compatible { throw MediaServerError.unsupportedCompatibilityMedia }
+        if connection.directPlayOnly && mode != .automatic { throw MediaServerError.directPlayUnavailable }
+        if connection.kind == .plex {
+            return try await plexPlaybackPlan(item: item, mediaSourceID: mediaSourceID, startTicks: startTicks, local: local)
+        }
+        if connection.kind.usesStaticStream {
+            return try await nasPlaybackPlan(item: item, mediaSourceID: mediaSourceID, startTicks: startTicks, local: local)
+        }
         var query = ["UserId": connection.userID, "StartTimeTicks": "0", "IsPlayback": "true", "AutoOpenLiveStream": "false", "MaxStreamingBitrate": "8000000", "MaxAudioChannels": "2", "AllowVideoStreamCopy": "false", "AllowAudioStreamCopy": "false", "EnableDirectPlay": mode == .automatic ? "true" : "false", "EnableDirectStream": "false", "EnableTranscoding": local || connection.compatibilityMode ? "false" : "true"]
         if local {
             query["MaxStreamingBitrate"] = "200000000"
@@ -328,7 +422,7 @@ public struct MediaServerClient: Sendable {
     private static let subtitleExtensions = ["srt": "srt", "subrip": "srt", "ass": "ass", "ssa": "ssa", "webvtt": "vtt", "vtt": "vtt"]
     private static let maximumSubtitleBytes = 10 * 1024 * 1024
 
-    private func externalSubtitles(itemID: String, source: MediaSource) -> [ServerSubtitle] {
+    func externalSubtitles(itemID: String, source: MediaSource) -> [ServerSubtitle] {
         var indexes: Set<Int> = []
         return (source.mediaStreams ?? []).compactMap { stream in
             // Some compatible servers label PGS as text. Only known text codecs qualify.
@@ -336,7 +430,10 @@ public struct MediaServerClient: Sendable {
                   let fileExtension = Self.subtitleExtensions[stream.codec?.lowercased() ?? ""],
                   let index = stream.index, (0...Int(Int32.max)).contains(index), indexes.insert(index).inserted else { return nil }
             let target: URL
-            if let delivery = stream.deliveryURL {
+            if connection.kind == .plex {
+                guard let key = stream.deliveryURL, let resolved = try? plexSubtitleURL(key: key) else { return nil }
+                target = resolved
+            } else if let delivery = stream.deliveryURL {
                 guard let resolved = try? subtitleDeliveryURL(delivery) else { return nil }
                 target = resolved
             } else {
@@ -373,8 +470,7 @@ public struct MediaServerClient: Sendable {
         guard Self.subtitleExtensions.values.contains(subtitle.fileExtension),
               [subtitle.requestURL.user, subtitle.requestURL.password].allSatisfy({ $0 == nil }), subtitle.requestURL.fragment == nil,
               ServerEndpoint.sameOrigin(connection.baseURL, subtitle.requestURL) else { throw MediaServerError.externalStream }
-        if let pin = connection.certificatePin, (try? CertificatePin.origin(for: subtitle.requestURL)) != pin.origin { throw MediaServerError.certificate(.originMismatch) }
-        var request = authorizedRequest(url: subtitle.requestURL, method: "GET")
+        var request = try authorizedRequest(url: subtitle.requestURL, method: "GET")
         request.setValue("text/plain, text/vtt, application/x-subrip, text/x-ass, text/x-ssa", forHTTPHeaderField: "Accept")
         let delegate = CertificateSessionDelegate(pin: connection.certificatePin)
         do {
@@ -414,6 +510,7 @@ public struct MediaServerClient: Sendable {
     }
 
     func report(_ event: PlaybackEvent, plan: PlaybackPlan) async throws {
+        if connection.kind == .plex { return try await reportPlex(event, plan: plan) }
         var body: [String: Any] = ["ItemId": plan.itemID, "MediaSourceId": plan.mediaSourceID, "PlaySessionId": plan.playSessionID, "PositionTicks": max(0, event.positionTicks), "PlayMethod": plan.method.rawValue]
         if let duration = plan.runtimeTicks, duration > 0 { body["RunTimeTicks"] = duration }
         if event.kind != .stopped { body["IsPaused"] = event.isPaused; body["CanSeek"] = true }
@@ -426,7 +523,7 @@ public struct MediaServerClient: Sendable {
         _ = try await request(url: url(path: path), method: "POST", body: body)
     }
 
-    private static func canPlayDirectly(_ source: MediaSource) -> Bool {
+    static func canPlayDirectly(_ source: MediaSource) -> Bool {
         guard source.supportsDirectPlay == true, let container = source.container?.lowercased(), ["mp4", "m4v", "mov"].contains(container), let streams = source.mediaStreams else { return false }
         let video = streams.filter { $0.type?.lowercased() == "video" }
         let audio = streams.filter { $0.type?.lowercased() == "audio" }
@@ -448,11 +545,11 @@ public struct MediaServerClient: Sendable {
     private static let localContainers = ["mkv": "mkv", "matroska": "mkv", "mp4": "mp4", "m4v": "m4v", "mov": "mov", "avi": "avi", "webm": "webm", "ts": "ts", "mpegts": "ts", "m2ts": "m2ts", "mts": "mts", "mpeg": "mpeg", "mpg": "mpg", "vob": "vob", "flv": "flv", "wmv": "wmv", "asf": "asf", "ogv": "ogv"]
     private static let localVideoCodecs: Set<String> = ["h264", "hevc", "h265", "vp8", "vp9", "av1", "mpeg4", "mpeg2video", "mpeg1video", "vc1", "wmv3", "theora", "mjpeg"]
     private static let localAudioCodecs: Set<String> = ["aac", "ac3", "eac3", "dts", "dca", "truehd", "mlp", "flac", "alac", "mp3", "mp2", "opus", "vorbis", "wmav1", "wmav2", "wmapro", "pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_s32be", "pcm_f32le", "pcm_f32be", "pcm_f64le", "pcm_f64be", "pcm_u8", "pcm_bluray", "pcm_dvd"]
-    private static func localContainerExtension(_ container: String?) -> String? {
+    static func localContainerExtension(_ container: String?) -> String? {
         container.flatMap { localContainers[$0.lowercased()] }
     }
 
-    private static func canPlayLocally(_ source: MediaSource) -> Bool {
+    static func canPlayLocally(_ source: MediaSource) -> Bool {
         guard source.supportsDirectPlay == true, localContainerExtension(source.container) != nil, let streams = source.mediaStreams else { return false }
         let video = streams.filter { $0.type?.lowercased() == "video" }
         let audio = streams.filter { $0.type?.lowercased() == "audio" }
@@ -460,7 +557,7 @@ public struct MediaServerClient: Sendable {
             && audio.allSatisfy { localAudioCodecs.contains($0.codec?.lowercased() ?? "") }
     }
 
-    private static func validateOriginalPath(_ value: String) throws {
+    static func validateOriginalPath(_ value: String) throws {
         guard !value.isEmpty, !value.contains("\\"), !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
               let components = URLComponents(string: value), !components.path.isEmpty,
               !["m3u", "m3u8", "mpd", "pls", "ffconcat", "sdp", "strm"].contains((components.path as NSString).pathExtension.lowercased()) else { throw MediaServerError.unsupportedLocalMedia }
@@ -499,7 +596,7 @@ public struct MediaServerClient: Sendable {
         return result
     }
 
-    private func url(path: [String], query: [String: String] = [:]) throws -> URL {
+    func url(path: [String], query: [String: String] = [:]) throws -> URL {
         var result = connection.baseURL
         for component in path {
             guard !component.isEmpty, component != ".", component != "..", !component.contains("/"), !component.contains("\\") else { throw MediaServerError.invalidResponse }
@@ -511,31 +608,57 @@ public struct MediaServerClient: Sendable {
         return finalURL
     }
 
-    private func decode<Value: Decodable>(path: [String], method: String = "GET", query: [String: String] = [:], body: [String: Any]? = nil) async throws -> Value {
+    func decode<Value: Decodable>(path: [String], method: String = "GET", query: [String: String] = [:], body: [String: Any]? = nil) async throws -> Value {
         let data = try await request(url: url(path: path, query: query), method: method, body: body)
         do { return try JSONDecoder().decode(Value.self, from: data) }
         catch { throw MediaServerError.invalidResponse }
     }
 
-    private func authorizedRequest(url: URL, method: String) -> URLRequest {
+    private func authorizedRequest(url: URL, method: String) throws -> URLRequest {
+        guard ServerEndpoint.sameOrigin(connection.baseURL, url) else { throw MediaServerError.externalStream }
+        guard connection.kind.acceptsEndpoint(connection.baseURL),
+              connection.kind != .kinoflow || connection.certificatePin == nil else { throw MediaServerError.invalidAddress }
+        if let pin = connection.certificatePin, (try? CertificatePin.origin(for: url)) != pin.origin {
+            throw MediaServerError.certificate(.originMismatch)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let safeID = deviceID.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        if connection.kind == .plex {
+            request.setValue("Seat", forHTTPHeaderField: "X-Plex-Product")
+            request.setValue(SeatVersion.current, forHTTPHeaderField: "X-Plex-Version")
+            request.setValue("macOS", forHTTPHeaderField: "X-Plex-Platform")
+            request.setValue(safeID, forHTTPHeaderField: "X-Plex-Client-Identifier")
+            if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "X-Plex-Token") }
+            return request
+        }
         let identification = "MediaBrowser Client=\"Seat\", Device=\"macOS\", DeviceId=\"\(safeID)\", Version=\"\(SeatVersion.current)\""
         request.setValue(identification, forHTTPHeaderField: "X-Emby-Authorization")
         if !connection.compatibilityMode {
             let escapedToken = token.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-            request.setValue(identification + (token.isEmpty ? "" : ", Token=\"\(escapedToken)\""), forHTTPHeaderField: "Authorization")
+            let authorization = identification + (token.isEmpty ? "" : ", Token=\"\(escapedToken)\"")
+            request.setValue(authorization, forHTTPHeaderField: "Authorization")
+            if connection.kind == .fnos { request.setValue(authorization, forHTTPHeaderField: "X-Emby-Authorization") }
         }
         if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "X-Emby-Token") }
         return request
     }
 
-    private func request(url: URL, method: String, body: [String: Any]?) async throws -> Data {
-        guard ServerEndpoint.sameOrigin(connection.baseURL, url) else { throw MediaServerError.externalStream }
-        if let pin = connection.certificatePin, (try? CertificatePin.origin(for: url)) != pin.origin { throw MediaServerError.certificate(.originMismatch) }
-        var request = authorizedRequest(url: url, method: method)
+    /// Only the relay may see server credentials. The media engine receives an opaque loopback URL.
+    public func playbackRelay(for plan: PlaybackPlan) throws -> PinnedPlaybackRelay {
+        let needsHeaders = connection.kind == .plex || connection.kind.usesStaticStream
+        let headers = needsHeaders ? try authorizedRequest(url: plan.url, method: "GET").allHTTPHeaderFields ?? [:] : [:]
+        return PinnedPlaybackRelay(sourceURL: plan.url, serverURL: connection.baseURL, certificatePin: connection.certificatePin,
+                                   headers: headers, allowsKinoFlowRedirect: connection.kind == .kinoflow && !plan.isTranscoding)
+    }
+
+    func request(url: URL, method: String, body: [String: Any]?) async throws -> Data {
+        try await responseData(url: url, method: method, body: body).0
+    }
+
+    func responseData(url: URL, method: String, body: [String: Any]?) async throws -> (Data, HTTPURLResponse) {
+        var request = try authorizedRequest(url: url, method: method)
         if let body { request.setValue("application/json", forHTTPHeaderField: "Content-Type"); request.httpBody = try JSONSerialization.data(withJSONObject: body) }
         let data: Data
         let response: URLResponse
@@ -556,7 +679,12 @@ public struct MediaServerClient: Sendable {
         }
         guard let response = response as? HTTPURLResponse, let responseURL = response.url, ServerEndpoint.sameOrigin(connection.baseURL, responseURL) else { throw MediaServerError.invalidResponse }
         guard (200..<300).contains(response.statusCode) else { throw MediaServerError.httpStatus(response.statusCode) }
-        return data
+        // A missing NAS endpoint may serve the login page with HTTP 200.
+        // It cannot acknowledge a write or provide metadata for playback.
+        if (connection.kind.isMediaBrowserPreset || connection.kind == .plex), Self.isHTML(data) {
+            throw MediaServerError.webPage
+        }
+        return (data, response)
     }
 }
 
@@ -566,17 +694,17 @@ private struct PublicServerInfo: Decodable {
 }
 private struct AuthenticationResponse: Decodable {
     struct User: Decodable { var id: String; var name: String?; enum CodingKeys: String, CodingKey { case id = "Id", name = "Name" } }
-    var user: User; var accessToken: String; var serverID: String?
-    enum CodingKeys: String, CodingKey { case user = "User", accessToken = "AccessToken", serverID = "ServerId" }
+    var user: User?; var userID: String?; var accessToken: String; var serverID: String?
+    enum CodingKeys: String, CodingKey { case user = "User", userID = "UserId", accessToken = "AccessToken", serverID = "ServerId" }
 }
 private struct LibraryResult: Decodable { var items: [MediaLibrary]; enum CodingKeys: String, CodingKey { case items = "Items" } }
-private struct SeriesPage: Decodable {
+struct SeriesPage: Decodable {
     var items: [MediaItem]
     var totalRecordCount: Int?
     var startIndex: Int?
     enum CodingKeys: String, CodingKey { case items = "Items", totalRecordCount = "TotalRecordCount", startIndex = "StartIndex" }
 }
-private struct PlaybackInfo: Decodable {
+struct PlaybackInfo: Decodable {
     var mediaSources: [MediaSource]; var playSessionID: String?; var errorCode: String?
     enum CodingKeys: String, CodingKey { case mediaSources = "MediaSources", playSessionID = "PlaySessionId", errorCode = "ErrorCode" }
 }

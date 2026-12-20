@@ -25,12 +25,42 @@ final class ServerLoginViewTests: XCTestCase {
         XCTAssertTrue(placeholders.contains("例如 /emby 或 /jellyfin"))
         XCTAssertTrue(placeholders.contains("443"))
         XCTAssertTrue(placeholders.contains("服务器账户"))
-        let source = try XCTUnwrap(nativeViews(in: host.controller.view).compactMap { $0 as? NSSegmentedControl }.first)
-        XCTAssertEqual((0..<source.segmentCount).compactMap(source.label(forSegment:)), ["Emby", "Jellyfin", "Emby 兼容"])
-        XCTAssertEqual(source.selectedSegment, 0)
+        let source = try XCTUnwrap(nativeViews(in: host.controller.view).compactMap { $0 as? NSPopUpButton }.first)
+        XCTAssertEqual(source.itemTitles, ["Emby", "Jellyfin", "Plex", "飞牛私有云", "极空间影视", "绿联云", "KinoFlow", "Emby 兼容"])
+        XCTAssertEqual(source.titleOfSelectedItem, "Emby")
         XCTAssertEqual(nativeViews(in: host.controller.view).compactMap { $0 as? NSSwitch }.first?.state, .on)
         assertFits(host)
         try savePreviewIfRequested(host.controller.view, name: "server-login-new")
+    }
+
+    func testNativeMenuActuallyUpdatesAllProfilesAndKeepsInputsInTheSheet() async throws {
+        let state = makeState()
+        let host = makeHost(existing: nil, state: state)
+        defer { close(host) }
+        try await settle(host.controller.view)
+        for source in ServerLoginSource.allCases {
+            let button = try XCTUnwrap(nativeViews(in: host.controller.view).compactMap { $0 as? NSPopUpButton }.first)
+            button.selectItem(withTitle: source.name)
+            XCTAssertTrue(button.sendAction(button.action, to: button.target))
+            try await settle(host.controller.view)
+            XCTAssertEqual(state.source, source)
+            XCTAssertEqual(button.titleOfSelectedItem, source.name)
+            let fields = textFields(in: host.controller.view)
+            XCTAssertEqual(fields.count, source == .plex ? 1 : 6, source.name)
+            XCTAssertEqual(fields.filter { $0 is NSSecureTextField }.count, source == .plex ? 0 : 1, source.name)
+            assertFits(host)
+            try savePreviewIfRequested(host.controller.view, name: "server-login-" + source.rawValue)
+            if source == .plex {
+                state.plexManual = true
+                try await settle(host.controller.view)
+                let fields = textFields(in: host.controller.view)
+                XCTAssertEqual(fields.count, 5)
+                XCTAssertTrue(fields.contains { $0.stringValue == "32400" })
+                XCTAssertEqual(fields.filter { $0 is NSSecureTextField }.count, 1)
+                assertFits(host)
+                try savePreviewIfRequested(host.controller.view, name: "server-login-plex-manual")
+            }
+        }
     }
 
     func testExistingConnectionRendersSplitAddressAndNameWithoutRestoringPassword() async throws {
@@ -43,7 +73,7 @@ final class ServerLoginViewTests: XCTestCase {
         XCTAssertEqual(Set(fields.map(\.stringValue)), [connection.name, "media.example.invalid", "9443", "/jellyfin", connection.username, ""])
         XCTAssertEqual(fields.compactMap { $0 as? NSSecureTextField }.first?.stringValue, "")
         XCTAssertEqual(nativeViews(in: host.controller.view).compactMap { $0 as? NSSwitch }.first?.state, .on)
-        XCTAssertEqual(nativeViews(in: host.controller.view).compactMap { $0 as? NSSegmentedControl }.first?.selectedSegment, 1)
+        XCTAssertEqual(nativeViews(in: host.controller.view).compactMap { $0 as? NSPopUpButton }.first?.titleOfSelectedItem, "Jellyfin")
         assertFits(host)
         try savePreviewIfRequested(host.controller.view, name: "server-login-existing")
     }
@@ -128,7 +158,7 @@ final class ServerLoginViewTests: XCTestCase {
         try await settle(host.controller.view)
         XCTAssertTrue(textFields(in: host.controller.view).isEmpty,
                       "The rendered login form must be removed after authentication")
-        XCTAssertTrue(nativeViews(in: host.controller.view).compactMap { $0 as? NSSegmentedControl }.isEmpty)
+        XCTAssertTrue(nativeViews(in: host.controller.view).compactMap { $0 as? NSPopUpButton }.isEmpty)
         let scroll = try XCTUnwrap(scrollViews(in: host.controller.view).first)
         let document = try XCTUnwrap(scroll.documentView)
         XCTAssertGreaterThan(document.frame.height, scroll.contentView.bounds.height * 2)

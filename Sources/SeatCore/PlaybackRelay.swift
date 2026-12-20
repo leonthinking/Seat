@@ -23,20 +23,34 @@ public actor PinnedPlaybackRelay {
     private let sourceURL: URL
     private let serverURL: URL
     private let certificatePin: CertificatePin?
+    private let headers: [String: String]
+    private let allowsKinoFlowRedirect: Bool
+    private let upstreamConfiguration: @Sendable () -> URLSessionConfiguration
     private var server: PlaybackRelayServer?
     private var localURL: URL?
 
     public init(sourceURL: URL, serverURL: URL, certificatePin: CertificatePin? = nil) {
+        self.init(sourceURL: sourceURL, serverURL: serverURL, certificatePin: certificatePin,
+                  headers: [:], allowsKinoFlowRedirect: false)
+    }
+
+    init(sourceURL: URL, serverURL: URL, certificatePin: CertificatePin?, headers: [String: String], allowsKinoFlowRedirect: Bool,
+         upstreamConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }) {
         self.sourceURL = sourceURL
         self.serverURL = serverURL
         self.certificatePin = certificatePin
+        self.headers = headers
+        self.allowsKinoFlowRedirect = allowsKinoFlowRedirect
+        self.upstreamConfiguration = upstreamConfiguration
     }
 
     public func start() async throws -> URL {
         if let localURL { return localURL }
         guard server == nil else { throw PlaybackRelayError.failedToStart }
         guard PlaybackRelayURL.isSameOrigin(sourceURL, serverURL) else { throw PlaybackRelayError.invalidSource }
-        let candidate = try PlaybackRelayServer(sourceURL: sourceURL, serverURL: serverURL, pin: certificatePin)
+        let candidate = try PlaybackRelayServer(sourceURL: sourceURL, serverURL: serverURL, pin: certificatePin,
+                                                headers: headers, allowsKinoFlowRedirect: allowsKinoFlowRedirect,
+                                                upstreamConfiguration: upstreamConfiguration)
         server = candidate
         do {
             let url = try await candidate.start()
@@ -127,6 +141,25 @@ struct PlaybackRelayRequest {
         return Self(method: String(parts[0]), path: String(parts[1]), range: fields["range"])
     }
 
+    /// Only the explicitly selected original can receive client credentials. In
+    /// particular a signed CDN URL starts with an empty header set, even for HEAD.
+    func upstream(url: URL, sourceURL: URL, headers: [String: String], asManifest: Bool) -> URLRequest {
+        var upstream = URLRequest(url: url)
+        upstream.httpMethod = asManifest ? "GET" : method
+        upstream.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if !asManifest, let range { upstream.setValue(range, forHTTPHeaderField: "Range") }
+        if url == sourceURL {
+            for (name, value) in headers {
+                let key = name.lowercased()
+                guard key.hasPrefix("x-plex-") || key.hasPrefix("x-emby-") || key == "authorization",
+                      key.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
+                      !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { continue }
+                upstream.setValue(value, forHTTPHeaderField: name)
+            }
+        }
+        return upstream
+    }
+
     static func validRange(_ value: String) -> Bool {
         guard value.hasPrefix("bytes=") else { return false }
         let bounds = value.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
@@ -180,6 +213,9 @@ private final class PlaybackRelayServer: @unchecked Sendable {
     let sourceURL: URL
     let serverURL: URL
     let policy: CertificateTrustPolicy
+    let headers: [String: String]
+    let allowsKinoFlowRedirect: Bool
+    let upstreamConfiguration: @Sendable () -> URLSessionConfiguration
     private let capability: String
     private var listener: NWListener?
     private var startContinuation: CheckedContinuation<URL, Error>?
@@ -190,7 +226,8 @@ private final class PlaybackRelayServer: @unchecked Sendable {
     private var port: UInt16?
     private var stopped = false
 
-    init(sourceURL: URL, serverURL: URL, pin: CertificatePin?) throws {
+    init(sourceURL: URL, serverURL: URL, pin: CertificatePin?, headers: [String: String], allowsKinoFlowRedirect: Bool,
+         upstreamConfiguration: @escaping @Sendable () -> URLSessionConfiguration) throws {
         guard (try? ServerEndpoint(address: serverURL.absoluteString, allowInsecureHTTP: pin == nil)) != nil,
               PlaybackRelayURL.isSameOrigin(sourceURL, serverURL) else { throw PlaybackRelayError.invalidSource }
         if let pin {
@@ -200,6 +237,9 @@ private final class PlaybackRelayServer: @unchecked Sendable {
         self.sourceURL = sourceURL
         self.serverURL = serverURL
         self.policy = CertificateTrustPolicy(pin: pin)
+        self.upstreamConfiguration = upstreamConfiguration
+        self.headers = headers
+        self.allowsKinoFlowRedirect = allowsKinoFlowRedirect && pin == nil && KinoFlowRedirect.acceptsServer(serverURL)
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { throw PlaybackRelayError.failedToStart }
         capability = bytes.map { String(format: "%02x", $0) }.joined()
@@ -207,7 +247,7 @@ private final class PlaybackRelayServer: @unchecked Sendable {
 
     func start() async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            queue.async { [self] in
                 guard !self.stopped else { continuation.resume(throwing: PlaybackRelayError.stopped); return }
                 self.startContinuation = continuation
                 do {
@@ -299,19 +339,15 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
     private var header = Data()
     private var request: PlaybackRelayRequest?
     private var upstreamURL: URL?
+    private var isCloudDownload = false
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var timeout: DispatchWorkItem?
     private var closed = false
     private var failing = false
     private var responseStarted = false
-    private var upstreamComplete = false
-    private var sending = false
     private var isManifest = false
     private var manifest = Data()
-    private var chunks: [Data] = []
-    private var bufferedBytes = 0
-    private var suspended = false
     private var receivedBytes: Int64 = 0
     private var expectedBytes: Int64?
 
@@ -364,7 +400,7 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         guard let server, let request else { close(); return }
         upstreamURL = url
         isManifest = asManifest || url.pathExtension.lowercased() == "m3u8"
-        let configuration = URLSessionConfiguration.ephemeral
+        let configuration = server.upstreamConfiguration()
         configuration.urlCache = nil
         configuration.urlCredentialStorage = nil
         configuration.httpCookieStorage = nil
@@ -377,18 +413,22 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         delegateQueue.underlyingQueue = server.queue
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
         self.session = session
-        var upstream = URLRequest(url: url)
-        upstream.httpMethod = isManifest ? "GET" : request.method
-        upstream.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        if !isManifest, let range = request.range { upstream.setValue(range, forHTTPHeaderField: "Range") }
+        let upstream = request.upstream(url: url, sourceURL: server.sourceURL, headers: server.headers, asManifest: isManifest)
         let task = session.dataTask(with: upstream)
         self.task = task
         task.resume()
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        guard let server, !closed else { completionHandler(.cancelAuthenticationChallenge, nil); return }
-        _ = server.policy.evaluate(challenge: challenge, completionHandler: completionHandler)
+        guard let server, self.session === session, !closed else { completionHandler(.cancelAuthenticationChallenge, nil); return }
+        if isCloudDownload {
+            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+                completionHandler(.cancelAuthenticationChallenge, nil); return
+            }
+            CertificateTrustPolicy(pin: nil).evaluate(challenge: challenge, completionHandler: completionHandler)
+        } else {
+            server.policy.evaluate(challenge: challenge, completionHandler: completionHandler)
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -402,15 +442,31 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard self.task === dataTask else { completionHandler(.cancel); return }
         guard !closed, !failing, let response = response as? HTTPURLResponse, let request,
-              let url = response.url, let server, PlaybackRelayURL.isSameOrigin(url, server.serverURL) else {
+              let url = response.url, let server,
+              isCloudDownload ? url == upstreamURL : PlaybackRelayURL.isSameOrigin(url, server.serverURL) else {
             completionHandler(.cancel); fail(status: 502); return
         }
         resetTimeout()
         let status = response.statusCode
+        // URLSession automatic redirects stay disabled, including on the new
+        // session. Only an original KinoFlow request can start a single CDN hop.
+        if server.allowsKinoFlowRedirect, !isCloudDownload, !isManifest,
+           let target = KinoFlowRedirect.target(response: response, sourceURL: server.sourceURL, headers: server.headers) {
+            self.task = nil
+            self.session = nil
+            completionHandler(.cancel)
+            session.invalidateAndCancel()
+            isCloudDownload = true
+            fetch(target)
+            return
+        }
         guard [200, 206, 416].contains(status) else {
             completionHandler(.cancel)
             fail(status: [401, 403, 404].contains(status) ? status : 502)
             return
+        }
+        if isCloudDownload, status != 416, !KinoFlowRedirect.acceptsMediaType(response.mimeType) {
+            completionHandler(.cancel); fail(status: 502); return
         }
         if response.mimeType?.lowercased().contains("mpegurl") == true { isManifest = true }
         if isManifest {
@@ -463,18 +519,26 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
             guard manifest.count + data.count <= PlaybackRelayManifest.maximumBytes else { fail(status: 502); return }
             manifest.append(data)
         } else {
-            guard request?.method != "HEAD", bufferedBytes + data.count <= 1_024 * 1_024 else { close(); return }
-            if !suspended { dataTask.suspend(); suspended = true }
-            chunks.append(data)
-            bufferedBytes += data.count
-            drain()
+            guard request?.method != "HEAD" else { close(); return }
+            // URLSession can batch several MiB into one callback and queue others
+            // before suspend() takes effect. Pause both the download and this
+            // session's serial callback queue until the player accepts this batch.
+            // The NWConnection and timeout run on server.queue independently.
+            session.delegateQueue.isSuspended = true
+            dataTask.suspend()
+            connection.send(content: data, completion: .contentProcessed { [weak self] error in
+                guard let self, !self.closed else { return }
+                guard error == nil else { self.close(); return }
+                self.resetTimeout()
+                dataTask.resume()
+                session.delegateQueue.isSuspended = false
+            })
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard self.task === task, !closed, !failing else { return }
         guard error == nil, expectedBytes == nil || expectedBytes == receivedBytes else { fail(status: 502); return }
-        upstreamComplete = true
         self.task = nil
         self.session?.finishTasksAndInvalidate()
         self.session = nil
@@ -487,30 +551,11 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
                 sendHeaders(status: 200, fields: ["Content-Type": "application/vnd.apple.mpegurl", "Content-Length": String(rewritten.count)]) { [weak self] success in
                     guard let self else { return }
                     guard success else { self.close(); return }
-                    if self.request?.method != "HEAD" { self.chunks = [rewritten]; self.bufferedBytes = rewritten.count }
-                    self.drain()
+                    guard self.request?.method != "HEAD" else { self.close(); return }
+                    self.connection.send(content: rewritten, completion: .contentProcessed { [weak self] _ in self?.close() })
                 }
             } catch { fail(status: 502) }
-        } else { drain() }
-    }
-
-    private func drain() {
-        guard !closed, !sending else { return }
-        if chunks.isEmpty {
-            if upstreamComplete { close() }
-            else if suspended { suspended = false; task?.resume() }
-            return
-        }
-        sending = true
-        let data = chunks.removeFirst()
-        connection.send(content: data, completion: .contentProcessed { [weak self] error in
-            guard let self, !self.closed else { return }
-            self.sending = false
-            self.bufferedBytes -= data.count
-            guard error == nil else { self.close(); return }
-            self.resetTimeout()
-            self.drain()
-        })
+        } else { close() }
     }
 
     private func sendHeaders(status: Int, fields: [String: String], completion: @escaping (Bool) -> Void) {
@@ -538,8 +583,8 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         task?.cancel()
         task = nil
         session?.invalidateAndCancel()
+        session?.delegateQueue.isSuspended = false
         session = nil
-        chunks.removeAll()
         manifest.removeAll()
         header.removeAll()
         connection.stateUpdateHandler = nil

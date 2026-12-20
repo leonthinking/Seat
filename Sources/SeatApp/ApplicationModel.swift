@@ -105,10 +105,10 @@ final class ApplicationModel: ObservableObject {
     var libraryListPending: Bool { hasConfiguredLibraries && libraryDiscovery != .idle }
     var catalogContentPending: Bool { hasConfiguredLibraries && (isAwaitingInitialCatalogRequest || catalogLoading) }
     var continuingContentPending: Bool {
-        hasConfiguredLibraries && (isAwaitingInitialCatalogRequest || (connection?.compatibilityMode == true ? catalogLoading : continuingLoading))
+        hasConfiguredLibraries && (isAwaitingInitialCatalogRequest || (connection?.usesCatalogResume == true ? catalogLoading : continuingLoading))
     }
     var continuingContentFailed: Bool {
-        connection?.compatibilityMode == true ? catalogFailed : resumeReadFailed
+        connection?.usesCatalogResume == true ? catalogFailed : resumeReadFailed
     }
     @Published private(set) var catalogFailed = false
     @Published private(set) var serverRecentItems: [MediaItem] = []
@@ -302,8 +302,8 @@ final class ApplicationModel: ObservableObject {
         query = ""; filterYear = nil; filterGenre = nil; watchFilter = .all; favoritesOnly = false
     }
     var displayedContinuing: [MediaItem] {
-        guard connection?.compatibilityMode == true else { return continuing }
-        return items.filter { ($0.isPlayable || $0.type == "Series") && !$0.userData.played && $0.userData.playbackPositionTicks > 0 }
+        guard connection?.usesCatalogResume == true else { return continuing }
+        return items.filter { ($0.isPlayable || $0.type == "Series") && $0.userData.resumePositionTicks > 0 }
     }
     // The home page's height depends on both independent requests. Library
     // browsing still becomes ready as soon as the catalog itself is loaded.
@@ -345,6 +345,7 @@ final class ApplicationModel: ObservableObject {
                 if saved.applicationPreferences.startupPage == .lastBrowsed,
                    let location = saved.browsingLocations.first(where: { $0.belongs(to: connection) }),
                    let destination = BrowseDestination(rawValue: location.page), destination.isRestorable,
+                   destination.isAvailable(on: connection),
                    destination.isServerBrowse || location.libraryID.map(connection.libraryIDs.contains) == true {
                     _page = Published(initialValue: location.page)
                 }
@@ -501,7 +502,8 @@ final class ApplicationModel: ObservableObject {
         resolvingBrowsingLocation = true
         if startupResolutionPending, applicationPreferences.startupPage == .lastBrowsed,
            let location = saved.browsingLocations.first(where: { $0.belongs(to: connection) }),
-           BrowseDestination(rawValue: location.page)?.isRestorable == true {
+           let destination = BrowseDestination(rawValue: location.page), destination.isRestorable,
+           destination.isAvailable(on: connection) {
             if ServerBrowseFeed.isPage(location.page) {
                 if let library = location.libraryID, available.contains(where: { $0.id == library }) { selectedLibraryID = library }
                 page = location.page
@@ -589,6 +591,11 @@ final class ApplicationModel: ObservableObject {
         // Requests launched after revocation must not revive a pin held by an older UI snapshot.
         var effectiveConnection = connection
         if let current = saved.connections.first(where: { $0.id == connection.id }) {
+            // Reauthorizing a Plex machine can replace its route while keeping
+            // the saved connection ID. Old artwork/tasks must not use the new token.
+            guard current.baseURL == connection.baseURL, current.kind == connection.kind,
+                  current.serverID == connection.serverID, current.userID == connection.userID
+            else { throw MediaServerError.invalidScope }
             effectiveConnection.certificatePin = current.certificatePin
         }
         let token: String
@@ -642,7 +649,13 @@ final class ApplicationModel: ObservableObject {
         var connection = authenticated.connection
         connection.libraryIDs = libraryIDs
         if !name.trimmingCharacters(in: .whitespaces).isEmpty { connection.name = name }
-        let previousConnection = saved.connections.first(where: { $0.serverID == connection.serverID && $0.userID == connection.userID && $0.baseURL == connection.baseURL })
+        let previousConnection = saved.connections.first {
+            guard $0.serverID == connection.serverID, $0.userID == connection.userID else { return false }
+            // An authorized Plex machine can be reached over several direct URLs.
+            // Its account and machine IDs stay stable when the chosen route changes.
+            if $0.kind == .plex && connection.kind == .plex { return true }
+            return $0.baseURL == connection.baseURL
+        }
         if let old = previousConnection { connection.id = old.id }
         var candidate = saved
         candidate.connections.removeAll { $0.id == connection.id }
@@ -657,7 +670,8 @@ final class ApplicationModel: ObservableObject {
             throw error
         }
         saved = candidate; tokens[connection.id] = authenticated.token
-        if previousConnection?.certificatePin != connection.certificatePin {
+        if previousConnection?.certificatePin != connection.certificatePin ||
+            (previousConnection != nil && previousConnection?.baseURL != connection.baseURL) {
             invalidatePosters(connection.id); posterRevision = UUID()
         }
         showLogin = false; reauthenticate = nil
@@ -999,7 +1013,7 @@ final class ApplicationModel: ObservableObject {
                     reconcileAggregateAccess(available, libraryIDs: serverBrowseLibraryIDs, connection: connection)
                 }
                 let libraryIDs = serverBrowseLibraryIDs
-                if requestedPage == "continuing", !connection.compatibilityMode {
+                if requestedPage == "continuing", !connection.usesCatalogResume {
                     checkingCatalog = .resume
                     let result = try await api.completeResumeItems(libraryIDs: libraryIDs, maximumItems: ServerBrowseFeed.maximumItems) { [weak self] items in
                         await self?.acceptServerBrowse(items, requestID: requestID, page: requestedPage, connection: connection)
@@ -1057,14 +1071,14 @@ final class ApplicationModel: ObservableObject {
                 item.type == "Movie" || item.type == "Series" || (!connection.compatibilityMode && item.isPlayable)
             }
             serverBrowseCatalogItems = LibraryQuery(favoritesOnly: true).apply(to: supported)
-        } else if requestedPage != "continuing" || connection.compatibilityMode {
+        } else if requestedPage != "continuing" || connection.usesCatalogResume {
             serverBrowseCatalogItems = items
         }
         if requestedPage == "recent" {
             serverRecentItems = ServerBrowseFeed.recent(items)
             serverBrowseMissingDateCount = ServerBrowseFeed.missingDateCount(items)
         } else if requestedPage == "continuing" {
-            serverContinuingItems = connection.compatibilityMode ? ServerBrowseFeed.compatibilityContinuing(items) : items
+            serverContinuingItems = connection.usesCatalogResume ? ServerBrowseFeed.compatibilityContinuing(items) : items
         }
     }
 
@@ -1214,7 +1228,8 @@ final class ApplicationModel: ObservableObject {
     /// A sidebar/search click can change the library, dismiss a detail, and
     /// select a page together. Record the visible origin exactly once.
     func navigate(to destination: String, libraryID: String? = nil) {
-        guard let target = BrowseDestination(rawValue: destination), browserNavigationAllowed else { return }
+        guard let target = BrowseDestination(rawValue: destination), target.isAvailable(on: connection),
+              browserNavigationAllowed else { return }
         let origin = BrowseDestination(rawValue: page)
         let source = origin?.isSearch == true ? searchSource : origin
         if target == .searchList, source?.isSearchableList != true { return }
@@ -1402,7 +1417,7 @@ final class ApplicationModel: ObservableObject {
         // one while this response is still in flight (an ABA replacement).
         guard let pending = pendingState(for: connection), pending.id == expectedIntentID else { return false }
         guard pending.itemID == full.id, pending.itemType == full.type,
-              full.userData.playedKnown, full.userData.isFavoriteKnown, full.userData.playbackPositionKnown,
+              full.userData.playedKnown, (!connection.kind.supportsFavorites || full.userData.isFavoriteKnown), full.userData.playbackPositionKnown,
               full.userData.playbackPositionTicks >= 0 else { throw MediaUserStateError.outcomeUncertain }
         if pending.itemType == "Episode", let expected = pending.seriesID, let actual = full.seriesID, expected != actual {
             throw MediaUserStateError.outcomeUncertain
@@ -1912,7 +1927,7 @@ final class ApplicationModel: ObservableObject {
                 } catch { context = nil }
             }
             guard isCurrent() else { return }
-            let remote = fromBeginning || full.userData.played ? 0 : max(0, full.userData.playbackPositionTicks)
+            let remote = fromBeginning ? 0 : full.userData.resumePositionTicks
             let unconfirmed = recovery(for: full.id, connection: connection).flatMap { $0.confirmed ? nil : max(0, $0.ticks) }
             if !fromBeginning, let local = unconfirmed, abs(local - remote) > 10_000_000 {
                 let prompt = RecoveryPrompt(item: full, connection: connection, mode: mode, mediaSourceID: mediaSourceID,

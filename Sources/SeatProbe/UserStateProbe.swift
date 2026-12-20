@@ -48,6 +48,9 @@ enum UserStateProbe {
 
     static func verify(client: MediaServerClient, token: String, libraries: [MediaLibrary], movieID: String, seriesID: String,
                        persist: @escaping ([String: Any]) throws -> Void = { _ in }) async -> [String: Any] {
+        guard client.connection.kind.supportsFavorites else {
+            return ["passed": false, "mutationAttemptCount": 0, "message": "此服务器不支持收藏与已看联合验收"]
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15; configuration.timeoutIntervalForResource = 25
         configuration.urlCache = nil; configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false

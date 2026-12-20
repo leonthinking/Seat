@@ -11,6 +11,7 @@ struct ServerLoginAttempt: Equatable {
     let allowHTTP: Bool
     let compatibilityMode: Bool
     let deviceID: String
+    let plexResource: PlexServerResource?
 }
 
 struct ServerLoginServices {
@@ -21,23 +22,10 @@ struct ServerLoginServices {
     static let live = ServerLoginServices(authenticate: { attempt, pin in
         try await MediaServerClient.authenticate(kind: attempt.kind, address: attempt.address,
             username: attempt.username, password: attempt.password, allowInsecureHTTP: attempt.allowHTTP,
-            deviceID: attempt.deviceID, compatibilityMode: attempt.compatibilityMode, certificatePin: pin)
+            deviceID: attempt.deviceID, compatibilityMode: attempt.compatibilityMode, certificatePin: pin, plexResource: attempt.plexResource)
     }, inspect: { try await CertificateInspector.inspect(url: $0) }, libraries: { result, deviceID in
         try await MediaServerClient(connection: result.connection, token: result.token, deviceID: deviceID).libraries()
     })
-}
-
-/// A compatible service uses the existing Emby subset, not a separate native API.
-enum ServerLoginSource: String, CaseIterable, Identifiable {
-    case emby, jellyfin, compatible
-    var id: Self { self }
-    var name: String {
-        switch self {
-        case .emby: return "Emby"
-        case .jellyfin: return "Jellyfin"
-        case .compatible: return "Emby 兼容"
-        }
-    }
 }
 
 @MainActor
@@ -48,11 +36,11 @@ final class ServerLoginState: ObservableObject {
         let previousFingerprint: String?
         fileprivate let attempt: ServerLoginAttempt
     }
-    @Published var kind: ServerKind = .emby { didSet { if kind != oldValue { inputChanged(clearPin: true) } } }
+    @Published private(set) var kind: ServerKind = .emby
     @Published var addressForm = ServerAddressForm() { didSet { if addressForm != oldValue { inputChanged(clearPin: true) } } }
     @Published var username = "" { didSet { if username != oldValue { inputChanged() } } }
     @Published var password = "" { didSet { if password != oldValue { inputChanged() } } }
-    @Published var compatibilityMode = false { didSet { if compatibilityMode != oldValue { inputChanged() } } }
+    @Published private(set) var compatibilityMode = false
     @Published private(set) var working = false
     @Published var error: String?
     @Published private(set) var authenticated: AuthenticatedServer?
@@ -63,76 +51,184 @@ final class ServerLoginState: ObservableObject {
     private var task: Task<Void, Never>?
     private let deviceID: String
     private let services: ServerLoginServices
+    private let plexServices: PlexLoginServices
+    private let existing: ServerConnection?
+    @Published private(set) var plexResources: [PlexServerResource] = []
+    @Published private(set) var plexResourceID: String?
+    @Published private(set) var plexURL: URL?
+    @Published private(set) var awaitingPlex = false
+    @Published var plexManual = false {
+        didSet {
+            if oldValue != plexManual && !isInitializing {
+                resetPlex(); clearPassword(); inputChanged(clearPin: true)
+            }
+        }
+    }
+    var usesPlexAccount: Bool { kind == .plex && !plexManual }
+    var needsPlexAuthorization: Bool { usesPlexAccount && plexResources.isEmpty }
+    var plexResource: PlexServerResource? { plexResources.first { $0.identifier == plexResourceID } }
+
     private var isInitializing = true
     private var clearingPassword = false
 
     /// Compatibility accessors keep one editable address model as the source of truth.
     var address: String {
         get { addressForm.preview ?? addressForm.host }
-        set { addressForm.updateHost(newValue) }
+        set { addressForm.updateHost(newValue, defaultPath: source.defaultPath) }
     }
     var allowHTTP: Bool {
         get { !addressForm.useHTTPS }
         set { addressForm.useHTTPS = !newValue }
     }
     var source: ServerLoginSource {
-        get { kind == .jellyfin ? .jellyfin : (compatibilityMode ? .compatible : .emby) }
+        get {
+            if kind == .emby && compatibilityMode { return .compatible }
+            return ServerLoginSource(rawValue: kind.rawValue) ?? .emby
+        }
         set {
-            kind = newValue == .jellyfin ? .jellyfin : .emby
-            compatibilityMode = newValue == .compatible
+            guard source != newValue else { return }
+            if source.usesToken || newValue.usesToken {
+                clearPassword(); username = ""
+                addressForm = ServerAddressForm()
+            } else if [.fnos, .zspace].contains(newValue) || [.fnos, .zspace].contains(source) {
+                // Do not carry a password into a different local HTTP service.
+                clearPassword()
+            }
+            resetPlex()
+            plexManual = false
+            kind = newValue.kind
+            compatibilityMode = newValue == .compatible || newValue == .ugreen
+            addressForm = newValue.applyingDefaults(to: addressForm)
+            inputChanged(clearPin: true)
         }
     }
-    var validationMessage: String? { addressForm.validationMessage }
+    var validationMessage: String? {
+        if usesPlexAccount { return nil }
+        if let issue = addressForm.validationMessage { return issue }
+        if let url = try? addressForm.endpoint().baseURL, !kind.acceptsEndpoint(url) {
+            return "请粘贴 KinoFlow 设置中的 HTTPS 服务器地址，域名应为 kinoflow.cn 或其子域名。"
+        }
+        return nil
+    }
     var canSubmit: Bool {
-        !working && challenge == nil && attempt != nil
-            && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !working, challenge == nil else { return false }
+        if needsPlexAuthorization { return true }
+        guard let attempt else { return false }
+        if usesPlexAccount { return true }
+        if source.usesToken, attempt.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        return kind == .plex || !attempt.username.isEmpty
     }
 
-    func applyUGREENPreset() {
-        source = .compatible
-        var updated = addressForm
-        // Commit an address still being typed before applying the explicit preset.
-        updated.updateHost(updated.host)
-        updated.useHTTPS = true; updated.port = "9443"; updated.path = "/emby"
-        addressForm = updated
-    }
-
-    init(deviceID: String, existing: ServerConnection? = nil, services: ServerLoginServices = .live) {
-        self.deviceID = deviceID; self.services = services
+    init(deviceID: String, existing: ServerConnection? = nil, initialSource: ServerLoginSource = .emby,
+         services: ServerLoginServices = .live,
+         plexServices: PlexLoginServices = .live) {
+        self.deviceID = deviceID; self.services = services; self.plexServices = plexServices; self.existing = existing
         if let existing {
-            kind = existing.kind; addressForm = ServerAddressForm(url: existing.baseURL); username = existing.username
+            kind = existing.kind; addressForm = ServerAddressForm(url: existing.baseURL)
+            username = existing.kind == .plex ? "" : existing.username
+            plexManual = existing.kind == .plex && existing.userID.hasPrefix("manual:")
             compatibilityMode = existing.compatibilityMode
             pin = existing.certificatePin
         }
         isInitializing = false
+        if existing == nil { source = initialSource }
     }
 
     private var attempt: ServerLoginAttempt? {
-        guard let endpoint = try? addressForm.endpoint() else { return nil }
+        if usesPlexAccount {
+            guard let resource = plexResource, let url = plexURL, resource.connections.contains(url) else { return nil }
+            return ServerLoginAttempt(kind: .plex, address: url.absoluteString,
+                username: resource.accountName ?? "Plex", password: "", allowHTTP: url.scheme == "http",
+                compatibilityMode: false, deviceID: deviceID, plexResource: resource)
+        }
+        guard let endpoint = try? addressForm.endpoint(), kind.acceptsEndpoint(endpoint.baseURL) else { return nil }
         return ServerLoginAttempt(kind: kind, address: endpoint.baseURL.absoluteString,
-            username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password,
-            allowHTTP: allowHTTP, compatibilityMode: kind == .emby && compatibilityMode, deviceID: deviceID)
+            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: source.usesToken ? password.trimmingCharacters(in: .whitespacesAndNewlines) : password,
+            allowHTTP: allowHTTP, compatibilityMode: compatibilityMode, deviceID: deviceID, plexResource: nil)
+    }
+
+    func selectPlexServer(_ id: String) {
+        guard let resource = plexResources.first(where: { $0.identifier == id }) else { return }
+        inputChanged(clearPin: true)
+        applyPlexServer(resource)
+    }
+
+    private func applyPlexServer(_ resource: PlexServerResource) {
+        let id = resource.identifier
+        plexResourceID = id
+        let previous = existing.flatMap { $0.serverID == "plex:" + id ? $0.baseURL : nil }
+        plexURL = resource.connections.first { $0 == previous } ?? resource.connections.first
+        if previous == plexURL { pin = existing?.certificatePin }
+    }
+
+    func selectPlexURL(_ url: URL) {
+        guard plexResource?.connections.contains(url) == true else { return }
+        inputChanged(clearPin: true)
+        plexURL = url
+    }
+
+    func resetPlex() {
+        inputChanged(clearPin: true)
+        plexResources = []; plexResourceID = nil; plexURL = nil
+    }
+
+    private func authorizePlex() {
+        invalidate()
+        let requestID = generation
+        working = true; error = nil
+        task = Task {
+            defer {
+                if generation == requestID { working = false; awaitingPlex = false }
+            }
+            do {
+                let pin = try await plexServices.requestPin(deviceID)
+                try Task.checkCancellation()
+                guard generation == requestID, needsPlexAuthorization else { return }
+                guard plexServices.open(pin.authorizationURL) else {
+                    error = "无法打开 Plex 登录页，请检查默认浏览器后重试。"; return
+                }
+                awaitingPlex = true
+                let resources = try await plexServices.waitForServers(pin, deviceID)
+                try Task.checkCancellation()
+                guard generation == requestID, needsPlexAuthorization else { return }
+                let servers = resources.filter { !$0.connections.isEmpty }
+                guard let first = servers.first else {
+                    error = "账号下没有可直连的 Plex 服务器。请确认服务器已启动并允许此账号访问。"; return
+                }
+                plexResources = servers
+                let previous = servers.first { "plex:" + $0.identifier == existing?.serverID }
+                applyPlexServer(previous ?? first)
+            } catch {
+                guard !Task.isCancelled, generation == requestID else { return }
+                self.error = (error as? PlexAccountError)?.localizedDescription ?? "Plex 授权失败，请稍后重试。"
+            }
+        }
     }
     private func inputChanged(clearPin: Bool = false) {
         guard !isInitializing, !clearingPassword else { return }
         invalidate(); if clearPin { pin = nil }; authenticated = nil; libraries = []; error = nil
     }
     private func invalidate() {
-        generation = UUID(); task?.cancel(); task = nil; working = false; challenge = nil
+        generation = UUID(); task?.cancel(); task = nil; working = false; awaitingPlex = false; challenge = nil
     }
     private func clearPassword() {
         clearingPassword = true; password = ""; clearingPassword = false
     }
-    func cancel() { invalidate(); pin = nil; clearPassword(); authenticated = nil; libraries = [] }
+    func cancel() { resetPlex(); clearPassword() }
     func back() { invalidate(); authenticated = nil; libraries = []; error = nil }
     func cancelTrust() { invalidate(); pin = nil; error = "未信任此证书，未继续登录。" }
 
     func login() {
         guard !working, challenge == nil else { return }
+        if needsPlexAuthorization { authorizePlex(); return }
         guard let submitted = attempt else {
             error = validationMessage ?? "请输入服务器地址。"; return
         }
-        guard !submitted.username.isEmpty else { error = "请输入服务器用户名。"; return }
+        guard submitted.kind == .plex || !submitted.username.isEmpty else { error = "请输入服务器用户名。"; return }
+        if source.usesToken, !usesPlexAccount, submitted.password.isEmpty {
+            error = "请输入\(source.passwordLabel)。"; return
+        }
         begin(submitted, certificatePin: pin)
     }
     func approve(_ challengeID: UUID) {
@@ -149,11 +245,12 @@ final class ServerLoginState: ObservableObject {
         let requestID = generation
         working = true; error = nil
         task = Task {
+            defer { if generation == requestID { working = false } }
             do {
                 var result = try await services.authenticate(submitted, certificatePin)
                 try Task.checkCancellation()
                 guard generation == requestID, attempt == submitted else { return }
-                if submitted.compatibilityMode, result.connection.name == submitted.kind.name,
+                if source.usesHostName, result.connection.name == submitted.kind.name,
                    let host = URL(string: submitted.address)?.host {
                     // The compatibility API has no public server-name discovery. Its
                     // protocol fallback is not a useful name when adding multiple NASes.
@@ -162,12 +259,12 @@ final class ServerLoginState: ObservableObject {
                 let available = try await services.libraries(result, deviceID)
                 try Task.checkCancellation()
                 guard generation == requestID, attempt == submitted else { return }
-                authenticated = result; libraries = available; working = false; clearPassword()
+                authenticated = result; libraries = available; clearPassword()
             } catch is CancellationError { }
             catch {
                 guard !Task.isCancelled, generation == requestID, attempt == submitted else { return }
-                guard Self.isCertificateFailure(error) else {
-                    self.error = error.localizedDescription; working = false; return
+                guard submitted.kind != .kinoflow, Self.isCertificateFailure(error) else {
+                    self.error = error.localizedDescription; return
                 }
                 do {
                     let endpoint = try ServerEndpoint(address: submitted.address, allowInsecureHTTP: submitted.allowHTTP)
@@ -177,11 +274,10 @@ final class ServerLoginState: ObservableObject {
                     guard generation == requestID, attempt == submitted else { return }
                     challenge = Challenge(id: UUID(), inspection: inspection,
                         previousFingerprint: certificatePin?.sha256Fingerprint, attempt: submitted)
-                    working = false
                 } catch is CancellationError { }
                 catch {
                     guard !Task.isCancelled, generation == requestID else { return }
-                    self.error = error.localizedDescription; working = false
+                    self.error = error.localizedDescription
                 }
             }
         }

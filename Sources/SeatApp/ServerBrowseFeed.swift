@@ -24,7 +24,7 @@ enum ServerBrowseFeed {
     static func compatibilityContinuing(_ items: [MediaItem]) -> [MediaItem] {
         items.filter {
             ($0.isPlayable || $0.type == "Series") && $0.userData.playbackPositionKnown
-                && $0.userData.playedKnown && !$0.userData.played && $0.userData.playbackPositionTicks > 0
+                && $0.userData.playedKnown && $0.userData.resumePositionTicks > 0
         }
     }
 }

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import SeatCore
+@testable import SeatCore
 @testable import SeatApp
 
 @MainActor
@@ -43,9 +43,9 @@ final class ServerLoginFormStateTests: XCTestCase {
         state.address = "http://192.168.1.42:8096/custom"
         state.username = "viewer"; state.password = "password with spaces "
         state.source = .jellyfin
-        state.applyUGREENPreset()
-        XCTAssertEqual(state.source, .compatible)
-        XCTAssertEqual(state.kind, .emby)
+        state.source = .ugreen
+        XCTAssertEqual(state.source, .ugreen)
+        XCTAssertEqual(state.kind, .ugreen)
         XCTAssertTrue(state.compatibilityMode)
         XCTAssertEqual(state.address, "https://192.168.1.42:9443/emby")
         XCTAssertEqual(state.username, "viewer")
@@ -65,11 +65,11 @@ final class ServerLoginFormStateTests: XCTestCase {
             input.append(character)
             state.addressForm.editHost(input)
         }
-        state.applyUGREENPreset()
+        state.source = .ugreen
         state.addressForm.updateHost(state.addressForm.host)
         XCTAssertEqual(state.addressForm.host, "nas.local")
         XCTAssertEqual(state.addressForm.preview, "https://nas.local:9443/emby")
-        XCTAssertEqual(state.source, .compatible)
+        XCTAssertEqual(state.source, .ugreen)
     }
 
     func testLoginUsesNormalizedAddressAndUsernameAndPreservesPassword() async throws {
@@ -234,6 +234,150 @@ final class ServerLoginFormStateTests: XCTestCase {
             XCTAssertNil(state.authenticated)
             XCTAssertFalse(state.working)
         }
+    }
+
+    func testWelcomePresetsRestoreTheirNamesPathsAndSafeCredentialBoundaries() throws {
+        for source in ServerLoginSource.allCases {
+            let state = ServerLoginState(deviceID: "test", initialSource: source)
+            XCTAssertEqual(state.source, source)
+            XCTAssertEqual(state.kind, source.kind)
+            XCTAssertEqual(state.needsPlexAuthorization, source == .plex)
+            XCTAssertEqual(state.canSubmit, source == .plex)
+            let saved = ServerConnection(kind: source.kind, name: "Local", baseURL: URL(string: "https://media.test:5777/custom")!,
+                serverID: "server", userID: "account:77", username: "user", compatibilityMode: source == .compatible)
+            let restored = ServerLoginState(deviceID: "test", existing: saved)
+            XCTAssertEqual(restored.source, source)
+            XCTAssertEqual(restored.addressForm.path, "/custom")
+            XCTAssertEqual(restored.addressForm.port, "5777")
+            XCTAssertEqual(restored.password, "")
+        }
+        let state = ServerLoginState(deviceID: "test")
+        state.address = "https://nas.local:8096"
+        state.password = "old password"
+        state.source = .fnos
+        XCTAssertEqual(state.address, "http://nas.local:8005")
+        XCTAssertTrue(state.password.isEmpty)
+        state.password = "new password"
+        state.source = .zspace
+        XCTAssertEqual(state.address, "http://nas.local:8021/emby")
+        XCTAssertTrue(state.password.isEmpty)
+        for source in [ServerLoginSource.ugreen, .zspace] {
+            state.source = source
+            state.address = "https://nas.local:9876"
+            XCTAssertEqual(state.addressForm.path, "/emby")
+            state.addressForm.editHost("https://nas.local:9876/other", defaultPath: state.source.defaultPath)
+            XCTAssertEqual(state.addressForm.path, "/other")
+        }
+    }
+
+    func testManualPlexUsesOnlyRequiredTokenAndNeverCarriesItAcrossProtocols() async throws {
+        var submissions: [ServerLoginAttempt] = []
+        let state = ServerLoginState(deviceID: "test", services: services(authenticate: { attempt, _ in
+            submissions.append(attempt); return self.result(attempt)
+        }))
+        state.username = "previous"; state.password = "previous"
+        state.source = .plex
+        XCTAssertEqual(state.username, "")
+        XCTAssertEqual(state.password, "")
+        state.plexManual = true
+        state.address = "nas.local"
+        XCTAssertEqual(state.address, "https://nas.local:32400")
+        state.password = "  "
+        XCTAssertFalse(state.canSubmit)
+        state.login()
+        XCTAssertTrue(submissions.isEmpty)
+        state.password = "  example-server-token\n"
+        XCTAssertTrue(state.canSubmit)
+        state.login()
+        try await waitFor { state.authenticated != nil }
+        XCTAssertEqual(submissions.first?.password, "example-server-token")
+        XCTAssertEqual(submissions.first?.username, "")
+        XCTAssertNil(submissions.first?.plexResource)
+        XCTAssertEqual(state.password, "")
+        state.back()
+        state.password = "fresh-secret"
+        state.source = .kinoflow
+        XCTAssertTrue(state.password.isEmpty)
+        XCTAssertTrue(state.addressForm.host.isEmpty)
+        state.username = "viewer"; state.password = "fixture-token"
+        state.address = "https://kinoflow.cn.example.test/emby"
+        XCTAssertNotNil(state.validationMessage)
+        XCTAssertFalse(state.canSubmit)
+        state.address = "https://media.kinoflow.cn/emby"
+        XCTAssertTrue(state.canSubmit)
+        state.source = .emby
+        XCTAssertTrue(state.password.isEmpty)
+        XCTAssertTrue(state.username.isEmpty)
+    }
+
+    func testPlexLoginSeparatesBrowserDiscoveryFromChosenMachineAndAddress() async throws {
+        let pin = PlexPin(id: 7, code: "fixture", authorizationURL: URL(string: "https://app.plex.tv/auth#fixture")!,
+                          expiresAt: Date().addingTimeInterval(60))
+        let a = URL(string: "https://a.test")!, b = URL(string: "https://b.test")!, local = URL(string: "http://192.168.1.10:32400")!
+        let first = PlexServerResource(identifier: "a", name: "A", accessToken: "machine-a", connections: [a])
+        let second = PlexServerResource(identifier: "b", name: "B", accessToken: "machine-b", connections: [b, local])
+        var submitted: [ServerLoginAttempt] = []
+        var browser: [URL] = []
+        let account = PlexLoginServices(requestPin: { _ in pin }, open: { browser.append($0); return true },
+            waitForServers: { _, _ in [first, second] })
+        let state = ServerLoginState(deviceID: "device", initialSource: .plex, services: services(authenticate: { attempt, _ in
+            submitted.append(attempt)
+            return self.result(attempt)
+        }), plexServices: account)
+        state.login()
+        try await waitFor { !state.working }
+        XCTAssertEqual(browser, [pin.authorizationURL])
+        XCTAssertTrue(submitted.isEmpty)
+        XCTAssertEqual(state.plexURL, a)
+        state.selectPlexURL(local)
+        XCTAssertEqual(state.plexURL, a)
+        state.selectPlexServer("b")
+        XCTAssertEqual(state.plexURL, b)
+        state.selectPlexURL(local)
+        state.login()
+        try await waitFor { state.authenticated != nil }
+        XCTAssertEqual(submitted.count, 1)
+        XCTAssertEqual(submitted.first?.address, local.absoluteString)
+        XCTAssertEqual(submitted.first?.allowHTTP, true)
+        XCTAssertEqual(submitted.first?.plexResource, second)
+        XCTAssertEqual(submitted.first?.password, "")
+        state.cancel()
+        XCTAssertTrue(state.plexResources.isEmpty)
+        XCTAssertNil(state.plexURL)
+        XCTAssertNil(state.authenticated)
+    }
+
+    func testCancelledPlexDiscoveryCannotPopulateAnotherSourceOrRestoreCredentials() async throws {
+        let pin = PlexPin(id: 7, code: "fixture", authorizationURL: URL(string: "https://app.plex.tv/auth#fixture")!,
+                          expiresAt: Date().addingTimeInterval(60))
+        var pending: CheckedContinuation<[PlexServerResource], Never>?
+        let account = PlexLoginServices(requestPin: { _ in pin }, open: { _ in true },
+            waitForServers: { _, _ in await withCheckedContinuation { pending = $0 } })
+        let state = ServerLoginState(deviceID: "device", initialSource: .plex, plexServices: account)
+        state.login()
+        try await waitFor { pending != nil }
+        XCTAssertTrue(state.awaitingPlex)
+        state.source = .jellyfin
+        pending?.resume(returning: [PlexServerResource(identifier: "a", name: "A", accessToken: "machine-a",
+                                                      connections: [URL(string: "https://a.test")!])])
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertFalse(state.working)
+        XCTAssertFalse(state.awaitingPlex)
+        XCTAssertTrue(state.plexResources.isEmpty)
+        XCTAssertNil(state.plexResourceID)
+        XCTAssertEqual(state.source, .jellyfin)
+        XCTAssertTrue(state.password.isEmpty)
+    }
+
+    func testCancelledRequestDoesNotLeaveTheLoginFormDisabled() async throws {
+        let state = ServerLoginState(deviceID: "device", initialSource: .fnos, services: services(authenticate: { _, _ in
+            throw CancellationError()
+        }))
+        state.address = "nas.local"; state.username = "user"
+        state.login()
+        try await waitFor { !state.working }
+        XCTAssertTrue(state.canSubmit)
+        XCTAssertNil(state.authenticated)
     }
 
     private func certificateInspection() throws -> CertificateInspection {

@@ -39,11 +39,16 @@ public enum MediaUserStateError: Error, LocalizedError, Equatable, Sendable {
 
 public enum MediaUserStateCapabilities {
     public static func canFavorite(item: MediaItem, connection: ServerConnection) -> Bool {
-        supports(item: item, connection: connection)
+        connection.kind.supportsFavorites && supports(item: item, connection: connection)
     }
 
     public static func canSetPlayed(item: MediaItem, connection: ServerConnection) -> Bool {
-        supports(item: item, connection: connection)
+        if connection.kind == .plex {
+            return ["Movie", "Episode", "Video"].contains(item.type) &&
+                item.id.utf8.allSatisfy { (48...57).contains($0) } && supports(item: item, connection: connection)
+        }
+        if connection.kind.usesStaticStream { return false }
+        return supports(item: item, connection: connection)
     }
 
     private static func supports(item: MediaItem, connection: ServerConnection) -> Bool {

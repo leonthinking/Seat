@@ -57,6 +57,7 @@ Sources/SeatApp/SeriesEpisodesView.swift
 Sources/SeatApp/SeriesPlaybackPreferences.swift
 Sources/SeatApp/ServerAddressForm.swift
 Sources/SeatApp/ServerBrowseFeed.swift
+Sources/SeatApp/ServerLoginSource.swift
 Sources/SeatApp/ServerLoginView.swift
 Sources/SeatApp/SettingsView.swift
 Sources/SeatApp/ShelfRefreshSkeleton.swift
@@ -70,12 +71,17 @@ Sources/SeatApp/WindowToolbarAlignment.swift
 Sources/SeatCore/CertificateTrust.swift
 Sources/SeatCore/HomeLibraryContent.swift
 Sources/SeatCore/HomeRecommendationSelection.swift
+Sources/SeatCore/KinoFlowRedirect.swift
 Sources/SeatCore/LibraryCatalog.swift
 Sources/SeatCore/MediaArtwork.swift
 Sources/SeatCore/MediaServerClient.swift
 Sources/SeatCore/Models.swift
+Sources/SeatCore/NASMediaServer.swift
 Sources/SeatCore/PlaybackRelay.swift
 Sources/SeatCore/PlaybackReporter.swift
+Sources/SeatCore/PlexAccount.swift
+Sources/SeatCore/PlexMediaServer.swift
+Sources/SeatCore/PlexMetadata.swift
 Sources/SeatCore/SeatVersion.swift
 Sources/SeatCore/SeriesNavigation.swift
 Sources/SeatCore/ServerEndpoint.swift
@@ -95,6 +101,7 @@ Sources/SeatProbe/SubtitleSettingsProbe.swift
 Sources/SeatProbe/TrackProbe.swift
 Sources/SeatProbe/UserStateProbe.swift
 docs/decoder-sources.md
+docs/media-servers.md
 docs/releases.md
 docs/third-party-media.md
 icon/Seat.png
@@ -112,6 +119,7 @@ scripts/export-public-source.py
 scripts/integration/README.md
 scripts/integration/cleanup.py
 scripts/integration/common.py
+scripts/integration/media_server_fixture.py
 scripts/integration/run.py
 scripts/integration/setup.py
 scripts/integration/smoke.py
@@ -119,6 +127,7 @@ scripts/integration/test_fixture_upgrade.py
 scripts/integration/test_helpers.py
 scripts/integration/test_lifecycle.py
 scripts/integration/test_media_bundle.py
+scripts/integration/test_media_server_fixture.py
 scripts/integration/tls_fixture.py
 scripts/mac-regression.py
 scripts/package-release.sh
@@ -199,7 +208,13 @@ tests/SeatCoreTests/HomeLibraryContentTests.swift
 tests/SeatCoreTests/HomeRecommendationSelectionTests.swift
 tests/SeatCoreTests/LibraryCatalogTests.swift
 tests/SeatCoreTests/MediaArtworkTests.swift
+tests/SeatCoreTests/MediaServerProtocolTests.swift
+tests/SeatCoreTests/MediaServerResponseProtocol.swift
+tests/SeatCoreTests/NASMediaServerTests.swift
 tests/SeatCoreTests/PlaybackRelayTests.swift
+tests/SeatCoreTests/PlaybackTransportTests.swift
+tests/SeatCoreTests/PlexAccountTests.swift
+tests/SeatCoreTests/PlexMetadataTests.swift
 tests/SeatCoreTests/SeatCoreTests.swift
 tests/SeatCoreTests/SeriesNavigationTests.swift
 tests/SeatCoreTests/ServerSubtitleTests.swift

@@ -55,7 +55,7 @@ struct ToolbarGoMenu: View {
                         }
                     }
                 }
-                Section("常用") { routes(SeatNavigationEntry.common) }
+                Section("常用") { routes(SeatNavigationEntry.common(for: model.connection)) }
                 Section("按类型浏览") { routes(SeatNavigationEntry.types) }
                 Section("我的片库") {
                     let titles = model.libraryTitles

@@ -51,7 +51,7 @@ enum LocalDecoderProbe {
         let original = Double(item.userData.playbackPositionTicks) / 10_000_000
         let plan = try await client.playbackPlan(item: item, startTicks: item.userData.playbackPositionTicks, capability: .localDecoder)
         guard plan.method == .directPlay else { throw ProbeFailure(message: "本地解码不应触发服务器转码") }
-        let relay = PinnedPlaybackRelay(sourceURL: plan.url, serverURL: client.connection.baseURL, certificatePin: client.connection.certificatePin)
+        let relay = try client.playbackRelay(for: plan)
         var first: LocalPlaybackEngine?
         var second: LocalPlaybackEngine?
         var nextRelay: PinnedPlaybackRelay?
@@ -91,7 +91,7 @@ enum LocalDecoderProbe {
             guard abs(saved - remoteSeconds) < 2 else { throw ProbeFailure(message: "停止后的服务器位置不一致") }
             let nextPlan = try await client.playbackPlan(item: remote, startTicks: remote.userData.playbackPositionTicks, capability: .localDecoder)
             guard nextPlan.method == .directPlay else { throw ProbeFailure(message: "续播意外触发转码") }
-            let relay2 = PinnedPlaybackRelay(sourceURL: nextPlan.url, serverURL: client.connection.baseURL, certificatePin: client.connection.certificatePin)
+            let relay2 = try client.playbackRelay(for: nextPlan)
             nextRelay = relay2
             let resumed = try await play(url: relay2.start(), start: remoteSeconds)
             second = resumed.engine

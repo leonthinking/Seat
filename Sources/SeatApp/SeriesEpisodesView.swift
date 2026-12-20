@@ -67,14 +67,14 @@ enum EpisodeDisplay {
     }
 
     static func playAction(_ episode: MediaItem) -> String {
-        if episode.userData.played { return "重看本集" }
+        if episode.userData.played && episode.userData.resumePositionTicks == 0 { return "重看本集" }
         return episode.userData.playbackPositionTicks > 0 ? "续播本集" : "播放本集"
     }
 
     static func status(_ episode: MediaItem) -> String? {
         let position = Double(episode.userData.playbackPositionTicks) / 10_000_000
         let duration = episode.durationSeconds > 0 ? durationText(episode.durationSeconds) : nil
-        if episode.userData.played { return ["已看", duration].compactMap { $0 }.joined(separator: " · ") }
+        if episode.userData.played && episode.userData.resumePositionTicks == 0 { return ["已看", duration].compactMap { $0 }.joined(separator: " · ") }
         if position > 0 {
             return ["已看 \(durationText(position))", duration].compactMap { $0 }.joined(separator: " / ")
         }
@@ -227,7 +227,7 @@ struct SeriesEpisodesView: View {
                     Button("单集详情") { model.showDetail(episode) }
                 }
             }.font(.caption).disabled(model.launchingPlayback || model.resumeLoadingID != nil || model.userStateBusy || model.userStateNeedsRefresh)
-            if !episode.userData.played && episode.userData.playbackPositionTicks > 0 {
+            if episode.userData.resumePositionTicks > 0 {
                 ProgressView(value: EpisodeDisplay.progress(episode)).tint(appearance.accentText)
             }
         }.modifier(EpisodeCardSurface())
@@ -257,7 +257,7 @@ private struct EpisodePreview: View {
             if let status = EpisodeDisplay.status(episode) {
                 Text(status).font(.caption.monospacedDigit()).foregroundStyle(appearance.secondaryText)
             }
-            if !episode.userData.played && episode.userData.playbackPositionTicks > 0 && episode.durationSeconds > 0 {
+            if episode.userData.resumePositionTicks > 0 && episode.durationSeconds > 0 {
                 ProgressView(value: EpisodeDisplay.progress(episode)).tint(appearance.accentText)
                     .frame(maxWidth: 260).accessibilityHidden(true)
             }

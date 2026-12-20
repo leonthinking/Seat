@@ -6,7 +6,7 @@ enum BrowsePresentation {
     static func playbackTitle(_ item: MediaItem) -> String {
         let position = durationText(Double(max(0, item.userData.playbackPositionTicks)) / 10_000_000)
         let episode = item.type == "Episode" ? EpisodeDisplay.number(item) : nil
-        if item.userData.played {
+        if item.userData.played && item.userData.resumePositionTicks == 0 {
             return episode.map { "重新观看 · \($0)" } ?? "重新观看"
         }
         if item.userData.playbackPositionTicks > 0 {

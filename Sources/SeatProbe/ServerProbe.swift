@@ -63,7 +63,7 @@ enum ServerProbeRunner {
                     })
                 for (key, value) in result { report[key] = value }
                 guard result["passed"] as? Bool == true else {
-                    throw ProbeFailure(message: "收藏与观看状态验收未全部通过；恢复结果及失败步骤已保存到匿名报告")
+                    throw ProbeFailure(message: result["message"] as? String ?? "收藏与观看状态验收未全部通过，恢复结果及失败步骤已保存到匿名报告")
                 }
             } else if arguments[0] == "library-catalog" {
                 guard (3...4).contains(arguments.count) else { throw ProbeFailure(message: "媒体库验收参数数量无效") }
@@ -135,7 +135,7 @@ enum ServerProbeRunner {
         // Honor the existing viewing position; test only a few seconds and never mark watched explicitly.
         let originalTicks = item.userData.playbackPositionTicks
         let plan = try await client.playbackPlan(item: item, startTicks: originalTicks)
-        let relay = pin.map { PinnedPlaybackRelay(sourceURL: plan.url, serverURL: client.connection.baseURL, certificatePin: $0) }
+        let relay = (pin != nil || client.connection.directPlayOnly) ? try client.playbackRelay(for: plan) : nil
         var player: AVPlayer?
         var secondPlayer: AVPlayer?
         var secondRelay: PinnedPlaybackRelay?
@@ -159,7 +159,7 @@ enum ServerProbeRunner {
             guard abs(remoteTicks - stoppedTicks) <= 20_000_000 else { throw ProbeFailure(message: "停止上报后服务器进度不一致") }
             let nextPlan = try await client.playbackPlan(item: remote, startTicks: remoteTicks)
             secondPlan = nextPlan
-            secondRelay = pin.map { PinnedPlaybackRelay(sourceURL: nextPlan.url, serverURL: client.connection.baseURL, certificatePin: $0) }
+            secondRelay = (pin != nil || client.connection.directPlayOnly) ? try client.playbackRelay(for: nextPlan) : nil
             let nextURL = try await secondRelay?.start() ?? nextPlan.url
             let second = try await SeatProbe.playAndDecode(plan: nextPlan, playbackURL: nextURL)
             secondPlayer = second.player

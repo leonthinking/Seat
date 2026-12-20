@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct ServerEndpoint: Sendable {
@@ -19,12 +20,20 @@ public struct ServerEndpoint: Sendable {
     static func isLocalHost(_ rawHost: String) -> Bool {
         let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         if host == "localhost" || host.hasSuffix(".local") || host == "::1" { return true }
-        if host.contains(":"), host.hasPrefix("fc") || host.hasPrefix("fd") || host.hasPrefix("fe80:") { return true }
-        let components = host.split(separator: ".")
-        guard components.count == 4 else { return false }
-        let values = components.compactMap { Int($0) }
-        guard values.count == 4, values.allSatisfy({ (0...255).contains($0) }) else { return false }
-        return values[0] == 127 || values[0] == 10 || (values[0] == 172 && (16...31).contains(values[1])) || (values[0] == 192 && values[1] == 168) || (values[0] == 169 && values[1] == 254)
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            return withUnsafeBytes(of: ipv6) { bytes in
+                bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
+            }
+        }
+        // Accept only canonical dotted IPv4. An octal spelling such as
+        // 010.0.0.1 may otherwise be opened by the OS as a public address.
+        var ipv4 = in_addr()
+        guard inet_pton(AF_INET, host, &ipv4) == 1 else { return false }
+        let octets = withUnsafeBytes(of: ipv4) { $0.map(String.init).joined(separator: ".") }
+        guard octets == host else { return false }
+        let ip = UInt32(bigEndian: ipv4.s_addr)
+        return ip >> 24 == 127 || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe
     }
 
     static func sameOrigin(_ first: URL, _ second: URL) -> Bool {

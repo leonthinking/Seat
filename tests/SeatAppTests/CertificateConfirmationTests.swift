@@ -131,7 +131,7 @@ final class CertificateConfirmationTests: XCTestCase {
             inspect: { _ in certificate }, libraries: { _, _ in [] }))
         state.login(); try await waitFor { state.challenge != nil }
         let oldID = try XCTUnwrap(state.challenge).id
-        state.kind = .jellyfin; state.approve(oldID)
+        state.source = .jellyfin; state.approve(oldID)
         XCTAssertNil(state.challenge); XCTAssertNil(state.authenticated)
     }
 

@@ -60,7 +60,9 @@ struct SeatProbe {
         var results: [ProbeResult] = []
         do {
             let credentials = try JSONDecoder().decode([String: Credential].self, from: Data(contentsOf: URL(fileURLWithPath: credentialPath)))
-            for kind in ServerKind.allCases {
+            // The managed integration environment provisions these two services only.
+            // Other protocols use --server and its authenticated playback relay.
+            for kind in [ServerKind.emby, .jellyfin] {
                 guard let credential = credentials[kind.rawValue] else { continue }
                 do {
                     let deviceID = "seatsix-probe-\(kind.rawValue)"

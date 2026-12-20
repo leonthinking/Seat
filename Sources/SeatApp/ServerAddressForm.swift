@@ -37,7 +37,7 @@ struct ServerAddressForm: Equatable {
 
     /// Keep keystrokes in place; split components only for a multi-character paste.
     /// The view also calls `updateHost(host)` on submit or when this field loses focus.
-    mutating func editHost(_ input: String) {
+    mutating func editHost(_ input: String, defaultPath: String = "") {
         let difference = input.difference(from: host)
         var insertions = 0
         var removals = 0
@@ -48,7 +48,7 @@ struct ServerAddressForm: Equatable {
             }
         }
         if insertions <= 1 && removals <= 1 { host = input }
-        else { updateHost(input) }
+        else { updateHost(input, defaultPath: defaultPath) }
     }
 
     func endpoint() throws -> ServerEndpoint {
@@ -58,9 +58,10 @@ struct ServerAddressForm: Equatable {
         catch MediaServerError.insecureAddress { throw AddressError.publicHTTP }
     }
 
-    /// Pasting an entire URL replaces every address component, including empty port/path.
+    /// A complete URL replaces the components. Named NAS presets retain the
+    /// required service path when a copied address provides only the authority.
     /// A normal hostname edit leaves the separate port and path controls untouched.
-    mutating func updateHost(_ input: String) {
+    mutating func updateHost(_ input: String, defaultPath: String = "") {
         host = input
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasScheme = value.contains("://")
@@ -70,7 +71,8 @@ struct ServerAddressForm: Equatable {
             : value.contains(":")
         guard hasScheme || hasPort || value.contains("/") else { return }
         do {
-            let parsed = try Self.parse(value, useHTTPS: useHTTPS)
+            var parsed = try Self.parse(value, useHTTPS: useHTTPS)
+            if parsed.path.isEmpty || parsed.path == "/" { parsed.path = defaultPath }
             _ = try parsed.components()
             self = parsed
         } catch {

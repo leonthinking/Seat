@@ -1,6 +1,6 @@
 # Seat
 
-Seat 是一款开源的原生 macOS 播放器，可以连接自己的 Emby 或 Jellyfin 服务器，浏览影片和剧集、搜索片库、收藏影片，并把观看进度同步回服务器。下载版内置 libmpv，在 Mac 上直接解码 MKV、HEVC 等格式。首次使用需要一个可访问的媒体服务器及其账户。
+Seat 是一款开源的原生 macOS 播放器，支持 Emby、Jellyfin、Plex、飞牛私有云、极空间影视、绿联云和 KinoFlow。连接后可浏览影片和剧集、搜索片库、播放及同步观看进度。下载版内置 libmpv，在 Mac 上直接解码 MKV、HEVC 等格式。首次使用需要一个可访问的媒体服务器及其账户。
 
 ## 下载与安装
 
@@ -10,7 +10,7 @@ Seat 是一款开源的原生 macOS 播放器，可以连接自己的 Emby 或 J
 
 1. 打开[最新发行版](https://github.com/leonthinking/Seat/releases/latest)或[官网](https://seat-mac.vercel.app/)，下载对应版本的 DMG。新版本使用 `Seat-版本-arm64.dmg`，v0.1.2 及更早版本沿用 `-universal.dmg` 后缀，v0.1.0 仍使用原名 **SeatSix**。
 2. 打开 DMG，把应用拖到 **Applications（应用程序）**，推出磁盘映像后，从“应用程序”打开。
-3. 首次安装时，点击“添加服务器”，选择 Emby 或 Jellyfin，输入服务器地址与账户，登录后勾选要浏览的媒体库。通过局域网连接时，请允许 macOS 的本地网络访问请求。
+3. 首次安装时，在首页选择服务器类型，或点击“添加服务器”，登录后勾选要浏览的媒体库。Plex 支持网页登录和手动令牌。端口、账号和各项功能的适用范围见[媒体服务器连接指南](docs/media-servers.md)。通过局域网连接时，请允许 macOS 的本地网络访问请求。
 
 发布说明列有签名状态。对于标明 **ad-hoc 签名、未经 Apple 公证** 的版本，先将同一 Release 的 DMG 与 `.dmg.sha256` 下载到同一目录，运行以下命令核对文件。若首次打开时 macOS 提示无法验证开发者，确认下载来源后，可在“系统设置 → 隐私与安全性”中对该应用选择“仍要打开”。在仅包含本次下载文件的目录执行校验。[Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)
 

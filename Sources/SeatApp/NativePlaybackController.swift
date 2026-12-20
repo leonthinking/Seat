@@ -411,7 +411,7 @@ final class NativePlaybackController: ObservableObject {
             if mode == .automatic || connection.certificatePin != nil {
                 // This stream is deliberately available only on this Mac's loopback interface.
                 player.allowsExternalPlayback = false
-                let relay = PinnedPlaybackRelay(sourceURL: negotiated.url, serverURL: connection.baseURL, certificatePin: connection.certificatePin)
+                let relay = try client.playbackRelay(for: negotiated)
                 playbackRelay = relay
                 streamURL = try await relay.start()
                 guard !stopped else { await relay.stop(); return }
@@ -491,7 +491,7 @@ final class NativePlaybackController: ObservableObject {
         } catch {
             guard !stopped else { return }
             preparing = false
-            errorMessage = connection.compatibilityMode ? "影片未能开始播放。请检查连接、证书和媒体格式。" : "影片未能播放。请检查网络、HTTPS 证书及服务器转码能力，或返回详情尝试兼容播放。"
+            errorMessage = connection.directPlayOnly ? "影片未能开始播放。请检查连接、证书和媒体格式。" : "影片未能播放。请检查网络、HTTPS 证书及服务器转码能力，或返回详情尝试兼容播放。"
             if let error = error as? MediaServerError { errorMessage = error.localizedDescription }
             else if let error = error as? LocalPlaybackError { errorMessage = error.localizedDescription }
             await stop()

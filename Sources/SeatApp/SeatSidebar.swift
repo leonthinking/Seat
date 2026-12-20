@@ -177,6 +177,10 @@ struct SeatNavigationEntry: Identifiable {
         .init(destination: .favorites, icon: "heart"),
         .init(destination: .recent, icon: "plus.square.on.square")
     ]
+    static func common(for connection: ServerConnection?) -> [Self] {
+        common.filter { $0.destination.isAvailable(on: connection) }
+    }
+
     static let types: [Self] = [
         .init(destination: .movies, icon: "film"),
         .init(destination: .series, icon: "tv"),
@@ -304,7 +308,7 @@ struct SeatSidebar: View {
                 VStack(alignment: .leading, spacing: SeatSidebarMetrics.rowSpacing) {
                     groupHeading("常用", icon: "play.rectangle", id: "media-header", section: .common)
                     if disclosure.isExpanded(.common) {
-                        ForEach(SeatNavigationEntry.common) { entry in
+                        ForEach(SeatNavigationEntry.common(for: model.connection)) { entry in
                             if entry.destination == .home || model.connection != nil {
                                 navigation(entry.destination.title, icon: entry.icon, destination: entry.id)
                             }

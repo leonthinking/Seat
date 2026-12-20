@@ -5,6 +5,19 @@ import SeatCore
 
 @MainActor
 final class UserStateProbeTests: XCTestCase {
+    func testUnsupportedServersNeverRunMediaBrowserStateProbes() async throws {
+        for kind in [ServerKind.plex, .fnos, .zspace, .kinoflow] {
+            let server = ServerConnection(kind: kind, name: "Fixture", baseURL: URL(string: "https://fixture.invalid")!,
+                serverID: "fixture", userID: "account", username: "viewer")
+            let api = MediaServerClient(connection: server, token: "fixture-token", deviceID: "test")
+            let result = await UserStateProbe.verify(client: api, token: "fixture-token", libraries: [],
+                                                      movieID: "1", seriesID: "2")
+            XCTAssertEqual(result["passed"] as? Bool, false)
+            XCTAssertEqual(result["mutationAttemptCount"] as? Int, 0)
+            XCTAssertFalse(String(describing: result).contains("fixture-token"))
+        }
+    }
+
     func testCompleteRoundTripChecksFullCatalogAndRestoresEntireState() async throws {
         let fixture = try Fixture()
         var saved: [[String: Any]] = []

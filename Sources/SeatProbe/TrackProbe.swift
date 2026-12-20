@@ -13,7 +13,7 @@ enum TrackProbe {
         let original = Double(item.userData.playbackPositionTicks) / 10_000_000
         let plan = try await client.playbackPlan(item: item, startTicks: item.userData.playbackPositionTicks, capability: .localDecoder)
         guard plan.method == .directPlay else { throw ProbeFailure(message: "音轨字幕验证不允许触发服务器转码") }
-        let relay = PinnedPlaybackRelay(sourceURL: plan.url, serverURL: client.connection.baseURL, certificatePin: client.connection.certificatePin)
+        let relay = try client.playbackRelay(for: plan)
         let engine = try LocalPlaybackEngine()
         engine.setVolume(0)
         var reporter: PlaybackReporter?
@@ -92,7 +92,7 @@ enum TrackProbe {
             }
             let nextPlan = try await client.playbackPlan(item: remote, startTicks: remote.userData.playbackPositionTicks, capability: .localDecoder)
             guard nextPlan.method == .directPlay else { throw ProbeFailure(message: "续播意外触发服务器转码") }
-            let nextRelay = PinnedPlaybackRelay(sourceURL: nextPlan.url, serverURL: client.connection.baseURL, certificatePin: client.connection.certificatePin)
+            let nextRelay = try client.playbackRelay(for: nextPlan)
             resumedRelay = nextRelay
             let next = try LocalPlaybackEngine()
             resumedEngine = next

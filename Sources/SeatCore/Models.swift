@@ -1,9 +1,26 @@
 import Foundation
 
 public enum ServerKind: String, Codable, CaseIterable, Identifiable, Sendable {
-    case emby, jellyfin
+    case emby, jellyfin, plex, fnos, zspace, ugreen, kinoflow
     public var id: String { rawValue }
-    public var name: String { self == .emby ? "Emby" : "Jellyfin" }
+    public var name: String {
+        switch self {
+        case .emby: return "Emby"
+        case .jellyfin: return "Jellyfin"
+        case .plex: return "Plex"
+        case .fnos: return "飞牛私有云"
+        case .zspace: return "极空间影视"
+        case .ugreen: return "绿联云"
+        case .kinoflow: return "KinoFlow"
+        }
+    }
+
+    var isMediaBrowserPreset: Bool { [.fnos, .zspace, .ugreen, .kinoflow].contains(self) }
+    var usesStaticStream: Bool { [.fnos, .zspace, .kinoflow].contains(self) }
+    public func acceptsEndpoint(_ url: URL) -> Bool {
+        self != .kinoflow || KinoFlowRedirect.acceptsServer(url)
+    }
+    public var supportsFavorites: Bool { ![.plex, .fnos, .zspace, .kinoflow].contains(self) }
 }
 
 public struct ServerConnection: Codable, Identifiable, Equatable, Sendable {
@@ -15,12 +32,15 @@ public struct ServerConnection: Codable, Identifiable, Equatable, Sendable {
     public var userID: String
     public var username: String
     public var libraryIDs: [String]
+    // Older connections persist the generic Emby subset separately from kind.
     public var compatibilityMode: Bool
+    public var directPlayOnly: Bool { compatibilityMode || kind == .plex || kind.isMediaBrowserPreset }
+    public var usesCatalogResume: Bool { compatibilityMode || kind == .fnos || kind == .zspace }
     public var certificatePin: CertificatePin?
     public init(id: UUID = UUID(), kind: ServerKind, name: String, baseURL: URL, serverID: String, userID: String, username: String, libraryIDs: [String] = [], compatibilityMode: Bool = false, certificatePin: CertificatePin? = nil) {
         self.id = id; self.kind = kind; self.name = name; self.baseURL = baseURL
         self.serverID = serverID; self.userID = userID; self.username = username; self.libraryIDs = libraryIDs
-        self.compatibilityMode = compatibilityMode
+        self.compatibilityMode = kind == .ugreen || ([.emby, .jellyfin].contains(kind) && compatibilityMode)
         self.certificatePin = certificatePin
     }
     enum CodingKeys: String, CodingKey { case id, kind, name, baseURL, serverID, userID, username, libraryIDs, compatibilityMode, certificatePin }
@@ -34,7 +54,8 @@ public struct ServerConnection: Codable, Identifiable, Equatable, Sendable {
         userID = try values.decode(String.self, forKey: .userID)
         username = try values.decode(String.self, forKey: .username)
         libraryIDs = try values.decodeIfPresent([String].self, forKey: .libraryIDs) ?? []
-        compatibilityMode = try values.decodeIfPresent(Bool.self, forKey: .compatibilityMode) ?? false
+        let legacyMode = try values.decodeIfPresent(Bool.self, forKey: .compatibilityMode) ?? false
+        compatibilityMode = kind == .ugreen || ([.emby, .jellyfin].contains(kind) && legacyMode)
         certificatePin = try values.decodeIfPresent(CertificatePin.self, forKey: .certificatePin)
     }
 }
@@ -64,6 +85,12 @@ public struct MediaUserData: Decodable, Equatable, Sendable {
     public var playbackPositionTicks: Int64
     public var played: Bool
     public var isFavorite: Bool
+    // PMS reports completed views and the current rewatch as independent values.
+    // A stale offset on an already watched MediaBrowser item must still be ignored.
+    var permitsRewatchProgress = false
+    public var resumePositionTicks: Int64 {
+        played && !permitsRewatchProgress ? 0 : max(0, playbackPositionTicks)
+    }
     /// A missing flag still displays as false, but cannot confirm a server mutation.
     public private(set) var playedKnown: Bool
     public private(set) var isFavoriteKnown: Bool
@@ -109,6 +136,7 @@ public struct MediaStream: Decodable, Equatable, Sendable {
     public var sampleRate: Int?
     public var bitRate: Int?
     public var colorSpace: String?
+    init() {}
     enum CodingKeys: String, CodingKey {
         case aspectRatio = "AspectRatio", frameRate = "RealFrameRate", averageFrameRate = "AverageFrameRate", channels = "Channels", channelLayout = "ChannelLayout", sampleRate = "SampleRate", bitRate = "BitRate", colorSpace = "ColorSpace"
         case type = "Type", codec = "Codec", index = "Index", width = "Width", height = "Height", language = "Language", displayTitle = "DisplayTitle", bitDepth = "BitDepth", profile = "Profile", title = "Title", isExternal = "IsExternal", isTextSubtitleStream = "IsTextSubtitleStream", isDefault = "IsDefault", isForced = "IsForced", deliveryURL = "DeliveryUrl" }
@@ -155,6 +183,7 @@ public struct MediaSource: Decodable, Identifiable, Equatable, Sendable {
     public var transcodingURL: String?
     public var mediaStreams: [MediaStream]?
     public var size: Int64?
+    init(id: String) { self.id = id }
     enum CodingKeys: String, CodingKey {
         case size = "Size"
         case id = "Id", name = "Name", container = "Container", path = "Path", protocolName = "Protocol", runTimeTicks = "RunTimeTicks", requiresOpening = "RequiresOpening", supportsDirectPlay = "SupportsDirectPlay", supportsDirectStream = "SupportsDirectStream", supportsTranscoding = "SupportsTranscoding", directStreamURL = "DirectStreamUrl", transcodingURL = "TranscodingUrl", mediaStreams = "MediaStreams"
@@ -184,6 +213,10 @@ public struct MediaCredit: Decodable, Equatable, Sendable {
     public let type: String?
 
     public let portraitSource: MediaArtworkSource?
+
+    init(name: String, role: String?, type: String?) {
+        self.name = name; self.role = role; self.type = type; portraitSource = nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case name = "Name", role = "Role", type = "Type", id = "Id", portraitTag = "PrimaryImageTag"
@@ -236,6 +269,26 @@ public struct MediaItem: Decodable, Identifiable, Equatable, Sendable {
     public var indexNumber: Int?
     public var indexNumberEnd: Int?
     public var parentIndexNumber: Int?
+    init(id: String, name: String, type: String) {
+        self.id = id; self.name = name; self.type = type
+        people = []; mediaStreams = []; genres = []; mediaSources = []; imageTags = [:]
+        backdropImageTags = []; parentBackdropImageTags = []
+        userData = MediaUserData(playedKnown: false, isFavoriteKnown: false, playbackPositionKnown: false)
+    }
+
+    /// Reject a stale episode key that now identifies a different show, season
+    /// or episode. Some detail responses legitimately omit one of these fields.
+    func matchesPlaybackTarget(_ original: MediaItem) -> Bool {
+        guard id == original.id, type == original.type else { return false }
+        guard type == "Episode" else { return true }
+        func consistent<T: Equatable>(_ lhs: T?, _ rhs: T?) -> Bool {
+            lhs == nil || rhs == nil || lhs == rhs
+        }
+        return consistent(seriesID, original.seriesID) && consistent(seasonID, original.seasonID)
+            && consistent(parentID, original.parentID) && consistent(indexNumber, original.indexNumber)
+            && consistent(parentIndexNumber, original.parentIndexNumber)
+    }
+
     public var isPlayable: Bool { ["Movie", "Episode", "Video"].contains(type) }
     public var durationSeconds: Double { Double(runTimeTicks ?? 0) / 10_000_000 }
     enum CodingKeys: String, CodingKey {
@@ -324,6 +377,9 @@ public struct MediaPage: Decodable, Sendable {
     public var items: [MediaItem]
     public var totalRecordCount: Int
     public var startIndex: Int
+    init(items: [MediaItem], totalRecordCount: Int, startIndex: Int) {
+        self.items = items; self.totalRecordCount = totalRecordCount; self.startIndex = startIndex
+    }
     enum CodingKeys: String, CodingKey { case items = "Items", totalRecordCount = "TotalRecordCount", startIndex = "StartIndex" }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -381,14 +437,18 @@ public enum MediaServerError: Error, LocalizedError, Equatable, Sendable {
     case invalidAddress, insecureAddress, wrongServerKind, invalidResponse, unsupportedMedia, unsupportedCompatibilityMedia, unsupportedLocalMedia, externalStream, invalidScope, reportingUncertain, invalidReportingState
     case httpStatus(Int)
     case network
-    case subtitleTooLarge
+    case subtitleTooLarge, directPlayUnavailable, plexServerMismatch, invalidPlexToken, webPage
     case certificate(CertificateTrustError)
     public var errorDescription: String? {
         switch self {
         case .invalidAddress: return "请输入完整的 HTTP 或 HTTPS 服务器地址；地址不能包含账户、查询参数或锚点。"
         case .insecureAddress: return "公网连接必须使用 HTTPS。局域网 HTTP 连接需勾选允许明文连接。"
-        case .wrongServerKind: return "服务器类型不匹配，请检查 Emby / Jellyfin 选择。"
+        case .wrongServerKind: return "服务器类型不匹配，请检查所选服务和地址。"
+        case .directPlayUnavailable: return "此服务器仅支持原片直放。请检查原片权限、文件格式，或选择其他版本。"
+        case .plexServerMismatch: return "此地址返回的 Plex 服务器与所选服务器不一致。请重新选择连接地址。"
+        case .invalidPlexToken: return "请输入有效的 Plex 服务器令牌，或通过 Plex 账号登录。"
         case .invalidResponse: return "服务器返回了无法识别的数据。"
+        case .webPage: return "服务器返回了网页，请检查媒体服务地址、端口和路径。"
         case .unsupportedMedia: return "此资源无法使用当前播放模式。请尝试兼容播放，或检查服务器转码权限。"
         case .unsupportedCompatibilityMedia: return "此 Emby 兼容服务未提供当前播放引擎可用的原始媒体资源。请检查文件格式或选择其他版本。"
         case .unsupportedLocalMedia: return "此资源无法使用本地解码播放。请检查媒体格式、原始文件访问权限，或选择其他版本；不会请求服务器转码。"
@@ -396,7 +456,7 @@ public enum MediaServerError: Error, LocalizedError, Equatable, Sendable {
         case .invalidScope: return "所选媒体库不在当前连接的访问范围中。"
         case .reportingUncertain: return "服务器进度同步未确认；本次播放不再自动回写，请保留本机进度。"
         case .invalidReportingState: return "播放会话状态无效。"
-        case .httpStatus(401): return "登录已失效，或用户名与密码不正确。"
+        case .httpStatus(401): return "登录已失效，或账号、密码或访问令牌不正确。"
         case .httpStatus(403): return "当前账户没有执行此操作的权限。"
         case .httpStatus(404): return "未找到服务器接口或影片，请检查地址及媒体库。"
         case .httpStatus: return "服务器暂时无法完成请求，请稍后重试。"
