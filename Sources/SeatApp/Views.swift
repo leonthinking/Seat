@@ -1753,6 +1753,7 @@ private struct ContinueCard: View {
     @State private var hovered = false
     @FocusState private var resumeFocused: Bool
     var body: some View {
+        let status = BrowsePresentation.continueStatus(item, compatibilityMode: model.connection?.compatibilityMode == true)
         VStack(alignment: .leading, spacing: 0) {
             Button { model.resumeWatching(item) } label: {
                 MediaPoster(model: model, item: item, role: .landscape)
@@ -1772,18 +1773,18 @@ private struct ContinueCard: View {
             }.buttonStyle(.plain)
                 .focused($resumeFocused)
                 .onHover { hovered = $0 }
-                .accessibilityLabel("继续观看 \(item.seriesName ?? item.name)，\(BrowsePresentation.continueSubtitle(item))")
+                .accessibilityLabel("继续观看 \(item.seriesName ?? item.name)，\(status.subtitle)")
                 .accessibilityIdentifier("resume-\(item.id)")
                 .disabled(model.launchingPlayback || model.resumeLoadingID != nil || model.userStateBusy || model.userStateNeedsRefresh)
             GeometryReader { geometry in
                 Rectangle().fill(Color.primary.opacity(0.13))
-                Rectangle().fill(appearance.isLight ? appearance.accentText : SeatStyle.accent).frame(width: geometry.size.width * (item.isPlayable ? EpisodeDisplay.progress(item) : 0))
+                Rectangle().fill(appearance.isLight ? appearance.accentText : SeatStyle.accent).frame(width: geometry.size.width * status.progress)
             }.frame(height: 2)
             DetailEntryButton(model: model, item: item, kind: kind) {
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(item.type == "Episode" ? (item.seriesName ?? item.name) : item.name).font(.system(size: 13, weight: .medium)).lineLimit(1).shelfRefreshRegion()
-                        Text(BrowsePresentation.continueSubtitle(item)).shelfRefreshRegion().font(.system(size: 11)).foregroundStyle(appearance.secondaryText).lineLimit(1)
+                        Text(status.subtitle).shelfRefreshRegion().font(.system(size: 11)).foregroundStyle(appearance.secondaryText).lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(appearance.secondaryText)

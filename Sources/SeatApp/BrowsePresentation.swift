@@ -15,14 +15,34 @@ enum BrowsePresentation {
         return episode.map { "播放 · \($0)" } ?? "播放影片"
     }
 
-    static func continueSubtitle(_ item: MediaItem) -> String {
+    static func continueStatus(_ item: MediaItem, compatibilityMode: Bool) -> (subtitle: String, progress: Double) {
         // A series summary is not an episode clock. Resolve it before showing a time.
-        guard item.isPlayable else { return "确认分集后继续观看" }
-        let position = Double(max(0, item.userData.playbackPositionTicks)) / 10_000_000
-        let clock = item.durationSeconds > position
-            ? "剩余 " + durationText(item.durationSeconds - position)
-            : "已观看 " + durationText(position)
-        return item.type == "Episode" ? EpisodeDisplay.number(item) + " · " + clock : clock
+        guard item.isPlayable else { return ("确认分集后继续观看", 0) }
+        let position = max(0, item.userData.playbackPositionTicks)
+        let duration: Int64?
+        if compatibilityMode {
+            // A UGREEN catalog can change its runtime after a fractional progress
+            // report. The older Emby-compatible connection uses the same catalog.
+            let source = item.mediaSources.count == 1 ? item.mediaSources.first : nil
+            duration = source.flatMap {
+                $0.supportsDirectPlay != false && MediaServerClient.isPlaybackCandidate($0) ? $0.runTimeTicks : nil
+            }
+        } else {
+            duration = item.runTimeTicks
+        }
+
+        let clock: String
+        let progress: Double
+        if let duration, duration > position {
+            clock = "剩余 " + durationText(Double(duration - position) / 10_000_000)
+            progress = Double(position) / Double(duration)
+        } else {
+            clock = "已观看 " + durationText(Double(position) / 10_000_000)
+            // Keep the catalog's approximate progress bar without claiming a precise countdown.
+            progress = EpisodeDisplay.progress(item)
+        }
+        let subtitle = item.type == "Episode" ? EpisodeDisplay.number(item) + " · " + clock : clock
+        return (subtitle, progress)
     }
 
     static func filterSummary(query: String, year: Int?, genre: String?, watched: LibraryWatchFilter,

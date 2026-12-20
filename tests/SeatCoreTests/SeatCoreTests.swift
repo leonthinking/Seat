@@ -259,6 +259,29 @@ final class SeatCoreTests: XCTestCase {
         XCTAssertFalse(try JSONDecoder().decode(ServerConnection.self, from: JSONSerialization.data(withJSONObject: oldJSON)).compatibilityMode)
     }
 
+    func testUGREENReportsSubsecondPositionAndSelectedVersionRuntimeUnchanged() async throws {
+        let recorder = self.recorder!
+        StubURLProtocol.handler = { request in
+            recorder.append(request)
+            return StubResponse(status: 204, data: Data())
+        }
+        let connection = ServerConnection(kind: .ugreen, name: "NAS", baseURL: URL(string: "https://media.example/emby")!,
+                                          serverID: "server", userID: "viewer", username: "u", libraryIDs: ["1"])
+        let client = MediaServerClient(connection: connection, token: "fixture", deviceID: "test", session: session)
+        let plan = PlaybackPlan(itemID: "movie", mediaSourceID: "cut", playSessionID: "session",
+                                url: URL(string: "https://media.example/emby/movie.mp4")!, method: .directPlay,
+                                resumeTicks: 3_700_000_000, runtimeTicks: 10_000_000_000)
+        let reporter = PlaybackReporter(client: client, plan: plan)
+        let stop: Int64 = plan.resumeTicks + 69_600_000
+        try await reporter.start(positionTicks: plan.resumeTicks)
+        try await reporter.progress(positionTicks: stop, isPaused: true)
+        try await reporter.stop(positionTicks: stop)
+        let reports = try recorder.requests.map { try $0.jsonBody() }
+        XCTAssertEqual(reports.compactMap { $0["MediaSourceId"] as? String }, ["cut", "cut", "cut"])
+        XCTAssertEqual(reports.compactMap { $0["PositionTicks"] as? Int64 }, [plan.resumeTicks, stop, stop])
+        XCTAssertEqual(reports.compactMap { $0["RunTimeTicks"] as? Int64 }, Array(repeating: 10_000_000_000, count: 3))
+    }
+
     func testCompatibilityUsesReturnedPathPreservesQueryAndIncludesRuntime() async throws {
         let recorder = self.recorder!
         var response = Self.playbackJSON(direct: true)
