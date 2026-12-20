@@ -448,18 +448,17 @@ final class BrowseViewLayoutTests: XCTestCase {
             let host = makeHost(model: model, size: NSSize(width: 1220, height: 820),
                                 artworkReport: { reportedArtwork = $0 }, sidebarReport: { sidebarFrames = $0 })
             defer { host.window.contentViewController = nil; host.window.close() }
+            // A visible host receives display updates while the first image arrives.
+            host.window.setContentSize(NSSize(width: 1220, height: 820))
+            host.window.orderFront(nil)
             try await settle(host.controller.view)
             let neutral = try sampleBackgroundColor(host.controller.view)
             model.refresh()
-            // The first sidebar draw can occur after the artwork was reported.
-            try await waitUntil("The reported artwork must reach the sidebar") {
-                guard reportedArtwork != nil, let tint = try? self.sampleBackgroundColor(host.controller.view)
-                else { return false }
+            try await waitForInitialSidebar(in: host.controller.view, model: model, artwork: { reportedArtwork }) { tint in
                 if color == .red { return tint.redComponent > tint.blueComponent + 0.03 }
                 if color == .blue { return tint.blueComponent > tint.redComponent + 0.03 }
                 return tint.redComponent > 0.68
             }
-            try await settle(host.controller.view)
             XCTAssertTrue(reportedArtwork?.matches(scope: HomeArtworkScope(model: model)) == true)
             func probe(in view: NSView) -> HomeCarouselScrollInput.Probe? {
                 (view as? HomeCarouselScrollInput.Probe) ?? view.subviews.lazy.compactMap { probe(in: $0) }.first
@@ -3432,18 +3431,8 @@ final class BrowseViewLayoutTests: XCTestCase {
         assertSameColor(try sampleBackgroundColor(view), neutral, "The pending banner must not reveal the previous red")
         pending.resume()
         released = true
-        // SwiftUI can publish the banner a layout pass before the window
-        // accepts it. An offscreen host has no display link to flush that pass.
-        try await waitUntil("The visible banner and window agree on the new home artwork") {
-            view.layoutSubtreeIfNeeded()
-            return banner?.itemID == newID && cold.windowPalette?.itemID == newID
-                && cold.windowPalette?.source == .recommendation && cold.windowPalette?.sidebarField != nil
-        }
-        try await settleNavigationChange(view)
-        try await waitUntil("The new banner has painted the sidebar before leaving Home") {
-            view.layoutSubtreeIfNeeded()
-            guard let tint = try? self.sampleBackgroundColor(view) else { return false }
-            return tint.blueComponent > tint.redComponent + 0.03
+        try await waitForInitialSidebar(in: view, model: cold, expectedID: newID, artwork: { banner }) { tint in
+            tint.blueComponent > tint.redComponent + 0.03
         }
         let blue = try sampleBackgroundColor(view)
         XCTAssertGreaterThan(blue.blueComponent - blue.redComponent, 0.03, "The reopened sidebar follows its new blue banner")
@@ -3664,6 +3653,28 @@ final class BrowseViewLayoutTests: XCTestCase {
         let image = try XCTUnwrap(artwork.image.cgImage(forProposedRect: nil, context: nil, hints: nil))
         let bitmap = NSBitmapImageRep(cgImage: image)
         return try renderedColor(bitmap, at: CGPoint(x: 0.5, y: 0.5), viewSize: NSSize(width: 1, height: 1))
+    }
+
+    @MainActor
+    private func waitForInitialSidebar(in view: NSView, model: ApplicationModel, expectedID: String? = nil,
+                                       artwork: @escaping @MainActor () -> HomeArtworkSnapshot?,
+                                       matches: @escaping @MainActor (NSColor) -> Bool) async throws {
+        // A banner can report before the window accepts it. Do not cache a
+        // bitmap until the window has committed that same visible image.
+        try await waitUntil("The current home artwork supplies the window and sidebar") {
+            view.layoutSubtreeIfNeeded()
+            guard let banner = artwork(), let palette = model.windowPalette else { return false }
+            return (expectedID == nil || expectedID == banner.itemID) && banner.itemID == palette.itemID
+                && banner.matches(scope: HomeArtworkScope(model: model)) && banner.scope == palette.scope
+                && banner.accessRevision == palette.accessRevision && palette.source == .recommendation
+                && palette.sidebarField != nil
+        }
+        try await settleNavigationChange(view)
+        try await waitUntil("The sidebar must show the current recommendation before leaving Home") {
+            view.layoutSubtreeIfNeeded()
+            guard let tint = try? self.sampleBackgroundColor(view) else { return false }
+            return matches(tint)
+        }
     }
 
     @MainActor
