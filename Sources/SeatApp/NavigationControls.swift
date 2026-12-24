@@ -9,6 +9,7 @@ struct DetailFocusContext {
 }
 
 struct ContentOverflowMenu<Actions: View>: View {
+    @Environment(\.colorScheme) private var scheme
     let name: String
     let side: CGFloat
     @ViewBuilder var actions: () -> Actions
@@ -27,13 +28,18 @@ struct ContentOverflowMenu<Actions: View>: View {
     // SwiftUI padding alone leaves only the small glyph responsive.
     private var menuImage: NSImage? {
         guard let symbol = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil) else { return nil }
+        let ink = scheme == .light ? NSColor.black : NSColor.white
         let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { bounds in
             let glyph = NSRect(origin: NSPoint(x: bounds.midX - symbol.size.width / 2,
                                                y: bounds.midY - symbol.size.height / 2), size: symbol.size)
             symbol.draw(in: glyph)
+            // A borderless AppKit menu can inherit the window's appearance
+            // even when the current piece of artwork needs the opposite ink.
+            ink.setFill()
+            bounds.fill(using: .sourceIn)
             return true
         }
-        image.isTemplate = true
+        image.isTemplate = false
         image.accessibilityDescription = name
         return image
     }
@@ -55,71 +61,88 @@ extension EnvironmentValues {
 struct DetailEntryButton<Label: View>: View {
     enum Appearance { case card, action }
 
-    @ObservedObject var model: ApplicationModel
+    // Only the fallback activation path uses the model. The caller supplies
+    // the current item and label, including same-ID metadata changes.
+    let model: ApplicationModel
     let item: MediaItem
     let kind: String
     var showsSeries = false
-    var beforeOpen: () -> Void = {}
-    var focusChanged: (Bool) -> Void = { _ in }
+    var beforeOpen: (() -> Void)? = nil
+    var focusChanged: ((Bool) -> Void)? = nil
     var accessibilityName: String? = nil
     var accessibilityID: String? = nil
     var keyboardFocusRequest: LibraryKeyboardFocusRequest? = nil
-    var consumeKeyboardFocus: (UUID) -> Bool = { _ in false }
+    var consumeKeyboardFocus: ((UUID) -> Bool)? = nil
     var keyboardMove: ((MoveCommandDirection) -> Void)? = nil
     var activationAllowed = true
     var appearance: Appearance = .card
-    @ViewBuilder let label: () -> Label
+    @ViewBuilder var label: Label
     @Environment(\.detailInteractionActions) private var actions
     @Environment(\.detailFocusContext) private var focusContext
     @Environment(\.isEnabled) private var isEnabled
     @FocusState private var focused: Bool
+    @State private var pendingKeySource: String?
     private var sourceID: String { DetailSourceKey(kind: kind, itemID: item.id).id }
 
-    @ViewBuilder var body: some View {
-        if let keyboardMove {
-            control.onMoveCommand { direction in
-                guard focused, isEnabled else { return }
-                keyboardMove(direction)
-            }
-        } else {
-            control
+    var body: some View {
+        // A conditional view here would replace the whole button (including
+        // its loaded poster) when the library relinquishes keyboard input.
+        control.onMoveCommand(perform: moveCommand)
+    }
+
+    private var moveCommand: ((MoveCommandDirection) -> Void)? {
+        guard let keyboardMove else { return nil }
+        return { direction in
+            guard focused, isEnabled else { return }
+            keyboardMove(direction)
         }
     }
 
     @ViewBuilder private var styledButton: some View {
-        let button = Button(action: activate) { label() }
+        let button = Button(action: activate) { label }
         switch appearance {
         case .card:
             button.buttonStyle(SeatPressButtonStyle())
         case .action:
-            button.seatGlassButton()
-                .buttonBorderShape(.capsule)
+            button.buttonStyle(DetailSecondaryButtonStyle()).fixedSize()
         }
     }
 
     private var control: some View {
-        styledButton
-        .accessibilityLabel(accessibilityName ?? "查看 \(item.name) 详情")
+        let sourceID = self.sourceID
+        // A new focus request should start work only on its target card.
+        let keyboardID = keyboardFocusRequest?.itemID == item.id ? keyboardFocusRequest?.id : nil
+        let returnID = focusContext.request?.sourceID == sourceID ? focusContext.request?.id : nil
+        return styledButton
+        .accessibilityLabel(accessibilityName ?? "查看 \(BrowsePresentation.detailName(item)) 详情")
+        .accessibilityValue(accessibilityName == nil ? BrowsePresentation.accessibilityStatus(item) : "")
         .accessibilityIdentifier(accessibilityID ?? "detail-entry-\(sourceID)")
         .focusable()
         .focused($focused)
-        .onKeyPress(keys: [.return, .space]) { _ in
-            guard focused, isEnabled else { return .ignored }
-            activate()
+        .onKeyPress(keys: [.return, .space], phases: .down) { _ in
+            guard focused, isEnabled, activationAllowed else { return .ignored }
+            // AppKit can deliver Return while SwiftUI is updating its focus
+            // graph. Publish navigation only after that update has settled.
+            pendingKeySource = sourceID
             return .handled
+        }
+        .onChange(of: pendingKeySource) { _, target in
+            guard let target else { return }
+            pendingKeySource = nil
+            guard focused, isEnabled, target == sourceID else { return }
+            activate()
         }
         .detailSource(id: sourceID)
         .onChange(of: focused) { _, value in
-            focusChanged(value)
+            focusChanged?(value)
             if value { focusContext.cancel() }
         }
-        .task(id: keyboardFocusRequest?.id) {
-            guard !Task.isCancelled, isEnabled,
-                  let request = keyboardFocusRequest, request.itemID == item.id else { return }
-            if consumeKeyboardFocus(request.id) { focused = true }
+        .task(id: keyboardID) {
+            guard let keyboardID, !Task.isCancelled, isEnabled else { return }
+            if consumeKeyboardFocus?(keyboardID) == true { focused = true }
         }
-        .task(id: focusContext.request?.id) {
-            guard focusContext.request?.sourceID == sourceID, isEnabled else { return }
+        .task(id: returnID) {
+            guard returnID != nil, isEnabled else { return }
             let responder = NSApp.keyWindow?.firstResponder
             // Let the existing scroll-restoration bridge settle first. A user
             // who has already focused another control takes precedence.
@@ -131,7 +154,7 @@ struct DetailEntryButton<Label: View>: View {
 
     private func activate() {
         guard activationAllowed else { return }
-        beforeOpen()
+        beforeOpen?()
         if showsSeries {
             if let action = actions.showSeries { action(item, sourceID, focused) }
             else { model.showSeries(for: item) }
@@ -157,15 +180,12 @@ struct SeatPressButtonStyle: ButtonStyle {
 struct SeatSidebarToggle: View {
     let collapsed: Bool
     let toggle: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
 
     private var title: String { collapsed ? "显示侧边栏" : "隐藏侧边栏" }
 
     var body: some View {
         Button(action: toggle) {
-            // A light sidebar can sit inside an otherwise dark toolbar.
-            // Resolve the glyph locally instead of inheriting its primary ink.
-            NavigationToolbarIcon(symbol: "sidebar.leading", ink: colorScheme == .light ? .black : .white)
+            Label(title, systemImage: "sidebar.leading").navigationIconLabel()
         }
         .navigationIconButton()
         .accessibilityLabel(title)

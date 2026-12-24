@@ -56,6 +56,12 @@ final class PlaybackWindowBehaviorTests: XCTestCase {
         XCTAssertEqual(window.title, controller.item.name)
         XCTAssertTrue(window.isMovable)
         let content = try XCTUnwrap(window.contentView)
+        func pointerAreas(in view: NSView) -> [NSTrackingArea] {
+            view.trackingAreas.filter { $0.owner is PlaybackInteractionController }
+        }
+        XCTAssertEqual(pointerAreas(in: content).count, 1)
+        let area = try XCTUnwrap(pointerAreas(in: content).first)
+        XCTAssertTrue(area.options.contains([.mouseEnteredAndExited, .activeAlways, .inVisibleRect]))
         let threshold = PlaybackWindowGeometry.minimumTitlebarInfoWidth
         for size in [NSSize(width: 930, height: 480), NSSize(width: 270, height: 540),
                      NSSize(width: threshold - 1, height: 560), NSSize(width: threshold, height: 560)] {
@@ -82,6 +88,10 @@ final class PlaybackWindowBehaviorTests: XCTestCase {
         let previousView = window.titlebarAccessoryViewControllers.first?.view
         let replacement = try makeController()
         owner.replaceController(replacement)
+        XCTAssertTrue(pointerAreas(in: content).isEmpty)
+        let replacementAreas = pointerAreas(in: try XCTUnwrap(window.contentView))
+        XCTAssertEqual(replacementAreas.count, 1)
+        XCTAssertFalse(replacementAreas.first === area)
         XCTAssertEqual(window.titlebarAccessoryViewControllers.count, 1)
         XCTAssertFalse(window.titlebarAccessoryViewControllers.first?.view === previousView)
         XCTAssertNil(previousView?.window)

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 import SeatCore
 import SeatPlayback
@@ -6,6 +7,124 @@ import SeatPlayback
 
 @MainActor
 final class PlaybackPreferenceControllerTests: XCTestCase {
+    func testPausedAISubtitlesUseCurrentTracksAndClearBeforeEpisodeSwitch() async throws {
+        _ = NSApplication.shared
+        guard LocalPlaybackEngine.isAvailable, #available(macOS 15, *) else {
+            XCTAssertFalse(SettingsPage.availablePages.contains(.aiSubtitles))
+            return
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let movie = try fixture(directory, languageTracks: true)
+        let connection = ServerConnection(kind: .emby, name: "test", baseURL: URL(string: "https://example.test")!,
+                                          serverID: "s", userID: "u", username: "test")
+        let item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"e1","Name":"Episode","Type":"Episode","SeriesId":"s1"}"#.utf8))
+        var defaults = ApplicationPreferences()
+        defaults.subtitleMode = .preferredLanguage
+        defaults.preferredSubtitleLanguage = .english
+        defaults.aiSubtitles.target = .simplified
+        let session = AISubtitleSession(defaults: defaults, recognize: { url, id, _, locale in
+            XCTAssertEqual(url, movie)
+            return [.init(start: 0, end: 10, text: "\(id) \(locale.identifier)")]
+        }, checkTranslation: { _ in .installed })
+        let controller = NativePlaybackController(item: item, connection: connection,
+            client: MediaServerClient(connection: connection, token: "", deviceID: "fixture"),
+            applicationPreferences: defaults, aiSubtitles: session) { _, _ in true }
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0)
+        try await engine.load(url: movie, startSeconds: 3)
+        await controller.restorePreferences(engine: engine, mediaSourceID: "cut", streamURL: movie)
+        controller.preparing = false
+        controller.sample()
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertTrue(controller.canExportFrame)
+        XCTAssertEqual(engine.snapshot.subtitleText, "Embedded caption")
+        XCTAssertFalse(session.selection.enabled)
+        XCTAssertNil(session.translationRequest)
+        var enabled = session.selection
+        enabled.translate = true
+        var selectionPublished = false
+        let observation = controller.objectWillChange.sink { selectionPublished = true }
+        controller.configureAISubtitles(enabled)
+        observation.cancel()
+        XCTAssertTrue(selectionPublished, "Changing the selection must also update the paused player's menu")
+        func waitFor(_ test: () -> Bool) async throws {
+            let limit = ContinuousClock.now + .seconds(3)
+            while !test() && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(test())
+        }
+        try await waitFor { session.translationRequest != nil }
+        let first = try XCTUnwrap(session.translationRequest)
+        XCTAssertEqual(first.text, "Embedded caption")
+        XCTAssertEqual(first.pair.source, .english)
+        await controller.selectSubtitleTrack(try XCTUnwrap(engine.snapshot.subtitleTracks.last?.id))
+        try await waitFor { session.translationRequest?.pair.source == .japanese }
+        let second = try XCTUnwrap(session.translationRequest)
+        session.finish(first, result: "过期")
+        XCTAssertNil(session.translatedText)
+        session.finish(second, result: "切换后字幕")
+        XCTAssertEqual(session.translatedText, "切换后字幕")
+        XCTAssertEqual(controller.captionSource, .language(second.pair.source))
+        XCTAssertFalse(controller.playbackDefaults.aiSubtitles.translateByDefault)
+
+        // Measure a real hosted player with an episode header, a persistent
+        // progress warning and the controls on either edge of a narrow window.
+        controller.markUncertain()
+        controller.nextEpisodeMessage = "下一集加载失败，请稍后重试。"
+        let interaction = PlaybackInteractionController()
+        var frames: [String: CGRect] = [:]
+        let host = NSHostingController(rootView: PlaybackContent(controller: controller, interaction: interaction)
+            .background(SeatSidebarGeometry(id: "stage"))
+            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 320, height: 460),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        window.setContentSize(.init(width: 320, height: 460))
+        window.orderFront(nil)
+        defer { window.contentViewController = nil; window.close() }
+        for top in [true, false] {
+            interaction.controlsAtTop = top
+            for _ in 0..<4 {
+                host.view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let dock = try XCTUnwrap(frames["hud-dock"])
+            let caption = try XCTUnwrap(frames["ai-caption-block"])
+            let warning = try XCTUnwrap(frames["player-sync-warning"])
+            let stage = try XCTUnwrap(frames["stage"])
+            XCTAssertEqual(stage.size, NSSize(width: 320, height: 460))
+            XCTAssertTrue(stage.contains(caption), "stage \(stage), caption \(caption), warning \(warning), dock \(dock)")
+            XCTAssertGreaterThan(caption.minY, warning.maxY)
+            if top { XCTAssertGreaterThan(caption.minY, dock.maxY) }
+            else { XCTAssertLessThan(caption.maxY, dock.minY) }
+        }
+        if #available(macOS 26, *) {
+            enabled.translate = false
+            enabled.transcribe = true
+            controller.configureAISubtitles(enabled)
+            try await waitFor { session.speechText == "1 en-US" }
+            await controller.selectAudioTrack(try XCTUnwrap(engine.snapshot.audioTracks.last?.id))
+            try await waitFor { session.speechText == "2 fr-FR" }
+            XCTAssertEqual(controller.captionSource, .language(.french))
+            XCTAssertNil(session.translatedText)
+        }
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertEqual(engine.snapshot.seconds, 3, accuracy: 0.15)
+        _ = controller.beginEpisodeSwitch()
+        XCTAssertFalse(controller.canExportFrame)
+        XCTAssertNil(session.speechText)
+        XCTAssertNil(session.translatedText)
+        XCTAssertFalse(controller.canConfigureSubtitles)
+        controller.sample()
+        XCTAssertNil(session.translationRequest)
+        await controller.stop()
+        XCTAssertFalse(controller.canConfigureSubtitles)
+    }
+
     func testApplicationDefaultsFieldOverridesResetAndSessionSnapshot() async throws {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -270,14 +389,18 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
         var saved = FilmPlaybackPreferences(identity: .init(connection: connection, itemID: item.id, mediaSourceID: "source"))
         let missingTrack = LocalPlaybackTrack(id: 99, kind: .subtitle, language: "kor")
         let missingChoice = SavedSubtitleSelection.embedded(SavedTrackSelection(track: missingTrack, among: [missingTrack]))
+        let missingAudio = LocalPlaybackTrack(id: 98, kind: .audio, language: "kor")
         for choice in [nil, SavedSubtitleSelection.off, missingChoice] {
             saved.subtitle = choice
+            saved.audio = choice == missingChoice ? .init(track: missingAudio, among: [missingAudio]) : nil
+            let diagnostics = SeatErrorRecorder(log: SeatErrorLog(directory: nil))
             var defaults = ApplicationPreferences()
             defaults.preferredAudioLanguage = .korean
             defaults.subtitleMode = .preferredLanguage
             defaults.preferredSubtitleLanguage = choice == nil ? .korean : .japanese
             let controller = NativePlaybackController(item: item, connection: connection,
-                client: MediaServerClient(connection: connection, token: "", deviceID: "test"), applicationPreferences: defaults) { _, _ in true }
+                client: MediaServerClient(connection: connection, token: "", deviceID: "test"), applicationPreferences: defaults,
+                diagnostics: diagnostics) { _, _ in true }
             controller.preferenceAccess = PlaybackPreferencesAccess(load: { _ in saved }, save: { saved = $0 },
                 archive: { _ in throw SubtitleArchiveError.unavailable }, url: { _ in throw SubtitleArchiveError.invalidReference }, discard: { _ in })
             let engine = try LocalPlaybackEngine(); engine.setVolume(0)
@@ -292,6 +415,16 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
             XCTAssertEqual(engine.snapshot.selectedSubtitleTrackID, choice == nil ? mediaSubtitle : nil)
             XCTAssertEqual(saved.subtitle, choice)
             if choice == missingChoice { XCTAssertTrue(controller.trackMessage?.contains("已不可用") == true) }
+            await diagnostics.flush()
+            let issues = try await diagnostics.log.rows().map(\.issue)
+            if choice == missingChoice {
+                XCTAssertEqual(issues.count, 2)
+                for event in [SeatErrorLog.Event.trackSelection, .subtitle] {
+                    XCTAssertTrue(issues.contains { $0.contains(event.title) && $0.contains("TRACK") })
+                }
+            } else {
+                XCTAssertTrue(issues.isEmpty, "A language fallback with no saved track is expected")
+            }
             await controller.stop()
         }
     }

@@ -28,6 +28,7 @@ enum BrowseDestination: String, CaseIterable {
         }
     }
 
+    var supportsTypeSort: Bool { self == .movies || self == .series || self == .other }
     var isLibraryList: Bool { self == .library || self == .libraryRecent }
     var isSearchableList: Bool { isLibraryList || (isServerBrowse && !isSearch) }
     var isSearch: Bool { self == .searchList || self == .searchLibrary || self == .searchServer }

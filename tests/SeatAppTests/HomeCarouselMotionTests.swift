@@ -3,6 +3,132 @@ import XCTest
 @testable import SeatApp
 
 final class HomeCarouselMotionTests: XCTestCase {
+    func testCoverNavigationOnlySettlesAnActiveOrChangedSlide() {
+        var motion = HomeCarouselMotion()
+        XCTAssertTrue(motion.needsSettlement(at: "one"))
+        motion.reset(to: "one")
+        XCTAssertFalse(motion.needsSettlement(at: "one"))
+        XCTAssertTrue(motion.needsSettlement(at: nil))
+        XCTAssertTrue(motion.needsSettlement(at: "two"))
+        motion.request(id: "two", direction: 1, animated: true)
+        let token = motion.generation
+        XCTAssertTrue(motion.needsSettlement(at: "two"))
+        motion.reset(to: "two")
+        XCTAssertFalse(motion.finish(generation: token))
+        XCTAssertFalse(motion.needsSettlement(at: "two"))
+    }
+
+    func testReversalKeepsBothPostersAndThePhysicalBlendAtTheSamePosition() {
+        let ids = ["a", "b", "c", "d"]
+        for direction in [1, -1] {
+            for progress in [0, 0.35, 0.8, 1] {
+                var motion = HomeCarouselMotion()
+                motion.reset(to: "a")
+                let destination = direction == 1 ? "b" : "d"
+                motion.request(id: destination, direction: direction, animated: true, input: .automatic)
+                XCTAssertEqual(motion.travel.animation, SeatMotion.posterDissolve)
+                let original = motion.generation
+                motion.setProgress(progress, generation: original)
+                if progress > 0.5 { motion.prepareArrival(generation: original) }
+                let mounted = motion.renderedIDs(in: ids)
+                let offsets = ids.map { motion.offset(for: $0) }
+                for (id, step) in [("a", -direction), (destination, direction)] {
+                    let stale = motion.generation
+                    XCTAssertTrue(motion.request(id: id, direction: step, animated: true))
+                    XCTAssertFalse(motion.finish(generation: stale))
+                    XCTAssertEqual(motion.currentID, id)
+                    XCTAssertEqual(motion.originID, "a")
+                    XCTAssertEqual(motion.progress, progress)
+                    XCTAssertEqual(motion.target, id == "a" ? 0 : 1)
+                    XCTAssertEqual(motion.travel, progress == 0 && id == destination ? .automatic : .redirect)
+                    XCTAssertEqual(motion.renderedIDs(in: ids), mounted)
+                    for (index, id) in ids.enumerated() {
+                        XCTAssertEqual(motion.offset(for: id), offsets[index], accuracy: 1e-9)
+                    }
+                }
+            }
+        }
+    }
+
+    func testSameDirectionLapQueuesButSelectingTheOriginRedirectsImmediately() {
+        var motion = HomeCarouselMotion()
+        motion.reset(to: "a")
+        motion.request(id: "b", direction: 1, animated: true)
+        XCTAssertEqual(motion.travel, .manual)
+        XCTAssertFalse(motion.request(id: "a", direction: 1, animated: true))
+        XCTAssertEqual(motion.pendingID, "a")
+        XCTAssertTrue(motion.request(id: "a", direction: 1, animated: true, input: .selection))
+        XCTAssertNil(motion.pendingID)
+        XCTAssertEqual(motion.direction, -1)
+        let back = motion.generation
+        motion.drive(generation: back)
+        XCTAssertEqual(motion.progress, 0)
+        motion.request(id: "d", direction: -1, animated: true)
+        motion.completeDrive(back)
+        XCTAssertEqual(motion.travel, .manual)
+        XCTAssertEqual(motion.currentID, "d")
+        XCTAssertEqual(motion.originID, "a")
+        XCTAssertEqual(motion.target, 1)
+        XCTAssertEqual(motion.offset(for: "d"), -1)
+    }
+
+    func testDoubleReversalWithinOneUpdateWaitsForTheOriginalCompletion() {
+        var motion = HomeCarouselMotion()
+        motion.reset(to: "a")
+        motion.request(id: "b", direction: 1, animated: true)
+        let original = motion.generation
+        motion.drive(generation: original)
+        XCTAssertFalse(motion.canDrive(original))
+        motion.request(id: "a", direction: -1, animated: true)
+        motion.request(id: "b", direction: 1, animated: true)
+        let latest = motion.generation
+        XCTAssertFalse(motion.canDrive(latest))
+        motion.drive(generation: latest)
+        motion.completeDrive(latest)
+        XCTAssertTrue(motion.isTransitioning)
+        motion.completeDrive(original)
+        XCTAssertFalse(motion.isTransitioning)
+        XCTAssertEqual(motion.currentID, "b")
+    }
+
+    func testReversingTwiceBeforeLayoutKeepsTheInitialFullTrip() {
+        var motion = HomeCarouselMotion()
+        motion.reset(to: "a")
+        motion.request(id: "b", direction: 1, animated: true)
+        let original = motion.generation
+        motion.request(id: "a", direction: -1, animated: true)
+        motion.request(id: "b", direction: 1, animated: true)
+        XCTAssertFalse(motion.canDrive(original))
+        XCTAssertTrue(motion.canDrive(motion.generation))
+        XCTAssertTrue(motion.needsLayout)
+        XCTAssertEqual(motion.travel, .manual)
+        motion.drive(generation: motion.generation)
+        motion.completeDrive(motion.generation)
+        XCTAssertEqual(motion.currentID, "b")
+        XCTAssertFalse(motion.isTransitioning)
+    }
+
+    func testInterruptedCompletionCannotSettleAReversedOrResetPair() {
+        var motion = HomeCarouselMotion()
+        motion.reset(to: "a")
+        motion.request(id: "b", direction: 1, animated: true)
+        let first = motion.generation
+        motion.drive(generation: first)
+        motion.request(id: "a", direction: -1, animated: true)
+        let second = motion.generation
+        motion.drive(generation: second)
+        motion.completeDrive(first)
+        XCTAssertTrue(motion.isTransitioning)
+        XCTAssertEqual(motion.progress, 0)
+        motion.request(id: "a", direction: -1, animated: false)
+        XCTAssertFalse(motion.isTransitioning)
+        motion.request(id: "c", direction: 1, animated: true)
+        motion.drive(generation: motion.generation)
+        motion.completeDrive(second)
+        XCTAssertTrue(motion.isTransitioning)
+        XCTAssertEqual(motion.currentID, "c")
+    }
+
     func testPosterDissolveIsSymmetricAndSpreadsContrastAcrossTheSlide() {
         let curve = SeatMotion.posterCurve
         let duration = SeatMotion.posterDuration
@@ -120,6 +246,43 @@ final class HomeCarouselMotionTests: XCTestCase {
         motion.reset(to: nil)
         XCTAssertNil(motion.currentID)
         XCTAssertEqual(motion.renderedIDs(in: ["one", "two"]), [])
+    }
+
+    func testInputFrameKeepsPreparedNeighborsButNeverPostponesAnExplicitDestination() {
+        let ids = ["a", "b", "c", "d", "e", "f"]
+        var motion = HomeCarouselMotion()
+        motion.reset(to: "a")
+        let warm = motion.renderedIDs(in: ids)
+        XCTAssertTrue(motion.request(id: "b", direction: 1, animated: true))
+        XCTAssertEqual(motion.renderedIDs(in: ids), warm)
+        let first = motion.generation
+        motion.prepareArrival(generation: first)
+        XCTAssertEqual(Set(motion.renderedIDs(in: ids)), ["a", "b", "c"])
+        XCTAssertFalse(motion.request(id: "e", direction: 1, animated: true))
+        XCTAssertEqual(Set(motion.renderedIDs(in: ids)), ["a", "b", "c", "e"])
+        XCTAssertTrue(motion.finish(generation: motion.generation))
+        XCTAssertEqual(Set(motion.renderedIDs(in: ids)), ["a", "b", "c", "e"])
+        motion.prepareArrival(generation: first)
+        XCTAssertEqual(Set(motion.renderedIDs(in: ids)), ["a", "b", "c", "e"])
+        motion.prepareArrival(generation: motion.generation)
+        XCTAssertEqual(Set(motion.renderedIDs(in: ids)), ["b", "d", "e", "f"])
+        motion.reset(to: "c")
+        XCTAssertEqual(Set(motion.renderedIDs(in: ids)), ["b", "c", "d"])
+    }
+
+    func testRapidInputsKeepAnExplicitlyRequestedNeighborMountedAcrossPrefetch() {
+        let ids = ["a", "b", "c", "d", "e", "f"]
+        var motion = HomeCarouselMotion()
+        motion.reset(to: "a")
+        motion.request(id: "b", direction: 1, animated: true)
+        for id in ["c", "d", "b"] {
+            motion.request(id: id, direction: 1, animated: true)
+            XCTAssertTrue(motion.renderedIDs(in: ids).contains("c"))
+            XCTAssertTrue(motion.renderedIDs(in: ids).contains(id))
+        }
+        let mounted = motion.renderedIDs(in: ids)
+        motion.prepareArrival(generation: motion.generation)
+        XCTAssertEqual(motion.renderedIDs(in: ids), mounted)
     }
 
     func testRenderedSlidesAreUniqueFilteredAndBoundedForSmallAndLargeCatalogs() {

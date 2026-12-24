@@ -215,6 +215,120 @@ final class SubtitlePresentationTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.seconds, 2, accuracy: 0.15)
     }
 
+    func testBottomInsetRaisesRenderedSRTAndRestoresTheUsersPosition() async throws {
+        _ = NSApplication.shared
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        try await engine.load(url: makeFixture(directory), startSeconds: 2)
+        let srt = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.codec == "subrip" })
+        try await engine.selectSubtitleTrack(id: srt.id)
+        try await eventually { engine.snapshot.subtitleText?.contains("First subtitle") == true }
+        let original = try engine.captureFrameEvidence()
+        XCTAssertGreaterThan(try bottomOfCaption(engine), 0.85)
+
+        engine.setSubtitleBottomInset(0.30)
+        try await eventually { engine.pendingTrackCommandCount == 0 }
+        let lifted = try engine.captureFrameEvidence()
+        XCTAssertNotEqual(lifted.sampleSHA256, original.sampleSHA256)
+        XCTAssertEqual(lifted.sampleHeight, original.sampleHeight)
+        XCTAssertEqual(lifted.sampleWidth, original.sampleWidth)
+        XCTAssertLessThanOrEqual(try bottomOfCaption(engine), 0.70)
+        XCTAssertNil(engine.adjustments[.subtitlePosition])
+        engine.setSubtitleBottomInset(0)
+        try await eventually { engine.pendingTrackCommandCount == 0 }
+        XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, original.sampleSHA256)
+
+        try await engine.adjust(.subtitlePosition, to: 86)
+        let custom = try engine.captureFrameEvidence().sampleSHA256
+        XCTAssertNotEqual(custom, original.sampleSHA256)
+        for _ in 0..<200 {
+            engine.setSubtitleBottomInset(0.42)
+            engine.setSubtitleBottomInset(0)
+        }
+        engine.setSubtitleBottomInset(0.30)
+        XCTAssertLessThanOrEqual(engine.pendingTrackCommandCount, 1)
+        try await engine.adjust(.subtitlePosition, to: 86)
+        XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, lifted.sampleSHA256)
+        XCTAssertEqual(engine.adjustments[.subtitlePosition], 86)
+        engine.setSubtitleBottomInset(.nan)
+        try await eventually { engine.pendingTrackCommandCount == 0 }
+        XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, custom)
+        try await engine.adjust(.subtitlePosition, to: 40)
+        let alreadyAbove = try engine.captureFrameEvidence().sampleSHA256
+        engine.setSubtitleBottomInset(0.30)
+        XCTAssertEqual(engine.pendingTrackCommandCount, 0)
+        XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, alreadyAbove)
+        XCTAssertEqual(engine.snapshot.subtitlePresentation, SubtitlePresentation())
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertEqual(engine.snapshot.seconds, 2, accuracy: 0.15)
+        XCTAssertEqual(engine.snapshot.selectedSubtitleTrackID, srt.id)
+        XCTAssertNil(engine.snapshot.failure)
+    }
+
+    func testBottomInsetFollowsPlainTextTracksAndLeavesAuthoredASSInPlace() async throws {
+        _ = NSApplication.shared
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        let movie = try makeFixture(directory)
+        try await engine.load(url: movie, startSeconds: 2)
+        let ass = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.codec == "ass" })
+        let srt = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.codec == "subrip" })
+        try await engine.selectSubtitleTrack(id: ass.id)
+        try await eventually { engine.snapshot.subtitleText?.contains("First subtitle") == true }
+        let authored = try engine.captureFrameEvidence().sampleSHA256
+        engine.setSubtitleBottomInset(0.35)
+        try await eventually { engine.pendingTrackCommandCount == 0 }
+        XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, authored)
+        try await engine.selectSubtitleTrack(id: srt.id)
+        try await eventually { engine.pendingTrackCommandCount == 0 }
+        XCTAssertLessThanOrEqual(try bottomOfCaption(engine), 0.65)
+        engine.setSubtitleBottomInset(0.25)
+        try await engine.selectSubtitleTrack(id: ass.id)
+        try await eventually { engine.pendingTrackCommandCount == 0 }
+        XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, authored)
+
+        try await engine.selectSubtitleTrack(id: nil)
+        let file = directory.appendingPathComponent("generated.srt")
+        try Data("1\n00:00:00,000 --> 00:00:04,000\nExternal caption\nSecond line\n".utf8).write(to: file)
+        let external = try await engine.addExternalSubtitle(url: file)
+        let presentation = SubtitlePresentation(delaySeconds: 0.25, fontSize: 60, style: .boxed)
+        try await engine.applySubtitlePresentation(presentation)
+        try await eventually { engine.snapshot.subtitleText?.contains("External caption") == true && engine.pendingTrackCommandCount == 0 }
+        XCTAssertLessThanOrEqual(try bottomOfCaption(engine), 0.75)
+        XCTAssertEqual(engine.snapshot.subtitlePresentation, presentation)
+        XCTAssertEqual(engine.snapshot.selectedSubtitleTrackID, external.id)
+        engine.setSubtitleBottomInset(.greatestFiniteMagnitude)
+        try await engine.load(url: movie, startSeconds: 2)
+        try await engine.selectSubtitleTrack(id: srt.id)
+        try await eventually { engine.snapshot.subtitleText?.contains("First subtitle") == true && engine.pendingTrackCommandCount == 0 }
+        XCTAssertTrue((0.1...0.5).contains(try bottomOfCaption(engine)))
+        XCTAssertNil(engine.snapshot.failure)
+        engine.shutdown()
+        engine.setSubtitleBottomInset(0)
+        XCTAssertEqual(engine.pendingTrackCommandCount, 0)
+    }
+
+    // The navy fixture has no bright pixels except its captions. Inspect the
+    // actual offscreen render, not the command value or the current cue text.
+    private func bottomOfCaption(_ engine: LocalPlaybackEngine) throws -> Double {
+        let image = try XCTUnwrap(engine.thumbnailImage().cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let data = try XCTUnwrap(image.dataProvider?.data)
+        let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+        guard image.bitsPerPixel == 32, image.bytesPerRow >= image.width * 4,
+              CFDataGetLength(data) >= image.height * image.bytesPerRow else { throw LocalPlaybackError.noVideoFrame }
+        for y in (0..<image.height).reversed() {
+            let row = bytes.advanced(by: image.bytesPerRow * y)
+            for x in 0..<image.width where row[4 * x + 1] > 180 {
+                return Double(y + 1) / Double(image.height)
+            }
+        }
+        throw LocalPlaybackError.noVideoFrame
+    }
+
     private func eventually(_ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while !condition() {

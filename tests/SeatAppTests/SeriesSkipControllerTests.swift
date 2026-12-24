@@ -78,6 +78,11 @@ final class SeriesSkipControllerTests: XCTestCase {
         owner.preparing = false
         engine.onChange = { [weak owner] in owner?.sample() }
         var completions = 0
+        var stoppedItems: [MediaItem] = []
+        owner.onPlaybackStopped = { [weak owner] item in
+            XCTAssertEqual(owner?.stopping, false)
+            stoppedItems.append(item)
+        }
         owner.onNaturalCompletion = { _ in completions += 1 }
         engine.play()
         try await waitUntil { !writes.isEmpty }
@@ -88,6 +93,7 @@ final class SeriesSkipControllerTests: XCTestCase {
         XCTAssertTrue(engine.snapshot.paused)
         XCTAssertEqual(engine.snapshot.seconds, 9.2, accuracy: 0.15)
         XCTAssertEqual(completions, 0, "Paused or seeked frames cannot finish an episode")
+        XCTAssertTrue(stoppedItems.isEmpty)
         owner.togglePause()
         try await waitUntil(timeout: 5) { completions == 1 }
         XCTAssertTrue(engine.snapshot.ended, "Decoder EOF, not a synthetic completion, must drive handoff")
@@ -97,13 +103,15 @@ final class SeriesSkipControllerTests: XCTestCase {
         XCTAssertGreaterThan(Double(last) / 10_000_000, 11.4)
         await owner.completeNaturally()
         XCTAssertEqual(completions, 1)
+        XCTAssertEqual(stoppedItems, [owner.item])
     }
 
     func testManualStopNearOutroDoesNotCallCompletion() async throws {
         _ = NSApplication.shared
         let (directory, movie) = try fixture()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let owner = try controller()
+        var savedProgress = false
+        let owner = try controller { _, _ in savedProgress = true; return true }
         owner.configureSeriesSkip(.init(load: { .init(outroSeconds: 3) }, save: { _ in }))
         let engine = try LocalPlaybackEngine(); engine.setVolume(0)
         try await engine.load(url: movie)
@@ -111,15 +119,19 @@ final class SeriesSkipControllerTests: XCTestCase {
         owner.preparing = false
         engine.onChange = { [weak owner] in owner?.sample() }
         var completions = 0
+        var stoppedItems: [MediaItem] = []
+        owner.onPlaybackStopped = { stoppedItems.append($0) }
         owner.onNaturalCompletion = { _ in completions += 1 }
         engine.play()
-        try await waitUntil { engine.snapshot.seconds > 0.2 }
+        try await waitUntil { savedProgress && engine.snapshot.seconds > 0.2 }
         engine.pause()
         await owner.seek(to: 9.2)
         owner.togglePause()
         await owner.stop()
+        await owner.stop()
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(completions, 0)
+        XCTAssertEqual(stoppedItems, [owner.item])
         XCTAssertFalse(owner.canAutomaticallyContinue)
     }
 
@@ -220,6 +232,68 @@ final class SeriesSkipControllerTests: XCTestCase {
         XCTAssertNil(owner.errorMessage)
         XCTAssertTrue(owner.isActive)
         await owner.stop()
+    }
+
+    func testPicturePauseDuringOutroCancelsItsPendingResumeEvenWhenAlreadyPaused() async throws {
+        let (directory, movie) = try fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try controller()
+        owner.configureSeriesSkip(.init(load: { .init(outroSeconds: 3) }, save: { _ in }))
+        let engine = try LocalPlaybackEngine()
+        engine.setVolume(0)
+        try await engine.load(url: movie)
+        await owner.restorePreferences(engine: engine, mediaSourceID: "source")
+        owner.preparing = false
+        var intervene = false
+        var requestedPause = false
+        engine.onChange = { [weak owner] in
+            guard let owner else { return }
+            owner.sample()
+            if intervene, engine.snapshot.paused, engine.snapshot.seconds > 9 {
+                intervene = false
+                Task {
+                    owner.setPlaybackRequested(false)
+                    requestedPause = true
+                }
+            }
+        }
+        engine.play()
+        try await waitUntil { engine.snapshot.seconds > 0.3 }
+        engine.pause()
+        await owner.seek(to: 9.2)
+        intervene = true
+        owner.togglePause()
+        try await waitUntil { requestedPause }
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertTrue(owner.isActive)
+        XCTAssertNil(owner.seriesSkipMessage)
+        XCTAssertNil(owner.errorMessage)
+        await owner.stop()
+    }
+
+    func testPictureSkipsRegisterSynchronouslyAndRespectLaterTimelineInput() async throws {
+        let (directory, movie) = try fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try controller()
+        let engine = try LocalPlaybackEngine()
+        engine.setVolume(0)
+        try await engine.load(url: movie, startSeconds: 1)
+        await owner.restorePreferences(engine: engine, mediaSourceID: "source")
+        owner.preparing = false
+        owner.sample()
+        XCTAssertNil(owner.requestPictureSeek(by: .nan))
+        let first = try XCTUnwrap(owner.requestPictureSeek(by: 3))
+        let second = try XCTUnwrap(owner.requestPictureSeek(by: 3))
+        XCTAssertEqual(try XCTUnwrap(owner.manualSeekTarget), 7, accuracy: 0.1)
+        owner.requestSeek(to: 4)
+        await first.value
+        await second.value
+        try await waitUntil { owner.manualSeekTarget == nil }
+        XCTAssertEqual(engine.snapshot.seconds, 4, accuracy: 0.15)
+        XCTAssertTrue(engine.snapshot.paused)
+        await owner.stop()
+        XCTAssertNil(owner.requestPictureSeek(by: -3))
     }
 
     func testManualSeekBetweenLocalEOFSampleAndCompletionKeepsCurrentEpisode() async throws {

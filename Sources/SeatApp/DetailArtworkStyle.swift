@@ -1,16 +1,16 @@
 import SwiftUI
 
-/// Transfer ink and backing together, including a transition to no artwork.
-/// The retained window palette may belong to a previous presentation.
+/// Use the visible item's ink even if the retained window palette still
+/// belongs to a previous presentation.
 struct ArtworkToolbarStyle: Equatable {
     let itemID: String
     let isLight: Bool
-    let tint: Color?
+    let titleBand: ToolbarTitleBand?
 
-    init(itemID: String, appearance: DetailArtworkAppearance) {
+    init(itemID: String, appearance: DetailArtworkAppearance, changingTone: Bool = false) {
         self.itemID = itemID
         isLight = appearance.isLight
-        tint = appearance.toolbarTint
+        titleBand = changingTone ? .full : appearance.titleBand
     }
 }
 

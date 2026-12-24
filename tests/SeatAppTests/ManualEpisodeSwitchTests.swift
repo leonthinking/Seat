@@ -235,6 +235,7 @@ final class ManualEpisodeSwitchTests: XCTestCase {
         try await waitUntil("Failed transition releases the controls") { !model.launchingPlayback }
         XCTAssertTrue(launches.isEmpty)
         XCTAssertFalse(owner.isActive)
+        XCTAssertFalse(owner.canConfigureSubtitles, "The old subtitle session is closed even if the user can retry an episode")
         XCTAssertTrue(owner.canSelectEpisode)
         XCTAssertNotNil(owner.nextEpisodeMessage)
         let next = json("e2", episode: 2, ticks: 350_000_000)
@@ -389,6 +390,81 @@ final class ManualEpisodeSwitchTests: XCTestCase {
         XCTAssertNil(owner.episodeRecoveryChoice)
         XCTAssertFalse(owner.switchingEpisode)
         XCTAssertFalse(model.launchingPlayback)
+    }
+
+    func testPartialPreflightCannotHideReassignedEpisodeAtPlayback() async throws {
+        var launches: [String] = []
+        let (model, owner) = try fixture { item, _, _, _, _ in launches.append(item.id) }
+        defer { ManualSwitchProtocol.handler = nil }
+        let target = try XCTUnwrap(owner.episodeSequence?.next(after: owner.item.id))
+        let reads = ManualSwitchRequestLog()
+        var partial = json("e2", episode: 2)
+        partial.removeValue(forKey: "IndexNumber")
+        let reassigned = json("e2", episode: 4)
+        ManualSwitchProtocol.handler = { request in
+            guard request.url?.lastPathComponent == "e2" else {
+                return .init(body: ["Items": [], "TotalRecordCount": 0])
+            }
+            reads.append("e2")
+            return .init(body: reads.ids.count == 1 ? partial : reassigned)
+        }
+        model.resumeWatching(target)
+        try await waitUntil("The second lookup completes") { model.resumeLoadingID == nil && !model.launchingPlayback }
+        XCTAssertEqual(reads.ids, ["e2", "e2"])
+        XCTAssertTrue(launches.isEmpty)
+        XCTAssertNotNil(model.errorMessage)
+    }
+
+    func testReassignedEpisodeIsRejectedAndCanRetryWithMissingOptionalMetadata() async throws {
+        var launches: [Launch] = []
+        let (model, owner) = try fixture { item, _, _, _, ticks in
+            XCTAssertEqual(item.indexNumber, 2)
+            XCTAssertEqual(item.seasonID, "season-1")
+            XCTAssertEqual(item.parentIndexNumber, 1)
+            launches.append(Launch(id: item.id, ticks: ticks))
+        }
+        defer { ManualSwitchProtocol.handler = nil }
+        let conflicts: [(String, Any)] = [("IndexNumber", 4), ("SeasonId", "season-2"), ("ParentIndexNumber", 2)]
+        for (field, value) in conflicts {
+            var changed = json("e2", episode: 2)
+            changed[field] = value
+            ManualSwitchProtocol.handler = { _ in .init(body: changed) }
+            model.requestEpisodeSwitch(to: "e2", from: owner)
+            try await waitUntil("Conflicting \(field) releases the selection") { !model.launchingPlayback }
+            XCTAssertTrue(launches.isEmpty, "The same item ID must not override a conflicting \(field)")
+            XCTAssertNotNil(owner.nextEpisodeMessage)
+            XCTAssertTrue(owner.canSelectEpisode)
+            XCTAssertNil(owner.episodeRecoveryChoice)
+        }
+
+        // Some endpoints return ParentId instead of SeasonId. The two
+        // fields describe the same parent, even across separate responses.
+        var changedParent = json("e2", episode: 2)
+        changedParent.removeValue(forKey: "SeasonId")
+        changedParent["ParentId"] = "season-2"
+        ManualSwitchProtocol.handler = { _ in .init(body: changedParent) }
+        model.requestEpisodeSwitch(to: "e2", from: owner)
+        try await waitUntil("A changed parent releases the selection") { !model.launchingPlayback }
+        XCTAssertTrue(launches.isEmpty)
+        XCTAssertNotNil(owner.nextEpisodeMessage)
+        XCTAssertTrue(owner.canSelectEpisode)
+
+        var retry = json("e2", episode: 2, ticks: 340_000_000)
+        for (field, _) in conflicts { retry.removeValue(forKey: field) }
+        ManualSwitchProtocol.handler = { _ in .init(body: retry) }
+        model.requestEpisodeSwitch(to: "e2", from: owner)
+        try await waitUntil("A partial response still allows a retry") { !model.launchingPlayback }
+        XCTAssertEqual(launches, [Launch(id: "e2", ticks: 340_000_000)])
+        XCTAssertNil(owner.nextEpisodeMessage)
+
+        var sameParent = json("e2", episode: 2, ticks: 450_000_000)
+        sameParent.removeValue(forKey: "SeasonId")
+        sameParent["ParentId"] = "season-1"
+        ManualSwitchProtocol.handler = { _ in .init(body: sameParent) }
+        model.requestEpisodeSwitch(to: "e2", from: owner)
+        try await waitUntil("A matching parent also allows a retry") { !model.launchingPlayback }
+        XCTAssertEqual(launches, [Launch(id: "e2", ticks: 340_000_000), Launch(id: "e2", ticks: 450_000_000)])
+        XCTAssertNil(owner.nextEpisodeMessage)
     }
 
     func testFreshMetadataCannotReplaceTargetWithEpisodeFromAnotherSeries() async throws {

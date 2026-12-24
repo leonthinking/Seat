@@ -7,6 +7,293 @@ import SeatPlayback
 
 final class PlaybackChromeLayoutTests: XCTestCase {
     @MainActor
+    func testPlaybackActivityUsesOneUnlabelledSpinnerAndYieldsToErrorsAndRecovery() async throws {
+        let restore = enableAccessibilityTree()
+        defer { restore() }
+        let controller = try makeController()
+        let interaction = PlaybackInteractionController()
+        let host = NSHostingController(rootView: PlaybackContent(controller: controller, interaction: interaction))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 480),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        host.view.frame = NSRect(x: 0, y: 0, width: 960, height: 480)
+        defer { window.contentViewController = nil; window.close() }
+
+        func check(_ activity: String?, preserving message: String? = nil, line: UInt = #line) async throws {
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+            let nodes = snapshot(host.view)
+            let indicators = nodes.filter { ["AXBusyIndicator", "AXProgressIndicator"].contains($0.role) }
+            XCTAssertEqual(indicators.map(\.name), activity.map { [$0] } ?? [], line: line)
+            let captions = nodes.filter { $0.role == NSAccessibility.Role.staticText.rawValue }
+            XCTAssertFalse(captions.contains { $0.name.hasPrefix("正在") || $0.value.hasPrefix("正在") }, line: line)
+            if let message {
+                XCTAssertTrue(captions.contains { $0.name == message || $0.value == message }, line: line)
+            }
+        }
+
+        try await check("正在准备播放")
+        controller.preparing = false
+        try await check(nil)
+        controller.stopping = true
+        try await check("正在保存进度")
+        controller.errorMessage = "播放中断"
+        try await check(nil, preserving: "播放中断")
+        controller.stopping = false
+        _ = controller.beginEpisodeSwitch()
+        try await check("正在切换单集")
+        controller.episodeRecoveryChoice = .init(localTicks: 120_000_000, remoteTicks: 400_000_000)
+        try await check(nil, preserving: "这集有两个续播位置")
+        controller.cancelEpisodeSwitch()
+        try await check(nil, preserving: "播放中断")
+        controller.errorMessage = nil
+        controller.loadingNextEpisode = true
+        try await check("正在切换单集")
+        controller.autoPlayNextEpisode = false
+        try await check(nil)
+        XCTAssertFalse(controller.loadingNextEpisode)
+        _ = controller.beginEpisodeSwitch()
+        try await check("正在切换单集")
+        controller.cancelEpisodeSwitch()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        await controller.restorePreferences(engine: engine, mediaSourceID: "fixture")
+        controller.updateBuffering(true)
+        try await check("正在缓冲")
+        window.setContentSize(NSSize(width: 460, height: 324))
+        try await check("正在缓冲")
+        controller.updateBuffering(false)
+        try await check(nil)
+    }
+
+    @MainActor
+    func testVideoRemainsUndimmedBesideTitleAndTimelineAtBothDockPositions() async throws {
+        let controller = try makeController(type: "Movie")
+        let engine = try LocalPlaybackEngine()
+        await controller.restorePreferences(engine: engine, mediaSourceID: "fixture")
+        controller.preparing = false
+        let interaction = PlaybackInteractionController()
+        defer { engine.shutdown() }
+        for atTop in [false, true] {
+            interaction.controlsAtTop = atTop
+            let stage = PlaybackStage(controller: controller, interaction: interaction) { Color.white }
+                .frame(width: 1100, height: 320)
+            let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: stage).cgImage))
+            // Stay beside the dock and outside the native preview surface.
+            // Moving the dock up also exposes the titlebar pixels to the probe.
+            let strip = atTop ? 0..<80 : (bitmap.pixelsHigh - 80)..<bitmap.pixelsHigh
+            for x in [4, bitmap.pixelsWide - 5] {
+                let edge = try strip.map { y in
+                    try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)).greenComponent
+                }
+                XCTAssertGreaterThan(try XCTUnwrap(edge.min()), 0.97, "Unexpected dimming at x = \(x), top = \(atTop)")
+            }
+        }
+    }
+
+    @MainActor
+    func testTimelineUsesVideoWidthAndKeepsOneNativeSliderWhenDockReflows() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        let controller = try makeController()
+        controller.preparing = false
+        let interaction = PlaybackInteractionController()
+        var frames: [String: CGRect] = [:]
+        let root = GeometryReader { size in
+            ZStack(alignment: .bottom) {
+                LinearGradient(colors: [.blue, .orange], startPoint: .leading, endPoint: .trailing)
+                LocalPlaybackControls(controller: controller, interaction: interaction,
+                                      availableWidth: size.size.width)
+            }
+            .preferredColorScheme(.dark)
+            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+        }
+        let host = NSHostingController(rootView: root)
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1600, height: 220),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        defer { window.contentViewController = nil; window.close() }
+        for width: CGFloat in [1600, 480, 280, 175, 700, 2560] {
+            window.setContentSize(NSSize(width: width, height: 220))
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+            let sliders = snapshot(host.view).filter { $0.role == NSAccessibility.Role.slider.rawValue }
+            let dock = try XCTUnwrap(frames["hud-dock"])
+            XCTAssertLessThanOrEqual(dock.width, 860)
+            XCTAssertEqual(dock.midX, width / 2, accuracy: 1)
+            if width < 250 {
+                XCTAssertNil(frames["hud-timeline"])
+                XCTAssertTrue(sliders.isEmpty, "Compact transport opens its only timeline inside the popover")
+                continue
+            }
+            let timeline = try XCTUnwrap(frames["hud-timeline"])
+            let seek = try XCTUnwrap(frames["hud-seek"])
+            XCTAssertEqual(timeline.width, width - 24, accuracy: 1)
+            XCTAssertEqual(timeline.midX, width / 2, accuracy: 1)
+            XCTAssertTrue(timeline.contains(seek))
+            XCTAssertLessThan(timeline.maxY, dock.minY)
+            XCTAssertGreaterThan(seek.width, width - 190)
+            let expected = width >= 760 ? ["播放进度", "音量"] : ["播放进度"]
+            XCTAssertEqual(sliders.map(\.name).sorted(), expected.sorted(), "Exactly one seek control, plus inline volume when wide")
+            if width >= 760 {
+                XCTAssertLessThanOrEqual(dock.maxY - timeline.minY, 80, "Keep the entire wide control stack compact")
+            }
+            if width == 1600 || width == 480 {
+                try savePreviewIfRequested(host.view, name: "player-timeline-\(Int(width))")
+            }
+        }
+    }
+
+    @MainActor
+    func testTimelineDrawsThinPlayedRailAndPlayheadAtNativeSeekPosition() async throws {
+        let root = PlaybackTimelineSlider(position: 120, duration: 300, timelinePreview: PlaybackPreviewController(),
+                                          canPreviewFrames: { true }, canHover: { true }, preferences: .init(),
+                                          pendingPosition: { nil }, preview: { _ in }, seek: { _ in })
+            .frame(width: 500, height: 20)
+            .background {
+                HStack(spacing: 0) {
+                    Color.white.frame(width: 80)
+                    Color.black
+                    Color.white.frame(width: 80)
+                }
+            }
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.contentViewController = nil; window.close() }
+        let view = host.view
+        view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: image)
+        try savePreviewIfRequested(view, name: "player-playhead")
+        let scale = CGFloat(image.pixelsHigh) / view.bounds.height
+        func brightness(at x: Int) -> [CGFloat] {
+            (0..<image.pixelsHigh).compactMap { y in
+                image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.greenComponent
+            }
+        }
+        let played = brightness(at: image.pixelsWide / 4)
+        let remaining = brightness(at: 3 * image.pixelsWide / 4)
+        XCTAssertGreaterThan(try XCTUnwrap(played.max()), 0.85)
+        XCTAssertLessThanOrEqual(CGFloat(played.filter { $0 > 0.5 }.count) / scale, 4)
+        XCTAssertGreaterThan(try XCTUnwrap(remaining.max()), 0.15)
+        XCTAssertLessThan(try XCTUnwrap(remaining.max()), 0.65)
+        let markerRegion = (38 * image.pixelsWide / 100)..<(42 * image.pixelsWide / 100)
+        let markerHeight = markerRegion.map { x in brightness(at: x).filter { $0 > 0.75 }.count }.max()
+        XCTAssertGreaterThan(CGFloat(try XCTUnwrap(markerHeight)) / scale, 8,
+                             "The 40% playhead must be taller than its rail")
+        // Both portions of the rail need a visible edge against white video.
+        // A broad shadow behind the slider would also darken unrelated pixels.
+        for x in [image.pixelsWide / 10, image.pixelsWide * 9 / 10] {
+            let strip = brightness(at: x)
+            XCTAssertLessThan(try XCTUnwrap(strip.min()), 0.8)
+            XCTAssertLessThanOrEqual(CGFloat(strip.filter { $0 < 0.95 }.count) / scale, 6)
+        }
+    }
+
+    @MainActor
+    func testChapterMenuFollowsAvailableWidthAndClearsWhenTheMovieChanges() async throws {
+        let restore = enableAccessibilityTree()
+        defer { restore() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let metadata = directory.appendingPathComponent("chapters.txt")
+        try """
+        ;FFMETADATA1
+        [CHAPTER]
+        TIMEBASE=1/1000
+        START=0
+        END=2000
+        title=Opening
+        [CHAPTER]
+        TIMEBASE=1/1000
+        START=2000
+        END=4000
+        title=Finale
+        """.write(to: metadata, atomically: true, encoding: .utf8)
+        let movie = directory.appendingPathComponent("with-chapters.mp4")
+        let plain = directory.appendingPathComponent("without-chapters.mp4")
+        let media = Process()
+        media.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        media.arguments = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                           "-f", "lavfi", "-i", "color=c=navy:size=160x90:rate=24", "-i", metadata.path,
+                           "-t", "4", "-c:v", "libx264", "-map", "0:v", "-map_chapters", "1", movie.path,
+                           "-t", "4", "-c:v", "libx264", "-map", "0:v", "-map_chapters", "-1", plain.path]
+        try media.run()
+        media.waitUntilExit()
+        XCTAssertEqual(media.terminationStatus, 0)
+
+        let controller = try makeController()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        try await engine.load(url: movie)
+        XCTAssertEqual(engine.snapshot.chapters.map(\.start), [0, 2])
+        await controller.restorePreferences(engine: engine, mediaSourceID: "fixture")
+        controller.preparing = false
+        controller.sample()
+        let interaction = PlaybackInteractionController()
+        var frames: [String: CGRect] = [:]
+        let root = GeometryReader { size in
+            LocalPlaybackControls(controller: controller, interaction: interaction, availableWidth: size.size.width)
+                .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+        }
+        let host = NSHostingController(rootView: root)
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 220),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        defer { window.contentViewController = nil; window.close() }
+        func verify(width: CGFloat, placement: LocalPlaybackControls.ChapterPlacement,
+                    volumeAtEnd: Bool = false) async throws {
+            window.setContentSize(NSSize(width: width, height: 220))
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+            let controls = LocalPlaybackControls(controller: controller, interaction: interaction, availableWidth: width)
+            XCTAssertEqual(controls.chapterPlacement, placement)
+            let menuNames = snapshot(host.view).filter { ["AXMenuButton", "AXPopUpButton"].contains($0.role) }.map(\.name)
+            XCTAssertEqual(menuNames.filter { $0 == "章节" }.count, placement == .toolbar ? 1 : 0)
+            XCTAssertEqual(menuNames.filter { $0 == "更多播放选项" }.count, 1)
+            let transport = try XCTUnwrap(frames["hud-transport"])
+            XCTAssertEqual(transport.midX, width / 2, accuracy: 1)
+            if placement == .toolbar {
+                let chapter = try XCTUnwrap(frames["hud-chapters"])
+                XCTAssertGreaterThanOrEqual(chapter.width, 32)
+                XCTAssertEqual(chapter.midY, transport.midY, accuracy: 1)
+                if volumeAtEnd {
+                    XCTAssertLessThan(chapter.maxX, transport.minX)
+                    XCTAssertGreaterThan(try XCTUnwrap(frames["字幕"]).minX, transport.maxX)
+                    XCTAssertEqual(frames["hud-volume-slider"] != nil, width >= 840)
+                } else {
+                    XCTAssertGreaterThan(chapter.minX, transport.maxX)
+                    XCTAssertLessThan(chapter.maxX, try XCTUnwrap(frames["字幕"]).minX)
+                }
+            } else {
+                XCTAssertNil(frames["hud-chapters"])
+            }
+        }
+        try await verify(width: 1200, placement: .toolbar)
+        try await verify(width: 480, placement: .settings)
+        try await verify(width: 800, placement: .toolbar)
+        var preferences = controller.interfacePreferences
+        preferences.controlLayout = .init(order: [.fullScreen, .rate, .subtitles, .audio, .volume])
+        controller.updateInterfacePreferences(preferences)
+        for width: CGFloat in [800, 839, 840, 1200] {
+            try await verify(width: width, placement: .toolbar, volumeAtEnd: true)
+        }
+        try await engine.load(url: plain)
+        controller.sample()
+        XCTAssertTrue(engine.snapshot.chapters.isEmpty)
+        try await verify(width: 800, placement: .hidden)
+    }
+
+    @MainActor
     func testTransportIsCenteredIndependentlyOfUnequalSideGroups() async throws {
         let controller = try makeController()
         for width: CGFloat in [280, 320, 350, 390, 480, 500, 700, 1024, 1600, 2560] {
@@ -31,6 +318,14 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             let dock = try XCTUnwrap(frames["hud-dock"])
             XCTAssertEqual(dock.midX, width / 2, accuracy: 1)
             XCTAssertLessThanOrEqual(dock.width, 860)
+            if width >= 760 {
+                let volume = try XCTUnwrap(frames["hud-volume-slider"])
+                XCTAssertTrue(dock.contains(volume))
+                XCTAssertLessThan(volume.maxX, transport.minX)
+                XCTAssertLessThanOrEqual(dock.height, 80, "Keep the wide Mac controls clear of the picture")
+            } else {
+                XCTAssertNil(frames["hud-volume-slider"], "A compact player uses the volume popover")
+            }
             XCTAssertTrue(dock.contains(leading) && dock.contains(trailing) && dock.contains(transport))
             XCTAssertGreaterThanOrEqual(dock.minX, 0)
             XCTAssertLessThanOrEqual(dock.maxX, width)
@@ -53,6 +348,120 @@ final class PlaybackChromeLayoutTests: XCTestCase {
                 XCTAssertTrue(dock.contains(action), "\(title) extends beyond the dock at width \(width)")
             }
         }
+    }
+
+    @MainActor
+    func testMovingVolumeBesideBothTrackMenusNeverAddsARowWhenWideningTheWindow() async throws {
+        let controller = try makeController()
+        var preferences = controller.interfacePreferences
+        preferences.controlLayout = .init(order: [.fullScreen, .rate, .subtitles, .audio, .volume])
+        controller.updateInterfacePreferences(preferences)
+        for width: CGFloat in [759, 760, 800, 839, 840, 920, 1600] {
+            var frames: [String: CGRect] = [:]
+            let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(),
+                                             availableWidth: width)
+                .frame(width: width, height: 220)
+                .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+            let host = NSHostingController(rootView: root)
+            let window = NSWindow(contentViewController: host)
+            window.isReleasedWhenClosed = false
+            defer { window.contentViewController = nil; window.close() }
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(75))
+            let dock = try XCTUnwrap(frames["hud-dock"])
+            let transport = try XCTUnwrap(frames["hud-transport"])
+            let trailing = try XCTUnwrap(frames["hud-trailing"])
+            XCTAssertEqual(trailing.midY, transport.midY, accuracy: 1, "Width \(width)")
+            XCTAssertFalse(trailing.intersects(transport))
+            XCTAssertTrue(dock.contains(trailing))
+            XCTAssertLessThanOrEqual(dock.height, 80, "Width \(width)")
+            XCTAssertEqual(frames["hud-volume-slider"] != nil, width >= 840)
+        }
+    }
+
+    @MainActor
+    func testWideningTheDockReleasesTheVolumePopoverAndRestoresKeyboardCommands() async throws {
+        final class PlayerWindow: NSWindow {
+            override var isKeyWindow: Bool { true }
+            // Model a pointer inside the player while its width changes,
+            // regardless of where the test runner's physical mouse is.
+            override var mouseLocationOutsideOfEventStream: NSPoint { NSPoint(x: 320, y: 180) }
+        }
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        let controller = try makeController()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        await controller.restorePreferences(engine: engine, mediaSourceID: "fixture")
+        controller.preparing = false
+        let interaction = PlaybackInteractionController()
+        let host = NSHostingController(rootView: PlaybackContent(controller: controller, interaction: interaction))
+        host.sizingOptions = []
+        let window = PlayerWindow(contentRect: NSRect(x: 40, y: 100, width: 759, height: 480),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        interaction.attach(to: window, controller: controller)
+        defer { interaction.detach(); window.contentViewController = nil; window.close() }
+        showForLayout(window)
+        window.setContentSize(NSSize(width: 759, height: 480))
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(130))
+        let nodes = snapshot(host.view)
+        let volume = try XCTUnwrap(nodes.first { $0.role == "AXButton" && $0.name == "音量" },
+                                   "\(host.view.bounds) \(nodes.map { $0.role + $0.name })")
+        let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        XCTAssertTrue((volume.element as AnyObject).accessibilityPerformPress?() == true)
+        let open = try await popoverNodes(after: before, containing: "音量")
+        XCTAssertEqual(open.filter { $0.name == "音量" && $0.role == "AXSlider" }.count, 1)
+        XCTAssertFalse(interaction.menuTarget(for: controller).allows(.mute))
+        window.setContentSize(NSSize(width: 760, height: 480))
+        host.view.layoutSubtreeIfNeeded()
+        for _ in 0..<40 {
+            try await Task.sleep(for: .milliseconds(25))
+            let sliders = snapshot(host.view).filter { $0.name == "音量" && $0.role == "AXSlider" }
+            if sliders.count == 1 && NSApp.windows.allSatisfy({ !$0.isVisible || before.contains(ObjectIdentifier($0)) }) {
+                XCTAssertTrue(interaction.menuTarget(for: controller).allows(.mute))
+                window.setContentSize(NSSize(width: 759, height: 480))
+                host.view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(100))
+                XCTAssertTrue(NSApp.windows.allSatisfy { !$0.isVisible || before.contains(ObjectIdentifier($0)) },
+                              "The previous volume panel must not open again")
+                return
+            }
+        }
+        XCTFail("The inline slider must replace the volume popover when the player grows")
+    }
+
+    @MainActor
+    func testMenuCanEditACompactDockEvenWhenEveryOptionalButtonIsHidden() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        let controller = try makeController()
+        controller.preparing = false
+        var preferences = controller.interfacePreferences
+        preferences.controlLayout.hidden = Set(PlaybackControlLayout.Item.allCases)
+        controller.updateInterfacePreferences(preferences)
+        let interaction = PlaybackInteractionController()
+        let root = LocalPlaybackControls(controller: controller, interaction: interaction, availableWidth: 175)
+            .frame(width: 175, height: 180)
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.contentViewController = nil; window.close() }
+        showForLayout(window)
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        XCTAssertFalse(snapshot(host.view).contains { $0.name == "字幕" })
+        interaction.commandPanel = .layout
+        let panel = try await popoverNodes(after: before, containing: "完成")
+        XCTAssertTrue(panel.contains { $0.name == "显示字幕" && $0.role == "AXCheckBox" })
+        let done = try XCTUnwrap(panel.first { $0.name == "完成" && $0.role == "AXButton" })
+        XCTAssertTrue((done.element as AnyObject).accessibilityPerformPress?() == true)
+        for _ in 0..<40 where interaction.commandPanel != nil { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertNil(interaction.commandPanel)
+        XCTAssertTrue(interaction.canHoverTimeline)
     }
 
     @MainActor
@@ -167,16 +576,30 @@ final class PlaybackChromeLayoutTests: XCTestCase {
                 controller.localEngine?.shutdown()
             }
             window.minSize = NSSize(width: 1, height: 1)
-            window.orderFront(nil)
+            showForLayout(window)
             let view = try XCTUnwrap(window.contentView)
+            let interaction = try XCTUnwrap(view.trackingAreas.compactMap { $0.owner as? PlaybackInteractionController }.first)
             let engineName = local ? "local" : "system"
             let episodeOptions = ["播放器内选集", "本剧片头片尾设置", "本次自动连播"]
             for width in [1000, 320, 175] {
                 window.setContentSize(NSSize(width: width, height: 540))
                 view.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(80))
-                let nodes = snapshot(view)
                 let prefix = "player-\(engineName)-\(type)-\(width)"
+                // Closing the previous popover resamples the real pointer, which
+                // may be outside this test window. Re-enter before querying AX.
+                interaction.setPointerOutside(true)
+                view.layoutSubtreeIfNeeded()
+                XCTAssertFalse(interaction.controlsVisible, prefix)
+                XCTAssertFalse(snapshot(view).contains { $0.name == "分集控制" || $0.name == "播放器内选集" }, prefix)
+                let move = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved,
+                    location: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
+                XCTAssertTrue(interaction.handle(move) === move, prefix)
+                XCTAssertTrue(interaction.controlsVisible, prefix)
+                view.layoutSubtreeIfNeeded()
+                let nodes = snapshot(view)
                 try savePreviewIfRequested(view, name: prefix)
                 let compact = nodes.filter { $0.name == "分集控制" }
                 let localMenu = nodes.filter { $0.name == "更多播放选项" }
@@ -226,7 +649,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         let window = NSWindow(contentViewController: host)
         window.isReleasedWhenClosed = false
         defer { window.contentViewController = nil; window.close() }
-        window.orderFront(nil)
+        showForLayout(window)
         host.view.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(60))
         let origin = try XCTUnwrap(frames["episode-stage"]).origin
@@ -258,7 +681,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         let window = NSWindow(contentViewController: host)
         window.isReleasedWhenClosed = false
         defer { window.contentViewController = nil; window.close() }
-        window.orderFront(nil)
+        showForLayout(window)
 
         func actions() async throws -> Set<String> {
             host.view.layoutSubtreeIfNeeded()
@@ -310,13 +733,13 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         let interaction = PlaybackInteractionController()
         let root = VStack {
             PlaybackInformationView(controller: controller, interaction: interaction)
-            PlaybackEpisodeNavigation(controller: controller, interaction: interaction)
+            PlaybackEpisodeHeader(controller: controller, interaction: interaction)
         }.frame(width: 560, height: 400)
         let host = NSHostingController(rootView: root)
         let window = NSWindow(contentViewController: host)
         window.isReleasedWhenClosed = false
         defer { window.contentViewController = nil; window.close() }
-        window.orderFront(nil)
+        showForLayout(window)
         host.view.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(60))
         let nodes = snapshot(host.view)
@@ -357,7 +780,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             let window = NSWindow(contentViewController: host)
             window.isReleasedWhenClosed = false
             defer { window.contentViewController = nil; window.close() }
-            window.orderFront(nil)
+            showForLayout(window)
             host.view.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(50))
             let nodes = snapshot(host.view)
@@ -400,7 +823,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             XCTAssertFalse(nodes.contains { $0.name == "窗口置顶" })
         }
         window.setContentSize(NSSize(width: 175, height: 500))
-        window.orderFront(nil)
+        showForLayout(window)
         host.view.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(60))
         let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
@@ -463,6 +886,92 @@ final class PlaybackChromeLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testGlassToolbarKeepsTwoIndependentNativeActionsAndAStableHitArea() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        var presses: [String] = []
+        let group = HStack(spacing: 8) {
+            ForEach(["后退", "刷新"], id: \.self) { title in
+                Button {
+                    presses.append(title)
+                } label: {
+                    Label(title, systemImage: title == "后退" ? "chevron.backward" : "arrow.clockwise")
+                        .navigationIconLabel()
+                }
+                .navigationIconButton()
+                .accessibilityLabel(title)
+            }
+        }
+        let host = NSHostingController(rootView: group.frame(width: 180, height: 60))
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.contentViewController = nil; window.close() }
+        showForLayout(window)
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(70))
+        let actions = snapshot(host.view).filter { $0.role == NSAccessibility.Role.button.rawValue }
+        XCTAssertEqual(actions.map(\.name), ["后退", "刷新"])
+        let frames = try actions.map { try XCTUnwrap($0.element.value(forKey: "accessibilityFrame") as? NSValue).rectValue }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(frames.first?.maxX), try XCTUnwrap(frames.last?.minX))
+        XCTAssertTrue(frames.allSatisfy { $0.width >= 30 && $0.height >= 30 }, "\(frames)")
+        for action in actions {
+            XCTAssertTrue((action.element as AnyObject).accessibilityPerformPress?() == true)
+        }
+        XCTAssertEqual(presses, ["后退", "刷新"])
+        XCTAssertTrue(frames.allSatisfy { $0.width == 36 && $0.height == 36 }, "Hit areas changed. \(frames)")
+        // Re-read the AppKit hit targets after both native presses.
+        let after = snapshot(host.view).filter { $0.role == NSAccessibility.Role.button.rawValue }
+        let postPress = try after.map { try XCTUnwrap($0.element.value(forKey: "accessibilityFrame") as? NSValue).rectValue }
+        XCTAssertEqual(frames, postPress)
+        let back = try XCTUnwrap(frames.first)
+        let refresh = try XCTUnwrap(frames.last)
+        XCTAssertEqual(back.midY, refresh.midY, accuracy: 0.5)
+        XCTAssertEqual(refresh.midX - back.midX, 36 + 8, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testTrailingTimeCanBeToggledLocallyWithoutMovingTheTimelineOrWritingPreferences() async throws {
+        let restoreAccessibility = enableAccessibilityTree()
+        defer { restoreAccessibility() }
+        let controller = try makeController(type: "Movie", runtimeTicks: 72_000_000_000)
+        controller.preparing = false
+        controller.sample()
+        let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController())
+            .frame(width: 700, height: 150)
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.contentViewController = nil; window.close() }
+        showForLayout(window)
+        func check(_ name: String, _ value: String) async throws -> (button: NSObject, track: CGRect) {
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+            let nodes = snapshot(host.view)
+            let matches = nodes.filter { $0.role == NSAccessibility.Role.button.rawValue && $0.name == name }
+            XCTAssertEqual(matches.map(\.value), [value])
+            let slider = try XCTUnwrap(nodes.first { $0.role == NSAccessibility.Role.slider.rawValue && $0.name == "播放进度" })
+            return (try XCTUnwrap(matches.first?.element),
+                    try XCTUnwrap(slider.element.value(forKey: "accessibilityFrame") as? NSValue).rectValue)
+        }
+        let original = controller.interfacePreferences
+        XCTAssertEqual(original.timeDisplay, .total)
+        let total = try await check("总时长", "2:00:00")
+        XCTAssertTrue((total.button as AnyObject).accessibilityPerformPress?() == true)
+        let remaining = try await check("剩余时间", "−2:00:00")
+        XCTAssertEqual(remaining.track, total.track)
+        XCTAssertEqual(controller.interfacePreferences, original)
+        var changed = original
+        changed.seekForwardSeconds = 30
+        controller.updateInterfacePreferences(changed)
+        _ = try await check("剩余时间", "−2:00:00")
+        changed.timeDisplay = .remaining
+        controller.updateInterfacePreferences(changed)
+        _ = try await check("剩余时间", "−2:00:00")
+        controller.updateInterfacePreferences(original)
+        _ = try await check("总时长", "2:00:00")
+    }
+
+    @MainActor
     func testSeekSliderCommitsAccessibleAndFocusedKeyboardAdjustmentsWithoutADrag() throws {
         let slider = PlaybackSeekSlider()
         slider.maxValue = 600
@@ -504,6 +1013,9 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         let controller = try makeController(type: "Movie")
         controller.preparing = false
         let size = NSSize(width: 860, height: 150)
+        // Cover the whole leading group, including the inline volume slider,
+        // with the same white test video. Keep the colour split at mid-screen.
+        let whiteWidth: CGFloat = 248
         let supportsGlass: Bool
         if #available(macOS 26, *) { supportsGlass = true } else { supportsGlass = false }
         // The last case exercises the older macOS material path on the current SDK.
@@ -515,12 +1027,12 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             var frames: [String: CGRect] = [:]
             let root = ZStack {
                 HStack(spacing: 0) {
-                    Color.white.frame(width: 120)
-                    Color.red
+                    Color.white.frame(width: whiteWidth)
+                    Color.red.frame(width: size.width / 2 - whiteWidth)
                     Color.blue
                 }
                 LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(),
-                                      materialPolicy: policy)
+                                      availableWidth: size.width, materialPolicy: policy)
             }
             .overlay(alignment: .top) {
                 if policy.surface == .material {
@@ -557,8 +1069,19 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             // Sample empty space between groups, away from the controls, edges and colour transition.
             let leftX = (leading.maxX + transport.minX) / 2
             let rightX = (transport.maxX + trailing.minX) / 2
+            XCTAssertTrue((whiteWidth..<(size.width / 2)).contains(leftX))
+            XCTAssertGreaterThan(rightX, size.width / 2)
             let left = try sample(leftX, transport.midY)
             let right = try sample(rightX, transport.midY)
+            let back = try rect(PlaybackSeekDirection.backward.label(in: controller.interfacePreferences))
+            let play = try rect("播放")
+            let forward = try rect(PlaybackSeekDirection.forward.label(in: controller.interfacePreferences))
+            for (x, reference) in [((back.maxX + play.minX) / 2, left), ((forward.minX + play.maxX) / 2, right)] {
+                let gap = try sample(x, transport.midY)
+                XCTAssertEqual(gap.redComponent, reference.redComponent, accuracy: 0.025)
+                XCTAssertEqual(gap.greenComponent, reference.greenComponent, accuracy: 0.025)
+                XCTAssertEqual(gap.blueComponent, reference.blueComponent, accuracy: 0.025)
+            }
             if policy.surface == .liquidGlass {
                 // Offscreen drawing preserves the dock's local scrim. Its
                 // WindowServer refraction is separately checked in the signed app.
@@ -591,9 +1114,9 @@ final class PlaybackChromeLayoutTests: XCTestCase {
                                          "Increased contrast must mark the boundary of the opaque dock")
                 }
             }
-            for (control, minimumContrast) in [("音量", 3.0), ("播放速度", 4.5)] {
+            for (control, minimumContrast) in [("音量", 3.0), ("播放速度", 4.5), ("hud-elapsed", 4.5)] {
                 let region = try rect(control)
-                XCTAssertLessThan(region.maxX, 120, "The contrast probe must sit over the white video region")
+                XCTAssertLessThan(region.maxX, whiteWidth, "The contrast probe must sit over the white video region")
                 let contrast = try renderedContrast(bitmap, in: region, viewSize: size)
                 XCTAssertGreaterThan(contrast, minimumContrast, "\(control) over white, surface = \(policy.surface)")
             }
@@ -672,7 +1195,9 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             }
             window.minSize = NSSize(width: 1, height: 1)
             window.setContentSize(NSSize(width: width, height: 460))
-            window.orderFront(nil)
+            showForLayout(window)
+            XCTAssertTrue(window.isVisible)
+            XCTAssertEqual(window.animationBehavior, .none)
             let content = try XCTUnwrap(window.contentView)
             content.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(60))
@@ -726,7 +1251,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentViewController = host
         window.setContentSize(NSSize(width: 175, height: 460))
-        window.orderFront(nil)
+        showForLayout(window)
         defer { window.contentViewController = nil; window.close() }
         let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
         controller.nextEpisodeMessage = "切换未能完成，可在播放器中重新选集。"
@@ -780,7 +1305,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         let host = NSHostingView(rootView: PlaybackContent(controller: controller, interaction: interaction))
         host.sizingOptions = []
         window.contentView = host
-        window.orderFront(nil)
+        showForLayout(window)
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(40))
         let nodes = snapshot(host)
@@ -881,6 +1406,14 @@ final class PlaybackChromeLayoutTests: XCTestCase {
     }
 
     @MainActor
+    private func showForLayout(_ window: NSWindow) {
+        // Keep real controls, popovers and content transitions. Only skip
+        // animating this short-lived test window onto and off the desktop.
+        window.animationBehavior = .none
+        window.orderFront(nil)
+    }
+
+    @MainActor
     private func enableAccessibilityTree() -> () -> Void {
         let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
         let app = NSApplication.shared
@@ -916,7 +1449,14 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         }
         let role = string("accessibilityRole") ?? ""
         let name = string("accessibilityLabel") ?? string("accessibilityTitle") ?? ""
-        let children = attribute("accessibilityChildren") as? [NSObject] ?? []
+        let children: [NSObject]
+        if let table = element as? NSTableView {
+            // SwiftUI List can return opaque AX row proxies in-process.
+            // Inspect only the mounted rows and their actual controls.
+            children = (0..<table.numberOfRows).compactMap { table.rowView(atRow: $0, makeIfNecessary: false) }
+        } else {
+            children = attribute("accessibilityChildren") as? [NSObject] ?? []
+        }
         return [(role, name, string("accessibilityValue") ?? "", element)] + children.flatMap(snapshot)
     }
 
@@ -933,9 +1473,11 @@ final class PlaybackChromeLayoutTests: XCTestCase {
 
     @MainActor
     private func makeController(type: String = "Episode", sources: [MediaSource] = [], requestedSource: String? = nil,
+                                runtimeTicks: Int64? = nil,
                                 save: @escaping (Int64, Bool) -> Bool = { _, _ in true }) throws -> NativePlaybackController {
         var item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"fixture","Name":"Test title","Type":"\#(type)","IndexNumber":2,"ParentIndexNumber":1}"#.utf8))
         item.mediaSources = sources
+        item.runTimeTicks = runtimeTicks
         let connection = ServerConnection(kind: .emby, name: "Test", baseURL: URL(string: "https://example.test")!,
                                           serverID: "server", userID: "user", username: "test")
         let controller = NativePlaybackController(item: item, connection: connection,

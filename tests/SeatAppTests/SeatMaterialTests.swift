@@ -5,6 +5,8 @@ final class SeatMaterialTests: XCTestCase {
     func testPlatformFallbackDoesNotRequireLiquidGlassOnOlderMacs() {
         XCTAssertEqual(policy(supportsGlass: true).surface, .liquidGlass)
         XCTAssertEqual(policy(supportsGlass: false).surface, .material)
+        XCTAssertTrue(policy(supportsGlass: true).allowsInteractiveGlass)
+        XCTAssertFalse(policy(supportsGlass: false).allowsInteractiveGlass)
     }
 
     func testReadabilityPreferencesOverrideBothKindsOfTranslucency() {
@@ -30,6 +32,8 @@ final class SeatMaterialTests: XCTestCase {
                                          increasedContrast: increasedContrast, reduceMotion: true)
                     XCTAssertTrue(normal.allowsAnimation)
                     XCTAssertFalse(reduced.allowsAnimation)
+                    XCTAssertFalse(reduced.allowsInteractiveGlass)
+                    XCTAssertEqual(normal.allowsInteractiveGlass, supportsGlass && !reduceTransparency && !increasedContrast)
                     XCTAssertEqual(normal.surface, reduced.surface)
                     XCTAssertEqual(normal.emphasizesBoundary, reduced.emphasizesBoundary)
                 }

@@ -36,3 +36,5 @@ int seat_mpv_render_update(seat_mpv *engine) { return 0; }
 int seat_mpv_render(seat_mpv *engine, int framebuffer, int width, int height, int flip) { return -1; }
 void seat_mpv_render_destroy(seat_mpv *engine) {}
 void seat_mpv_destroy(seat_mpv *engine) {}
+int seat_mpv_preview_create(seat_mpv *engine, seat_mpv_preview_stream stream) { return -1; }
+int seat_mpv_preview_render(seat_mpv *engine, void *pixels, size_t bytes) { return -1; }

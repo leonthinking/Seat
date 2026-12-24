@@ -120,7 +120,7 @@ extension MediaServerClient {
         guard info.errorCode == nil else { throw MediaServerError.directPlayUnavailable }
         let sessionID = info.playSessionID ?? UUID().uuidString
         guard Self.validPlaybackIdentifier(sessionID) else { throw MediaServerError.invalidResponse }
-        let candidates = info.mediaSources.filter { Self.isPlaybackCandidate($0) && (mediaSourceID == nil || $0.id == mediaSourceID) }
+        let candidates = try info.playbackCandidates(for: mediaSourceID)
         guard Set(candidates.map(\.id)).count == candidates.count else { throw MediaServerError.invalidResponse }
         guard let source = candidates.first(where: { candidate in
             guard candidate.supportsDirectPlay != false, Self.localContainerExtension(candidate.container) != nil else { return false }

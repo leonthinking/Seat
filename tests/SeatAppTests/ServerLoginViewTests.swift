@@ -18,6 +18,12 @@ final class ServerLoginViewTests: XCTestCase {
         let fields = textFields(in: host.controller.view)
         XCTAssertEqual(fields.count, 6)
         XCTAssertTrue(fields.allSatisfy { $0.stringValue.isEmpty })
+        let scroll = try XCTUnwrap(scrollViews(in: host.controller.view).first)
+        for field in fields {
+            let rect = scroll.convert(field.bounds, from: field)
+            XCTAssertTrue(scroll.bounds.contains(rect), "The default sheet should reveal every field without scrolling")
+        }
+        XCTAssertEqual(host.controller.sizeThatFits(in: NSSize(width: 930, height: 650)), size)
         XCTAssertEqual(fields.filter { $0 is NSSecureTextField }.count, 1)
         let placeholders = Set(fields.compactMap(\.placeholderString))
         XCTAssertTrue(placeholders.contains("留空自动获取服务器名称"))
@@ -61,6 +67,77 @@ final class ServerLoginViewTests: XCTestCase {
                 try savePreviewIfRequested(host.controller.view, name: "server-login-plex-manual")
             }
         }
+    }
+
+    func testCompactProfileSwitchReplacesPlexTokenWithUGREENDefaults() async throws {
+        let compact = NSSize(width: 460, height: 480)
+        let state = makeState()
+        state.source = .plex
+        let host = makeHost(existing: nil, state: state, size: compact)
+        defer { close(host) }
+        let view = host.controller.view
+        try await settle(view)
+        XCTAssertEqual(textFields(in: view).count, 1)
+        XCTAssertTrue(state.needsPlexAuthorization)
+        assertFits(host, size: compact)
+
+        state.plexManual = true
+        state.address = "https://plex.example.invalid:32400"
+        state.password = "synthetic-plex-token"
+        try await settle(view)
+        XCTAssertEqual(textFields(in: view).count, 5)
+        XCTAssertTrue(state.canSubmit)
+        assertFits(host, size: compact)
+
+        let source = try XCTUnwrap(nativeViews(in: view).compactMap { $0 as? NSPopUpButton }.first)
+        source.selectItem(withTitle: ServerLoginSource.ugreen.name)
+        XCTAssertTrue(source.sendAction(source.action, to: source.target))
+        try await settle(view)
+        XCTAssertEqual(state.source, .ugreen)
+        XCTAssertFalse(state.canSubmit)
+        XCTAssertTrue(state.password.isEmpty)
+        let fields = textFields(in: view)
+        XCTAssertEqual(fields.count, 6)
+        XCTAssertEqual(Set(fields.map(\.stringValue)), ["", "9443", "/emby"])
+        XCTAssertEqual(fields.compactMap { $0 as? NSSecureTextField }.first?.stringValue, "")
+        XCTAssertEqual(nativeViews(in: view).compactMap { $0 as? NSSwitch }.first?.state, .on)
+        assertFits(host, size: compact)
+    }
+
+    func testCompactLoginKeepsFieldsEditableAndStartsLibrarySelectionAtTop() async throws {
+        let compact = NSSize(width: 460, height: 480)
+        let connection = ServerConnection(kind: .ugreen, name: "家庭影音",
+            baseURL: URL(string: "https://media.example.invalid:9443/emby")!,
+            serverID: "fixture-server", userID: "fixture-user", username: "fixture-viewer")
+        let libraries = (1...24).map {
+            MediaLibrary(id: "row-\($0)", name: String(repeating: "合成媒体库", count: 12) + "\($0)", collectionType: "tvshows")
+        }
+        let state = makeState(connection: connection, libraries: libraries)
+        state.address = connection.baseURL.absoluteString
+        state.username = connection.username
+        state.source = .ugreen
+        let host = makeHost(existing: nil, state: state, size: compact)
+        defer { close(host) }
+        let view = host.controller.view
+        try await settle(view)
+        assertFits(host, size: compact)
+        let fields = textFields(in: view)
+        XCTAssertEqual(fields.count, 6)
+        XCTAssertEqual(fields.filter { $0 is NSSecureTextField }.count, 1)
+        let scroll = try XCTUnwrap(scrollViews(in: view).first)
+        let document = try XCTUnwrap(scroll.documentView)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: document.bounds.height - scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await settle(view)
+        XCTAssertGreaterThan(scroll.contentView.bounds.origin.y, 0)
+        state.login()
+        try await waitFor { state.authenticated != nil }
+        try await settle(view)
+        assertFits(host, size: compact)
+        let libraryScroll = try XCTUnwrap(scrollViews(in: view).first)
+        XCTAssertEqual(libraryScroll.contentView.bounds.origin.y, 0, accuracy: 1)
+        XCTAssertTrue(textFields(in: view).isEmpty)
+        try savePreviewIfRequested(view, name: "server-login-compact-libraries")
     }
 
     func testExistingConnectionRendersSplitAddressAndNameWithoutRestoringPassword() async throws {
@@ -193,7 +270,8 @@ final class ServerLoginViewTests: XCTestCase {
 
     private typealias Host = (controller: NSHostingController<AnyView>, window: NSWindow)
 
-    private func makeHost(existing: ServerConnection?, state: ServerLoginState? = nil) -> Host {
+    private func makeHost(existing: ServerConnection?, state: ServerLoginState? = nil, size: NSSize? = nil) -> Host {
+        let size = size ?? self.size
         _ = NSApplication.shared
         let model = ApplicationModel(storage: ServerLoginViewStorage(),
             credentials: CredentialAccess(read: { _ in throw ApplicationPersistenceError.unavailable }, save: { _, _ in }, remove: { _ in }),
@@ -214,7 +292,8 @@ final class ServerLoginViewTests: XCTestCase {
         host.window.close()
     }
 
-    private func assertFits(_ host: Host, file: StaticString = #filePath, line: UInt = #line) {
+    private func assertFits(_ host: Host, size: NSSize? = nil, file: StaticString = #filePath, line: UInt = #line) {
+        let size = size ?? self.size
         let fitting = host.controller.sizeThatFits(in: size)
         XCTAssertLessThanOrEqual(fitting.width, size.width + 1, file: file, line: line)
         XCTAssertLessThanOrEqual(fitting.height, size.height + 1, file: file, line: line)

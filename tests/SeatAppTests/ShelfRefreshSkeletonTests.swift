@@ -103,37 +103,125 @@ final class ShelfRefreshSkeletonTests: XCTestCase {
     }
 
     @MainActor
+    func testOnlyVisiblePageContributesRegionsWhenTwoMountedGridsTradePlaces() async throws {
+        let size = CGSize(width: 320, height: 210)
+        var measured: [ShelfRefreshRegion] = []
+        func page(_ radius: CGFloat) -> some View {
+            VStack {
+                Color.orange.frame(height: 20).shelfRefreshRegion(cornerRadius: radius)
+                LazyVGrid(columns: [.init(.fixed(90)), .init(.fixed(90))]) {
+                    Color.blue.frame(height: 80).shelfRefreshRegion(cornerRadius: radius + 1)
+                    Color.red.frame(height: 80).shelfRefreshRegion(cornerRadius: radius + 2)
+                        .shelfRefreshRegionsVisible(false)
+                }.shelfRefreshGrid()
+            }
+        }
+        func root(_ first: Bool) -> some View {
+            ZStack {
+                page(3).shelfRefreshRegionsVisible(first).shelfRefreshPage()
+                page(7).shelfRefreshRegionsVisible(!first).shelfRefreshPage()
+            }
+            .shelfRefreshViewport(size)
+            .onPreferenceChange(ShelfRefreshRegionsKey.self) { measured = $0 }
+        }
+        let host = NSHostingController(rootView: root(true))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        window.setContentSize(size)
+        defer { window.contentViewController = nil; window.close() }
+        for first in [true, false, true, false] {
+            host.rootView = root(first)
+            try await settle(host.view)
+            XCTAssertEqual(measured.map(\.cornerRadius).sorted(), first ? [3, 4] : [7, 8])
+        }
+    }
+
+    @MainActor
+    func testGridRefreshMeasurementsMatchIndividualRegionsAfterScrollingAndClipping() async throws {
+        let size = CGSize(width: 300, height: 230)
+        var grouped: [ShelfRefreshRegion] = []
+        var individual: [ShelfRefreshRegion] = []
+        func grid() -> some View {
+            LazyVGrid(columns: [.init(.fixed(96)), .init(.fixed(96))], spacing: 12) {
+                ForEach(0..<50, id: \.self) { index in
+                    VStack(spacing: 6) {
+                        Color.blue.frame(height: 80)
+                            .shelfRefreshRegion(cornerRadius: 9, isBackdrop: index.isMultiple(of: 2))
+                        Color.red.frame(height: 18).shelfRefreshRegion()
+                        Color.clear.frame(height: 4).shelfRefreshRegion(cornerRadius: 15)
+                            .shelfRefreshRegionsVisible(false)
+                    }
+                }
+            }
+        }
+        let root = VStack(spacing: 0) {
+            Color.clear.frame(height: 35)
+            ScrollView {
+                ZStack {
+                    grid().shelfRefreshGrid()
+                        .onPreferenceChange(ShelfRefreshRegionsKey.self) { grouped = $0 }
+                    grid().onPreferenceChange(ShelfRefreshRegionsKey.self) { individual = $0 }
+                }
+                .padding(.top, 8)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .shelfRefreshViewport(size)
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        host.sizingOptions = []
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        window.setContentSize(size)
+        defer { window.contentViewController = nil; window.close() }
+        try await settle(host.view)
+
+        let scroll = try XCTUnwrap(scrollViews(in: host.view).first)
+        for offset in [0, 49, 815, 0] {
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: offset))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            try await settle(host.view)
+            XCTAssertFalse(individual.isEmpty)
+            XCTAssertEqual(grouped, individual)
+            XCTAssertTrue(grouped.contains(where: \.isBackdrop))
+            XCTAssertTrue(grouped.allSatisfy { $0.cornerRadius != 15 && $0.visibleFrame.minY >= 35 })
+            if offset == 49 {
+                XCTAssertTrue(grouped.contains { $0.frame.minY < 35 && $0.visibleFrame.minY == 35 })
+            }
+        }
+    }
+
+    @MainActor
     func testColdStartHeroAndRailsReserveTheSameSpaceAsFinalArtwork() {
-        // Measure the two real caption styles. CJK glyphs can add a point
-        // beyond the Latin line height, which accumulates across both rails.
+        // The real poster has a separate gap above the two caption lines.
+        // Measure those lines with CJK text and check the 2:3 artwork independently.
         let captionSize = CGSize(width: 152, height: 100)
-        let posterCaption = NSHostingController(rootView: VStack(spacing: 8) {
-            Text("合成电影 000").font(.system(size: 12, weight: .medium))
-            Text("90 分钟").font(.system(size: 10))
+        let posterCaption = NSHostingController(rootView: VStack(spacing: 3) {
+            Text("合成电影 000").font(.system(size: 12, weight: .semibold))
+            Text("2026  90 分钟").font(.system(size: 11))
         }).sizeThatFits(in: captionSize)
-        let continuingCaption = NSHostingController(rootView: VStack(spacing: 6) {
-            Text("合成电影 000").font(.system(size: 13, weight: .medium))
-            Text("剩余 01:10:00").font(.system(size: 11))
-        }).sizeThatFits(in: captionSize)
-        for width in [CGFloat(666), 1000, 1607] {
+        for width in [CGFloat(666), 1000, 1383, 1607, 1920] {
             let proposal = CGSize(width: width, height: 2000)
-            XCTAssertEqual(HomeHeroCarousel.height(for: proposal), min(780, max(440, width * 9 / 16)), accuracy: 1)
-            for height in [CGFloat(650), 978, 2000] {
+            let previewHeight = CGFloat(254) * 9 / 16
+            for height in [CGFloat(510), 650, 811, 978, 2000] {
                 let viewport = CGSize(width: width, height: height)
                 let hero = NSHostingController(rootView: ShelfRefreshSkeleton(.hero)
                     .frame(height: HomeHeroCarousel.height(for: viewport))).sizeThatFits(in: viewport)
                 XCTAssertEqual(hero.width, width, accuracy: 1)
-                XCTAssertEqual(hero.height, max(440, min(780, width * 9 / 16, height - 302)), accuracy: 1)
+                XCTAssertEqual(height - hero.height - 28 - 22 - 16, previewHeight / 2, accuracy: 1)
             }
             for poster in PosterSize.allCases {
                 let rail = NSHostingController(rootView: ShelfRefreshSkeleton(.posterRail, posterSize: poster))
                     .sizeThatFits(in: proposal)
-                XCTAssertEqual(rail.height, poster.homeWidth * 2.85 / 2 + 8 + posterCaption.height + 6, accuracy: 1)
+                XCTAssertEqual(rail.height, poster.homeWidth * 3 / 2 + 7 + posterCaption.height + 6, accuracy: 1)
                 XCTAssertLessThanOrEqual(rail.width, width + 1)
             }
             let resume = NSHostingController(rootView: ShelfRefreshSkeleton(.continuingRail)).sizeThatFits(in: proposal)
-            let previewHeight = CGFloat(254) * 9 / 16
-            let captionAndPadding: CGFloat = 2 + continuingCaption.height + 28 + 4
+            let captionAndPadding: CGFloat = 65 + 4
             XCTAssertEqual(resume.height, previewHeight + captionAndPadding, accuracy: 1)
         }
     }

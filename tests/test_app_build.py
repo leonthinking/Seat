@@ -35,7 +35,6 @@ class AppBuildTests(unittest.TestCase):
         (self.root / "icon/Seat.png").write_bytes(b"icon-stub")
         (self.root / "docs/third-party-media.md").write_text("test notice")
         (self.root / "LICENSE").write_text("test license")
-        (self.root / "scripts/bundle-media-libraries.py").write_text("# Deliberate offline stub.\n")
         self.app = self.root / "build/Seat.app"
         (self.app / "Contents/MacOS").mkdir(parents=True)
         shutil.copyfile(self.root / "scripts/Info.plist", self.app / "Contents/Info.plist")
@@ -83,6 +82,9 @@ binary_dir.mkdir(exist_ok=True)
 if "--show-bin-path" in sys.argv:
     print(binary_dir)
 else:
+    flags = [sys.argv[i + 1] for i, flag in enumerate(sys.argv) if flag == "-Xswiftc"]
+    expected = ["-Xclang-linker", "-isysroot", "-Xclang-linker", str(root / "Xcode Beta/MacOSX.sdk")]
+    assert any(flags[i:i + 4] == expected for i in range(len(flags))), flags
     edition = "local"
     if os.environ.get("SEATSIX_SYSTEM_PLAYER") == "1":
         edition = "system"
@@ -98,6 +100,20 @@ else:
     (binary_dir / "Theater_TheaterApp.bundle").mkdir(exist_ok=True)
 ''')
         swift.chmod(0o755)
+        xcrun = self.root / "tools/xcrun"
+        xcrun.write_text(f"#!{sys.executable}\n" + common + '''
+assert sys.argv[1:3] == ["--sdk", "macosx"]
+print({"--show-sdk-path": root / "Xcode Beta/MacOSX.sdk", "--show-sdk-version": "26.5"}[sys.argv[3]])
+''')
+        xcrun.chmod(0o755)
+        (self.root / "scripts/bundle-media-libraries.py").write_text(common + '''
+if "--verify-linked-sdk" in sys.argv:
+    assert sys.argv[1:3] == ["--verify-linked-sdk", "26.5"]
+    assert (Path(sys.argv[3]) / "Contents/MacOS/Seat").read_text() == build_id
+    event("linked-sdk")
+    if os.environ.get("SEATSIX_TEST_WRONG_SDK") == "1":
+        sys.exit(10)
+''')
         uname = self.root / "tools/uname"
         uname.write_text('#!/bin/sh\necho "${SEATSIX_TEST_ARCH:-arm64}"\n')
         uname.chmod(0o755)
@@ -271,6 +287,7 @@ event("signed")
         self.assertIn("local:local-arm64", self.events())
         self.assertEqual(self.events().count("local:build"), 1)
         self.assertIn("local:configuration=release", self.events())
+        self.assertLess(self.events().index("local:linked-sdk"), self.events().index("local:sign-start"))
         self.assertIn("local:mode=local", self.events())
         self.assertIn("local:verify", self.events())
         self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "local")
@@ -290,6 +307,7 @@ event("signed")
         self.previous_brand.symlink_to(self.app.name)
         self.complete(self.start_build("public", arguments=("release", "--public")))
         self.assertIn("public:system-arm64", self.events())
+        self.assertIn("public:linked-sdk", self.events())
         self.assertEqual(self.events().count("public:build"), 1)
         self.assertIn("public:mode=public", self.events())
         app = self.root / "build/public/Seat.app"
@@ -310,6 +328,7 @@ event("signed")
         with mock.patch.dict(os.environ, {"SEATSIX_DECODER_PREFIX": str(sdk), "SEATSIX_SYSTEM_PLAYER": "1"}):
             self.complete(self.start_build("full", arguments=("release", "--full")))
         self.assertIn("full:full-arm64", self.events())
+        self.assertIn("full:linked-sdk", self.events())
         self.assertEqual(self.events().count("full:build"), 1)
         self.assertIn("full:mode=public", self.events())
         app = self.root / "build/full/Seat.app"
@@ -318,6 +337,17 @@ event("signed")
         self.assert_only_seat(app)
         self.assertEqual(os.readlink(self.legacy), self.app.name)
         self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "old")
+
+    def test_linking_the_deployment_target_as_sdk_keeps_the_previous_app(self):
+        with mock.patch.dict(os.environ, {"SEATSIX_TEST_WRONG_SDK": "1"}):
+            process = self.start_build("old-sdk", arguments=("release", "--local"))
+            output, errors = process.communicate(timeout=10)
+        self.assertNotEqual(process.returncode, 0, errors)
+        self.assertIn("old-sdk:linked-sdk", self.events())
+        self.assertNotIn("old-sdk:sign-start", self.events())
+        self.assertNotIn("Built: ", output)
+        self.assertEqual((self.app / "Contents/MacOS/Seat").read_text(), "old")
+        self.assertTrue((self.app / "original-marker").exists())
 
     def test_local_signing_and_verification_failure_preserve_published_bundle(self):
         self.previous_brand.symlink_to(self.app.name)
@@ -538,6 +568,9 @@ Path.rename = race_with_retirement
         source = BUILD_SCRIPT.parents[1] / "icon/Seat.png"
         subprocess.run(["/bin/bash", BUILD_SCRIPT.with_name("build-icon.sh"), source, self.root, output],
                        check=True)
+        self.assert_icon_sizes(output)
+
+    def assert_icon_sizes(self, output):
         decoded = self.root / "Decoded.iconset"
         subprocess.run(["/usr/bin/iconutil", "-c", "iconset", output, "-o", decoded], check=True)
         for points in (16, 32, 128, 256, 512):
@@ -545,6 +578,42 @@ Path.rename = race_with_retirement
                 with self.subTest(points=points, scale=scale):
                     image = (decoded / f"icon_{points}x{points}{suffix}.png").read_bytes()
                     self.assertEqual(struct.unpack(">II", image[16:24]), (points * scale,) * 2)
+
+    def run_icon_fallback(self, staging, decoder=None):
+        # Force only the encoder to fail in a temporary copy. Keep the real
+        # artwork, sips, and (unless simulating a failed decode) iconutil.
+        script = BUILD_SCRIPT.with_name("build-icon.sh").read_text()
+        encoder = '/usr/bin/iconutil -c icns "$iconset" -o "$output"'
+        self.assertIn(encoder, script)
+        script = script.replace(encoder, "false")
+        if decoder is not None:
+            command = '/usr/bin/iconutil -c iconset "$output" -o "$decoded"'
+            self.assertIn(command, script)
+            script = script.replace(command, decoder)
+        temporary_script = staging / "build-icon.sh"
+        temporary_script.write_text(script)
+        source = BUILD_SCRIPT.parents[1] / "icon/Seat.png"
+        result = subprocess.run(["/bin/bash", temporary_script, source, staging, staging / "Seat.icns"],
+                                capture_output=True, text=True)
+        self.assertIn("ICNS container fallback", result.stderr)
+        return result
+
+    def test_icon_fallback_round_trips_when_system_encoder_fails(self):
+        result = self.run_icon_fallback(self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_icon_sizes(self.root / "Seat.icns")
+
+    def test_icon_fallback_rejects_failed_stale_or_invalid_decode(self):
+        for name, decoder in (
+            ("failure", 'cp -R "$iconset" "$decoded" && false'),
+            ("stale", 'cp -R "$iconset" "$2/Seat-roundtrip.iconset"'),
+            ("wrong-size", 'cp -R "$iconset" "$decoded" && cp "$iconset/icon_32x32.png" "$decoded/icon_16x16.png"'),
+        ):
+            with self.subTest(name=name):
+                staging = self.root / name
+                staging.mkdir()
+                result = self.run_icon_fallback(staging, decoder)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
 
     def test_default_signing_failure_never_retries_local_mode(self):
         failed = self.start_build("default", fail_sign=True)

@@ -108,6 +108,10 @@ build_app() {
   mkdir -p "$staging_app/Contents/MacOS" "$staging_app/Contents/Resources"
   args=(-c "$configuration" --arch arm64)
   build_args=(--disable-sandbox --product Seat)
+  # Swift Build can otherwise record the deployment target as the SDK and
+  # opt AppKit into the older appearance. Give Clang the same SDK at link time.
+  macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
+  build_args+=(-Xswiftc -Xclang-linker -Xswiftc -isysroot -Xswiftc -Xclang-linker -Xswiftc "$macos_sdk")
   if [[ "$distribution" == true ]]; then
     args+=(--scratch-path "$PWD/.build/$signing_mode")
     build_args+=(-Xswiftc -file-prefix-map -Xswiftc "$PWD=." -Xcc "-ffile-prefix-map=$PWD=." -Xlinker -S)
@@ -116,6 +120,7 @@ build_app() {
   bin_path="$(swift build "${args[@]}" --show-bin-path)"
   executable="$staging_app/Contents/MacOS/Seat"
   cp "$bin_path/Seat" "$executable"
+  python3 scripts/bundle-media-libraries.py --verify-linked-sdk "$(xcrun --sdk macosx --show-sdk-version)" "$staging_app"
   if [[ "$distribution" == true ]]; then
     player=system
     if [[ "$signing_mode" == full ]]; then player=full; fi

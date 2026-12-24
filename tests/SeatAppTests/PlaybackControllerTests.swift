@@ -123,6 +123,39 @@ final class PlaybackControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedProgressWritesReportOnlyTheFailedStageWithoutRetrying() async throws {
+        let failures: [(PlaybackWrite.Kind, SeatErrorLog.Event)] = [
+            (.start, .progressStart), (.progress, .progressWrite), (.stop, .progressStop)
+        ]
+        for (kind, event) in failures {
+            let log = SeatErrorLog(directory: nil)
+            let diagnostics = SeatErrorRecorder(log: log)
+            var attempts = [PlaybackWrite.Kind]()
+            var failed = 0
+            let pump = PlaybackReportPump(send: { request in
+                attempts.append(request.kind)
+                if request.kind == kind { throw MediaServerError.httpStatus(503) }
+            }, acknowledged: { _ in }, diagnostics: diagnostics, engine: .mpv, failed: { failed += 1 })
+            pump.start(ticks: 0, revision: 1)
+            try await waitUntil { pump.outstandingCount == 0 }
+            pump.progress(ticks: 12345678, paused: false, revision: 2)
+            try await waitUntil { pump.outstandingCount == 0 }
+            await pump.stop(ticks: 12345678, revision: 3)
+            await diagnostics.flush()
+            let rows = try await log.lines()
+            XCTAssertEqual(failed, 1)
+            XCTAssertEqual(attempts.last, kind)
+            XCTAssertTrue(pump.uncertain)
+            XCTAssertEqual(rows.count, 1)
+            let line = try XCTUnwrap(rows.first)
+            XCTAssertTrue(line.contains(event.title))
+            XCTAssertTrue(line.contains("mpv"))
+            XCTAssertTrue(line.contains("HTTP 503"))
+            XCTAssertFalse(line.contains("12345678"))
+        }
+    }
+
+    @MainActor
     func testFailedLocalSaveNeverClaimsProgressIsSafelyStored() throws {
         let item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"movie","Name":"Test","Type":"Movie"}"#.utf8))
         let connection = ServerConnection(kind: .emby, name: "Test", baseURL: URL(string: "https://example.test")!, serverID: "server", userID: "user", username: "name")
@@ -179,6 +212,8 @@ final class PlaybackControllerTests: XCTestCase {
         let connection = ServerConnection(kind: .emby, name: "Test", baseURL: URL(string: "https://example.test")!, serverID: "server", userID: "user", username: "name")
         let controller = NativePlaybackController(item: item, connection: connection,
             client: MediaServerClient(connection: connection, token: "", deviceID: "test")) { _, _ in true }
+        var stops = 0
+        controller.onPlaybackStopped = { _ in stops += 1 }
         let selection = controller.beginEpisodeSwitch()
         await controller.completeNaturally()
         XCTAssertTrue(controller.isEpisodeSwitchCurrent(selection))
@@ -188,6 +223,7 @@ final class PlaybackControllerTests: XCTestCase {
         XCTAssertFalse(controller.isActive)
         await controller.stop()
         XCTAssertFalse(controller.isEpisodeSwitchCurrent(selection), "An explicit close/stop must still cancel it")
+        XCTAssertEqual(stops, 0, "Closing before playback starts must not signal a stopped viewing session")
     }
 
     @MainActor

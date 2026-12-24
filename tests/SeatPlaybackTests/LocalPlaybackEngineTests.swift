@@ -25,6 +25,24 @@ final class LocalPlaybackEngineTests: XCTestCase {
         XCTAssertEqual(try LocalPlaybackEngine.boundedTime(5, duration: nil), 5)
     }
 
+    func testInvalidMovieReportsTheOriginalDecoderFailure() async throws {
+        _ = NSApplication.shared
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mkv")
+        try Data("not a movie".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            try await engine.load(url: url)
+            XCTFail("The fixture contains no playable stream")
+        } catch let error as LocalPlaybackError {
+            guard case .decodingFailed(let code) = error else { return XCTFail("Missing decoder failure") }
+            XCTAssertLessThan(code, 0)
+            XCTAssertEqual(engine.snapshot.playbackError, error)
+            XCTAssertEqual(engine.snapshot.failure, error.localizedDescription)
+        }
+    }
+
     func testShutdownIsIdempotentAndRejectsFurtherOperations() async throws {
         _ = NSApplication.shared
         let engine = try LocalPlaybackEngine()

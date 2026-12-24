@@ -31,6 +31,8 @@ final class PlaybackReportPump {
     private let send: Sender
     private let acknowledged: (PlaybackWrite) -> Void
     private let failed: () -> Void
+    private let diagnostics: SeatErrorRecorder
+    private let engine: SeatErrorLog.Engine?
     private var active = false
     private var pending: PlaybackWrite?
     private var started = false
@@ -40,7 +42,10 @@ final class PlaybackReportPump {
     private(set) var finished = false
     var outstandingCount: Int { (active ? 1 : 0) + (pending == nil ? 0 : 1) }
 
-    init(send: @escaping Sender, acknowledged: @escaping (PlaybackWrite) -> Void, failed: @escaping () -> Void) {
+    init(send: @escaping Sender, acknowledged: @escaping (PlaybackWrite) -> Void,
+         diagnostics: SeatErrorRecorder? = nil, engine: SeatErrorLog.Engine? = nil, failed: @escaping () -> Void) {
+        self.diagnostics = diagnostics ?? SeatErrorRecorder()
+        self.engine = engine
         self.send = send; self.acknowledged = acknowledged; self.failed = failed
     }
 
@@ -82,6 +87,13 @@ final class PlaybackReportPump {
                 if write.kind == .stop { finished = true; pending = nil }
             } catch {
                 uncertain = true; pending = nil
+                let event: SeatErrorLog.Event
+                switch write.kind {
+                case .start: event = .progressStart
+                case .progress: event = .progressWrite
+                case .stop: event = .progressStop
+                }
+                diagnostics.record(event, error: error, engine: engine)
                 failed()
             }
             if uncertain || finished { current = nil }
@@ -165,6 +177,16 @@ final class NativePlaybackController: ObservableObject {
     let item: MediaItem
     let connection: ServerConnection
     let playbackDefaults: ApplicationPreferences
+    let aiSubtitles: AISubtitleSession
+    let timelinePreview = PlaybackPreviewController()
+    let episodePreloader = EpisodePreloader()
+    @Published private(set) var pictureInPicture: PlaybackPictureInPicture?
+    @Published private(set) var isInPictureInPicture = false
+    private var windowIsMiniaturized = false
+    private(set) var explicitPauseRequested = false
+    @Published private(set) var nextEpisodePreload: EpisodePreloader.State = .idle
+    var onSetControlLayout: ((PlaybackControlLayout) -> Bool)?
+    private var captionSelectionObservation: AnyCancellable?
     @Published private(set) var interfacePreferences: ApplicationPreferences
     @Published private(set) var isWindowOnTop = false
     var onToggleWindowOnTop: (() -> Void)?
@@ -178,19 +200,34 @@ final class NativePlaybackController: ObservableObject {
     @Published private(set) var durationSeconds = 0.0
     @Published private(set) var isPaused = true
     @Published private(set) var isBuffering = false
+    func updateBuffering(_ buffering: Bool) {
+        if isBuffering != buffering { isBuffering = buffering }
+    }
     @Published private(set) var volume = 1.0
     @Published private(set) var playbackRate = 1.0
     @Published private(set) var changingPlaybackRate = false
     @Published private(set) var playbackControlMessage: String?
-    @Published var autoPlayNextEpisode = true
+    @Published var autoPlayNextEpisode = true {
+        didSet {
+            guard !autoPlayNextEpisode else { return }
+            // A lookup already in flight belongs to this natural end. Later
+            // re-enabling the preference must not revive that stale response.
+            if loadingNextEpisode { cancelAutomaticContinuation() }
+            else { episodePreloader.cancel() }
+        }
+    }
     @Published var nextEpisodeMessage: String?
     // A controller owns a single episode. Recompute adjacency and the season
     // lookup only when its sequence changes, never on playback clock ticks.
     @Published var episodeSequence: EpisodeSequence? {
-        didSet { episodeNavigation = .init(for: item, in: episodeSequence) }
+        didSet {
+            episodePreloader.cancel()
+            episodeNavigation = .init(for: item, in: episodeSequence)
+        }
     }
     private(set) var episodeNavigation: EpisodeNavigationPresentation
     @Published private(set) var switchingEpisode = false
+    @Published var loadingNextEpisode = false
     @Published var episodeRecoveryChoice: EpisodeRecoveryChoice?
     @Published private(set) var seriesSkipSettings = SeriesSkipSettings()
     @Published private(set) var seriesSkipMessage: String?
@@ -208,6 +245,7 @@ final class NativePlaybackController: ObservableObject {
     var canSelectEpisode: Bool {
         item.type == "Episode" && episodeSequence != nil && !preparing && !stopping && !switchingEpisode
     }
+    var onPlaybackStopped: ((MediaItem) -> Void)?
     var onNaturalCompletion: ((NativePlaybackController) async -> Void)?
     private var completion: PlaybackCompletionGate
     var canAutomaticallyContinue: Bool { completion.mayContinue && !minimizePausePolicy.blocksAutomaticPlayback }
@@ -235,6 +273,23 @@ final class NativePlaybackController: ObservableObject {
     var preferenceAccess: PlaybackPreferencesAccess?
     private(set) var filmPreferences: FilmPlaybackPreferences?
     @Published private(set) var subtitlePresentation = SubtitlePresentation()
+    private var selectedSubtitleServerTag: String? {
+        guard subtitleTracks.contains(where: { $0.id == selectedSubtitleTrackID && $0.isExternal }) else { return nil }
+        return serverSubtitles.first(where: serverSubtitleIsSelected)?.language
+    }
+    var captionSource: CaptionSource {
+        if aiSubtitles.selection.transcribe {
+            return CaptionSource(track: audioTracks.first { $0.id == selectedAudioTrackID }?.language)
+        }
+        return CaptionSource(track: subtitleTracks.first { $0.id == selectedSubtitleTrackID }?.language,
+                             server: selectedSubtitleServerTag)
+    }
+    var canConfigureSubtitles: Bool { isActive && !preparing && !stopping && !switchingEpisode }
+    var canExportFrame: Bool {
+        guard isActive, !preparing, !stopping, !switchingEpisode, !seekingLocally,
+              let state = localEngine?.snapshot else { return false }
+        return state.loaded && !state.seeking && !state.ended && state.videoWidth > 0 && state.videoHeight > 0
+    }
     var selectedSubtitleIsBitmap: Bool {
         guard let track = subtitleTracks.first(where: { $0.id == selectedSubtitleTrackID }) else { return false }
         return ["hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvb_subtitle", "vobsub"].contains(track.codec?.lowercased() ?? "")
@@ -251,6 +306,8 @@ final class NativePlaybackController: ObservableObject {
     @Published var playbackLabel = "正在准备"
     @Published var stopping = false
     private let client: MediaServerClient
+    private let diagnostics: SeatErrorRecorder
+    private var playbackEngine: SeatErrorLog.Engine?
     private let save: (Int64, Bool) -> Bool
     private var plan: PlaybackPlan?
     // Requested versions can be absent or obsolete. Only a negotiated version or
@@ -281,21 +338,31 @@ final class NativePlaybackController: ObservableObject {
     init(item: MediaItem, connection: ServerConnection, client: MediaServerClient,
          mediaSourceID: String? = nil,
          applicationPreferences: ApplicationPreferences = .init(),
+         diagnostics: SeatErrorRecorder? = nil,
+         aiSubtitles: AISubtitleSession? = nil,
          completionGate: PlaybackCompletionGate = PlaybackCompletionGate(),
          compatibilitySeek: @escaping (AVPlayer, Double) async -> Bool = { player, seconds in
              await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
          }, save: @escaping (Int64, Bool) -> Bool) {
+        self.diagnostics = diagnostics ?? SeatErrorRecorder()
         self.item = item; self.connection = connection; self.client = client; self.save = save
         self.episodeNavigation = .init(for: item, in: nil)
         self.requestedMediaSourceID = mediaSourceID
         let preferences = applicationPreferences.normalized
         self.playbackDefaults = preferences
+        self.aiSubtitles = aiSubtitles ?? AISubtitleSession(defaults: preferences)
         self.interfacePreferences = preferences
         self.minimizePausePolicy = PlaybackMinimizePausePolicy(enabled: preferences.pauseWhenMinimized)
         self.autoPlayNextEpisode = preferences.autoPlayNextEpisode
         self.subtitlePresentation = preferences.subtitlePresentation
         self.completion = completionGate
         self.compatibilitySeek = compatibilitySeek
+        episodePreloader.onStateChange = { [weak self] state in self?.nextEpisodePreload = state }
+        // The dock reads the session's selection for its icon and commands,
+        // even when playback is paused and only the popover has changed.
+        captionSelectionObservation = self.aiSubtitles.$selection.dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
         player.automaticallyWaitsToMinimizeStalling = true
         volumeObservations = [
             player.observe(\.volume, options: [.new]) { [weak self] _, _ in
@@ -313,17 +380,28 @@ final class NativePlaybackController: ObservableObject {
 
     func updateInterfacePreferences(_ preferences: ApplicationPreferences) {
         interfacePreferences = preferences.normalized
+        if !interfacePreferences.showSeekPreviews { timelinePreview.cancel() }
+        if !interfacePreferences.preloadNextEpisode { episodePreloader.cancel() }
         let alreadyPaused = minimizePausePolicy.requiresExplicitResume
         minimizePausePolicy.update(enabled: interfacePreferences.pauseWhenMinimized)
         if minimizePausePolicy.blocksAutomaticPlayback { pauseForWindow() }
         if !alreadyPaused, minimizePausePolicy.requiresExplicitResume { onMinimizePause?() }
     }
 
+    @discardableResult
+    func setControlLayout(_ layout: PlaybackControlLayout) -> Bool {
+        guard isActive, !switchingEpisode else { return false }
+        if layout == interfacePreferences.controlLayout { return true }
+        return onSetControlLayout?(layout) == true
+    }
+
     func setWindowMiniaturized(_ value: Bool) {
         // Keep the pause request even on an ended owner while next-episode
         // metadata is loading. Replacement inherits it before preparing audio.
         let alreadyPaused = minimizePausePolicy.requiresExplicitResume
-        minimizePausePolicy.setMiniaturized(value)
+        windowIsMiniaturized = value
+        // A visible system PiP window is still an active viewing surface.
+        minimizePausePolicy.setMiniaturized(value && !isInPictureInPicture)
         if minimizePausePolicy.blocksAutomaticPlayback { pauseForWindow() }
         if !alreadyPaused, minimizePausePolicy.requiresExplicitResume { onMinimizePause?() }
     }
@@ -335,6 +413,77 @@ final class NativePlaybackController: ObservableObject {
 
     func setWindowOnTop(_ value: Bool) { isWindowOnTop = value }
     func toggleWindowOnTop() { onToggleWindowOnTop?() }
+
+    var canTogglePictureInPicture: Bool {
+        if pictureInPicture != nil { return isInPictureInPicture }
+        return canExportFrame && AVPictureInPictureController.isPictureInPictureSupported()
+    }
+
+    func togglePictureInPicture() {
+        if let pictureInPicture { pictureInPicture.returnToPlayer(); return }
+        guard canTogglePictureInPicture, let engine = localEngine else { return }
+        timelinePreview.cancel()
+        playbackControlMessage = nil
+        let session = PlaybackPictureInPicture(owner: self, engine: engine)
+        pictureInPicture = session
+        session.start()
+    }
+
+    func pictureStarted(_ session: PlaybackPictureInPicture) {
+        guard session === pictureInPicture else { return }
+        isInPictureInPicture = true
+        setWindowMiniaturized(windowIsMiniaturized)
+    }
+
+    func pictureEnded(_ session: PlaybackPictureInPicture, failed: Bool, pause: Bool) {
+        guard session === pictureInPicture else { return }
+        pictureInPicture = nil
+        isInPictureInPicture = false
+        if pause {
+            if stopped { cancelAutomaticContinuation() }
+            else { setPlaybackRequested(false) }
+        }
+        setWindowMiniaturized(windowIsMiniaturized)
+        if failed { playbackControlMessage = "画中画暂时不可用，已返回播放窗口。" }
+    }
+
+    // Only an automatic replacement in the same window can take the active
+    // AVKit presentation. The first controller is already fully stopped.
+    func inheritPictureInPicture(from previous: NativePlaybackController) {
+        guard previous.canAutomaticallyContinue, previous.autoPlayNextEpisode,
+              previous.episodeNavigation.next?.id == item.id,
+              previous.connection == connection else { return }
+        // A viewer can pause, then return inline while the next episode's
+        // metadata is in flight. The request outlives the floating window.
+        explicitPauseRequested = previous.explicitPauseRequested
+        guard let session = previous.pictureInPicture, session.waitingForEpisode else { return }
+        previous.pictureInPicture = nil
+        previous.isInPictureInPicture = false
+        pictureInPicture = session
+        isInPictureInPicture = true
+        session.move(to: self)
+    }
+
+    /// AVKit play/pause commands express a desired state, including when mpv
+    /// happens to be temporarily paused to skip the outro or load an episode.
+    func setPlaybackRequested(_ playing: Bool) {
+        guard !switchingEpisode else { return }
+        explicitPauseRequested = !playing
+        if !playing { outroSkipTask?.cancel() }
+        guard !stopped, !preparing, let engine = localEngine else { return }
+        if playing {
+            guard engine.snapshot.paused, minimizePausePolicy.requestExplicitPlayback() else { return }
+            engine.play()
+        } else if !engine.snapshot.paused { engine.pause() }
+        sample(force: true)
+    }
+
+    func requestPictureSeek(by interval: Double) -> Task<Void, Never>? {
+        let destination = (manualSeekTarget ?? elapsedSeconds) + interval
+        guard canSeek, destination.isFinite else { return nil }
+        requestSeek(to: destination)
+        return manualSeekTask
+    }
     var canFitWindowToVideo: Bool {
         !preparing && !stopped && !switchingEpisode && onFitWindowToVideo != nil && localEngine?.snapshot.displayAspectRatio != nil
     }
@@ -364,7 +513,7 @@ final class NativePlaybackController: ObservableObject {
     /// All application-owned resumes pass this gate, including delayed loads
     /// and the completion of an outro seek.
     func resumeAutomatically() {
-        guard !stopped, !preparing else { return }
+        guard !stopped, !preparing, !explicitPauseRequested else { return }
         guard !minimizePausePolicy.blocksAutomaticPlayback else { pauseForWindow(); return }
         if let engine = localEngine { engine.play() } else { player.play() }
     }
@@ -383,10 +532,18 @@ final class NativePlaybackController: ObservableObject {
         mode == .automatic && LocalPlaybackEngine.isAvailable ? .localDecoder : .avFoundation
     }
 
-    func load(mode: PlaybackMode, mediaSourceID: String?, startTicks: Int64) async {
+    static func readinessError(status: AVPlayerItem.Status, cause: Error?) -> Error? {
+        if status == .readyToPlay { return nil }
+        if let cause { return cause }
+        if status == .unknown { return URLError(.timedOut) }
+        return MediaServerError.unsupportedMedia
+    }
+
+    func load(mode: PlaybackMode, mediaSourceID: String?, startTicks: Int64, preload: EpisodePreload? = nil) async {
         requestedMode = mode; requestedMediaSourceID = mediaSourceID
         do {
             let capability = Self.capability(for: mode)
+            playbackEngine = capability == .localDecoder ? .mpv : .avPlayer
             let negotiated = try await client.playbackPlan(item: item, mediaSourceID: mediaSourceID, mode: mode, startTicks: startTicks, capability: capability)
             guard !stopped else { try? await client.stopTranscoding(plan: negotiated); return }
             plan = negotiated
@@ -401,23 +558,29 @@ final class NativePlaybackController: ObservableObject {
             }, acknowledged: { [weak self] write in
                 guard let self, self.journal.accepts(write.revision) else { return }
                 if self.persistSnapshot(ticks: write.ticks, confirmed: true) { self.syncMessage = "进度已同步" }
-            }, failed: { [weak self] in self?.markUncertain() })
+            }, diagnostics: diagnostics, engine: playbackEngine, failed: { [weak self] in self?.markUncertain() })
             if negotiated.isTranscoding {
                 playbackLabel = "兼容播放 · 服务器转码"
             } else {
                 playbackLabel = capability == .localDecoder ? "本地解码 · 原画直放" : "系统播放 · 原画直放"
             }
+            #if SEAT_OFFLINE_DEMO
+            player.allowsExternalPlayback = false
+            let streamURL = try DemoMain.sample(for: negotiated)
+            #else
             let streamURL: URL
             if mode == .automatic || connection.certificatePin != nil {
                 // This stream is deliberately available only on this Mac's loopback interface.
                 player.allowsExternalPlayback = false
-                let relay = try client.playbackRelay(for: negotiated)
+                let prefix = interfacePreferences.preloadNextEpisode && autoPlayNextEpisode ? preload : nil
+                let relay = try client.playbackRelay(for: negotiated, preload: prefix)
                 playbackRelay = relay
                 streamURL = try await relay.start()
                 guard !stopped else { await relay.stop(); return }
             } else {
                 streamURL = negotiated.url
             }
+            #endif
             if capability == .localDecoder {
                 let engine = try LocalPlaybackEngine()
                 localEngine = engine
@@ -426,7 +589,7 @@ final class NativePlaybackController: ObservableObject {
                 guard !stopped else { engine.shutdown(); return }
                 engine.setVolume(volume)
                 await applyInitialPlaybackRate(engine: engine)
-                await restorePreferences(engine: engine, mediaSourceID: negotiated.mediaSourceID)
+                await restorePreferences(engine: engine, mediaSourceID: negotiated.mediaSourceID, streamURL: streamURL)
                 guard !stopped else { engine.shutdown(); return }
                 updateTracks(from: engine.snapshot)
                 try await applyInitialSeriesSkip(engine: engine)
@@ -437,6 +600,7 @@ final class NativePlaybackController: ObservableObject {
                 startGate.baseline = elapsedSeconds
                 outroAdvanceGate.baseline = elapsedSeconds
                 preparing = false
+                pictureInPicture?.attachContinuation(engine: engine)
                 resolveOpeningAspectIfReady()
                 localTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
                     Task { @MainActor in self?.sample() }
@@ -449,8 +613,9 @@ final class NativePlaybackController: ObservableObject {
             notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: playerItem, queue: .main) { [weak self] _ in
                 Task { @MainActor in await self?.completeNaturally() }
             })
-            notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: playerItem, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.failPlayback() }
+            notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: playerItem, queue: .main) { [weak self] notification in
+                let cause = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                Task { @MainActor in self?.failPlayback(error: cause) }
             })
             notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemTimeJumped, object: playerItem, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.sample(force: true) }
@@ -461,7 +626,8 @@ final class NativePlaybackController: ObservableObject {
                 try await Task.sleep(for: .milliseconds(100))
             }
             guard !stopped else { return }
-            guard playerItem.status == .readyToPlay else { throw MediaServerError.unsupportedMedia }
+            // A slow stream is different from an unsupported format.
+            if let error = Self.readinessError(status: playerItem.status, cause: playerItem.error) { throw error }
             let duration = playerItem.duration.seconds
             var resume = Double(negotiated.resumeTicks) / 10_000_000
             if duration.isFinite, duration > 0 { resume = min(resume, max(0, duration - 0.5)) }
@@ -489,11 +655,13 @@ final class NativePlaybackController: ObservableObject {
             }
             resumeAutomatically()
         } catch {
-            guard !stopped else { return }
+            guard !stopped, errorMessage == nil else { return }
+            diagnostics.record(.playbackStart, error: player.currentItem?.error ?? error, engine: playbackEngine)
             preparing = false
             errorMessage = connection.directPlayOnly ? "影片未能开始播放。请检查连接、证书和媒体格式。" : "影片未能播放。请检查网络、HTTPS 证书及服务器转码能力，或返回详情尝试兼容播放。"
             if let error = error as? MediaServerError { errorMessage = error.localizedDescription }
             else if let error = error as? LocalPlaybackError { errorMessage = error.localizedDescription }
+            if pictureInPicture?.waitingForEpisode == true { pictureInPicture?.finishContinuation() }
             await stop()
         }
     }
@@ -508,15 +676,17 @@ final class NativePlaybackController: ObservableObject {
         let seeking: Bool
         if let engine = localEngine {
             let state = engine.snapshot
-            if state.failure != nil { failPlayback(); return }
+            if let error = state.playbackError { failPlayback(error: error); return }
             seconds = state.seconds; paused = state.paused
             seeking = seekingLocally || state.seeking
             playing = state.loaded && !paused && !state.buffering && !seeking
             updateTracks(from: state)
+            updateAISubtitles(from: state)
             elapsedSeconds = seconds
             durationSeconds = state.duration ?? item.durationSeconds
-            isPaused = paused; isBuffering = state.buffering
+            isPaused = paused; updateBuffering(state.buffering)
             if playbackRate != state.playbackRate { playbackRate = state.playbackRate }
+            pictureInPicture?.updateClock()
             if state.ended && !seekingLocally {
                 Task { [weak self, weak engine] in
                     // A timeline or chapter action may have arrived after this EOF sample.
@@ -534,7 +704,7 @@ final class NativePlaybackController: ObservableObject {
             elapsedSeconds = seconds
             let duration = player.currentItem?.duration.seconds ?? 0
             durationSeconds = duration.isFinite && duration > 0 ? duration : item.durationSeconds
-            isPaused = paused; isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            isPaused = paused; updateBuffering(player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
         }
         guard seconds.isFinite, seconds >= 0, !seeking else { return }
         if !didStart {
@@ -545,6 +715,17 @@ final class NativePlaybackController: ObservableObject {
             enqueueReport(ticks: ticks(), start: false, paused: paused)
         }
         lastPaused = paused; lastPosition = seconds
+        #if !SEAT_OFFLINE_DEMO
+        // Network preloading uses a separate session outside the demo's in-memory transport.
+        if item.type == "Episode", episodeNavigation.next != nil, localEngine != nil {
+            episodePreloader.observe(enabled: interfacePreferences.preloadNextEpisode && autoPlayNextEpisode
+                                      && !switchingEpisode && !completion.cancelled && isActive,
+                                      playing: playing, seconds: seconds, duration: durationSeconds,
+                                      settings: seriesSkipSettings, current: item, sequence: episodeSequence,
+                                      mode: requestedMode, capability: Self.capability(for: requestedMode),
+                                      client: client, buffering: isBuffering)
+        }
+        #endif
         observeOutro(seconds: seconds, playing: playing, seeking: seeking)
     }
 
@@ -596,6 +777,7 @@ final class NativePlaybackController: ObservableObject {
         // Claim synchronously: mpv callbacks and the periodic timer may sample the same frame.
         outroSkipClaimed = true
         seekingOutro = true
+        aiSubtitles.suspend()
         localEngine?.pause()
         outroSkipTask = Task { [weak self] in
             await self?.performOutroSkip(to: target)
@@ -620,20 +802,13 @@ final class NativePlaybackController: ObservableObject {
             if localEngine != nil { resumeAutomatically() }
         } catch {
             guard !stopped, !Task.isCancelled else { return }
-            failPlayback()
+            failPlayback(.seek, error: error)
         }
     }
 
     func togglePause() {
         guard !stopped, !preparing, let engine = localEngine else { return }
-        if let task = outroSkipTask {
-            task.cancel(); engine.pause(); sample(force: true); return
-        }
-        if engine.snapshot.paused {
-            guard minimizePausePolicy.requestExplicitPlayback() else { return }
-            engine.play()
-        } else { engine.pause() }
-        sample(force: true)
+        setPlaybackRequested(outroSkipTask == nil && engine.snapshot.paused)
     }
 
     private var seekDuration: Double { localEngine?.snapshot.duration ?? durationSeconds }
@@ -652,6 +827,7 @@ final class NativePlaybackController: ObservableObject {
         let target = min(max(0, seekDuration - 0.5), max(0, seconds))
         manualSeekTask?.cancel()
         manualSeekTarget = target
+        aiSubtitles.suspend()
         if let outro = outroSkipTask, !outro.isCancelled {
             // Outro skipping temporarily paused a playing engine. A new user seek
             // replaces its destination and restores that intent through the window's pause policy.
@@ -668,12 +844,13 @@ final class NativePlaybackController: ObservableObject {
                 if !didStart { startGate.baseline = engine.snapshot.seconds }
                 outroAdvanceGate.baseline = engine.snapshot.seconds
                 sample(force: true)
+                pictureInPicture?.updateClock(force: true)
             } catch {
                 // A newer seek, a closing window, or an episode switch owns the result.
                 guard !Task.isCancelled else { return }
                 manualSeekTask = nil
                 manualSeekTarget = nil
-                failPlayback()
+                failPlayback(.seek, error: error)
             }
         }
     }
@@ -798,6 +975,27 @@ final class NativePlaybackController: ObservableObject {
         if selectedSubtitleTrackID != state.selectedSubtitleTrackID { selectedSubtitleTrackID = state.selectedSubtitleTrackID }
     }
 
+    func configureAISubtitles(_ selection: AISubtitleSelection) {
+        guard canConfigureSubtitles, let engine = localEngine else { return }
+        let wasEnabled = aiSubtitles.selection.enabled
+        aiSubtitles.configure(selection)
+        // The player may be paused. Do not wait for another decoder callback.
+        if !wasEnabled && selection.enabled { updateAISubtitles(from: engine.snapshot) }
+    }
+
+    private func updateAISubtitles(from state: LocalPlaybackSnapshot) {
+        guard aiSubtitles.selection.enabled, AISubtitleSupport.current != .none else { return }
+        guard canConfigureSubtitles, !seekingLocally, !state.seeking, !state.ended, state.loaded else {
+            aiSubtitles.suspend()
+            return
+        }
+        let audio = state.audioTracks.first { $0.id == state.selectedAudioTrackID }
+        let subtitle = state.subtitleTracks.first { $0.id == state.selectedSubtitleTrackID }
+        aiSubtitles.consume(.init(seconds: state.seconds, duration: state.duration, audio: audio, subtitle: subtitle,
+                                  serverTag: selectedSubtitleServerTag, text: state.subtitleText, bitmap: selectedSubtitleIsBitmap,
+                                  delay: subtitlePresentation.delaySeconds))
+    }
+
     func useApplicationAudioSelection() async {
         await changeTrack { [self] engine in
             try await applyApplicationAudio(engine: engine)
@@ -834,6 +1032,7 @@ final class NativePlaybackController: ObservableObject {
                 do { try await loadServerSubtitle(subtitle, engine: engine) }
                 catch {
                     guard !stopped else { throw error }
+                    diagnostics.record(.subtitle, error: error, engine: playbackEngine)
                     try await engine.selectSubtitleTrack(id: mediaDefaultSubtitleTrackID)
                     trackMessage = "首选字幕暂未加载，已使用媒体默认字幕；可在字幕菜单中重试。"
                 }
@@ -875,7 +1074,7 @@ final class NativePlaybackController: ObservableObject {
 
     func selectServerSubtitle(_ subtitle: ServerSubtitle) async {
         guard serverSubtitles.contains(subtitle) else { return }
-        await changeTrack { [self] engine in
+        await changeTrack(.subtitle) { [self] engine in
             try await loadServerSubtitle(subtitle, engine: engine)
             remember { $0.subtitle = .server(SavedServerSubtitleSelection(subtitle)) }
         }
@@ -954,8 +1153,10 @@ final class NativePlaybackController: ObservableObject {
 
     /// Restore before the playback clock starts. A missing track must never
     /// overwrite the remembered choice with a newly assigned decoder ID.
-    func restorePreferences(engine: LocalPlaybackEngine, mediaSourceID: String) async {
+    func restorePreferences(engine: LocalPlaybackEngine, mediaSourceID: String, streamURL: URL? = nil) async {
         guard !stopped else { return }
+        aiSubtitles.attach(to: streamURL)
+        timelinePreview.attach(to: streamURL)
         localEngine = engine
         if !capturedMediaDefaults {
             mediaDefaultAudioTrackID = engine.snapshot.selectedAudioTrackID
@@ -971,15 +1172,24 @@ final class NativePlaybackController: ObservableObject {
             try await engine.applySubtitlePresentation(preferences.resolvedPresentation(defaults: playbackDefaults.subtitlePresentation))
             guard !stopped else { return }
             subtitlePresentation = engine.snapshot.subtitlePresentation
-        } catch { if !stopped { trackMessage = "字幕设置暂未恢复，可在字幕设置中重试。" } }
+        } catch {
+            guard !stopped else { return }
+            diagnostics.record(.subtitle, error: error, engine: .mpv)
+            trackMessage = "字幕设置暂未恢复，可在字幕设置中重试。"
+        }
         guard !stopped else { return }
-        if let audio = preferences.audio {
-            if let id = audio.resolve(in: engine.snapshot.audioTracks) {
-                do { try await engine.selectAudioTrack(id: id) } catch { missing = true }
-            } else { missing = true }
-        } else {
-            do { try await applyApplicationAudio(engine: engine) }
-            catch { trackMessage = "首选音轨暂未恢复，可在音轨菜单中重试。" }
+        do {
+            if let audio = preferences.audio {
+                guard let id = audio.resolve(in: engine.snapshot.audioTracks) else { throw LocalPlaybackError.invalidTrack }
+                try await engine.selectAudioTrack(id: id)
+            } else {
+                try await applyApplicationAudio(engine: engine)
+            }
+        } catch {
+            guard !stopped else { return }
+            diagnostics.record(.trackSelection, error: error, engine: .mpv)
+            if preferences.audio != nil { missing = true }
+            else { trackMessage = "首选音轨暂未恢复，可在音轨菜单中重试。" }
         }
         guard !stopped else { return }
         if let subtitle = preferences.subtitle {
@@ -999,14 +1209,20 @@ final class NativePlaybackController: ObservableObject {
                     importedLocalTracks[track.id] = archive
                 }
             } catch {
+                guard !stopped else { return }
+                diagnostics.record(.subtitle, error: error, engine: playbackEngine)
                 missing = true
                 // Missing remembered captions should not silently display a
                 // different default language. Keep the saved preference intact.
-                if !stopped { try? await engine.selectSubtitleTrack(id: nil) }
+                try? await engine.selectSubtitleTrack(id: nil)
             }
         } else {
             do { try await applyApplicationSubtitle(engine: engine) }
-            catch { trackMessage = "默认字幕暂未恢复，可在字幕菜单中重试。" }
+            catch {
+                guard !stopped else { return }
+                diagnostics.record(.subtitle, error: error, engine: playbackEngine)
+                trackMessage = "默认字幕暂未恢复，可在字幕菜单中重试。"
+            }
         }
         if missing, !stopped { trackMessage = "上次选择的部分音轨或字幕已不可用，请重新选择。" }
     }
@@ -1026,10 +1242,16 @@ final class NativePlaybackController: ObservableObject {
 
     // File approval is obtained by NSOpenPanel above. Kept separate for a bounded import test.
     func importSubtitle(url: URL) async {
-        await changeTrack { [self] engine in
+        await changeTrack(.subtitle) { [self] engine in
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let access = preferenceAccess else {
+            #if SEAT_OFFLINE_DEMO
+            // Keep the engine's bounded temporary copy only. It is removed on shutdown.
+            let archiveAccess: PlaybackPreferencesAccess? = nil
+            #else
+            let archiveAccess = preferenceAccess
+            #endif
+            guard let access = archiveAccess else {
                 try await engine.addExternalSubtitle(url: url)
                 return
             }
@@ -1048,7 +1270,8 @@ final class NativePlaybackController: ObservableObject {
         }
     }
 
-    private func changeTrack(_ action: @escaping (LocalPlaybackEngine) async throws -> Void) async {
+    private func changeTrack(_ event: SeatErrorLog.Event = .trackSelection,
+                             action: @escaping (LocalPlaybackEngine) async throws -> Void) async {
         guard !stopped, !preparing, !changingTrack, let engine = localEngine else { return }
         changingTrack = true; trackMessage = nil
         let task = Task { [weak self] in
@@ -1056,6 +1279,7 @@ final class NativePlaybackController: ObservableObject {
             catch is CancellationError { }
             catch {
                 guard let self, !self.stopped, self.localEngine === engine else { return }
+                self.diagnostics.record(event, error: error, engine: self.playbackEngine)
                 if let error = error as? LocalPlaybackError { self.trackMessage = error.localizedDescription }
                 else if let error = error as? MediaServerError { self.trackMessage = error.localizedDescription }
                 else if let error = error as? SubtitleArchiveError { self.trackMessage = error.localizedDescription }
@@ -1067,6 +1291,7 @@ final class NativePlaybackController: ObservableObject {
         trackOperation = nil; changingTrack = false
         guard !stopped, localEngine === engine else { return }
         updateTracks(from: engine.snapshot)
+        updateAISubtitles(from: engine.snapshot)
     }
 
     private func ticks() -> Int64 {
@@ -1099,13 +1324,20 @@ final class NativePlaybackController: ObservableObject {
         uncertain = true
         syncMessage = localSaveFailed ? "服务器进度同步未确认 · 本机进度保存失败" : "进度仅保存在本机 · 下次播放可选择恢复位置"
     }
-    private func failPlayback() {
-        guard !stopped else { return }
+    private func failPlayback(_ event: SeatErrorLog.Event = .playbackInterrupted, error: Error? = nil) {
+        guard !stopped, errorMessage == nil else { return }
+        diagnostics.record(event, error: error ?? player.currentItem?.error, engine: playbackEngine)
         errorMessage = "播放中断。请检查网络或返回详情重新播放。进度保存状态可在「播放信息」中查看。"
+        if !switchingEpisode, isInPictureInPicture { pictureInPicture?.finishContinuation() }
         Task { await stopAfterPlaybackEvent() }
     }
 
-    func cancelAutomaticContinuation() { completion.cancel() }
+    func cancelAutomaticContinuation() {
+        if loadingNextEpisode { loadingNextEpisode = false }
+        completion.cancel()
+        episodePreloader.cancel()
+        if pictureInPicture?.waitingForEpisode == true { pictureInPicture?.stop() }
+    }
 
     func selectEpisode(id: String, fromBeginning: Bool = false) {
         guard canSelectEpisode, episodeSequence?.orderedEpisodes.contains(where: { $0.id == id }) == true,
@@ -1113,8 +1345,10 @@ final class NativePlaybackController: ObservableObject {
         onSelectEpisode?(id, fromBeginning)
     }
     func beginEpisodeSwitch() -> UUID {
+        aiSubtitles.suspend()
+        timelinePreview.cancel()
         cancelManualSeek()
-        completion.cancel()
+        cancelAutomaticContinuation()
         let id = UUID(); episodeSwitchID = id; switchingEpisode = true
         episodeRecoveryChoice = nil; nextEpisodeMessage = nil
         return id
@@ -1148,6 +1382,12 @@ final class NativePlaybackController: ObservableObject {
             if !stopped { await stopAfterPlaybackEvent() }
             return
         }
+        defer {
+            episodePreloader.cancel()
+            // A failed lookup or a recovery prompt retains the old owner.
+            // Never leave a finished video stranded in a system overlay.
+            if pictureInPicture?.waitingForEpisode == true { pictureInPicture?.finishContinuation() }
+        }
         await stop(naturalEnd: true)
         guard canAutomaticallyContinue else { return }
         await onNaturalCompletion?(self)
@@ -1160,14 +1400,23 @@ final class NativePlaybackController: ObservableObject {
     }
 
     func stop(naturalEnd: Bool = false, forEpisodeSwitch switchID: UUID? = nil) async {
-        if !naturalEnd { completion.cancel() }
+        if !naturalEnd { cancelAutomaticContinuation() }
         if !naturalEnd && (switchID == nil || switchID != episodeSwitchID) { cancelEpisodeSwitch() }
         if let stopTask { await stopTask.value; return }
+        if naturalEnd { episodePreloader.finish() }
         // KVO delivers onto MainActor in a task. A system volume change and close
         // can occur in the same turn, so capture the actual controls synchronously
         // before callbacks are detached. The initial baseline suppresses defaults.
         captureCompatibilityVolume()
         stopped = true; stopping = true; preparing = false
+        // Keep only the AVKit presentation while the old reporter and decoder
+        // are torn down. The window takes it once replacement is authorized.
+        let mayTransfer = naturalEnd && canAutomaticallyContinue && autoPlayNextEpisode
+            && episodeNavigation.next != nil && onNaturalCompletion != nil
+        if !mayTransfer || pictureInPicture?.holdForContinuation() != true { pictureInPicture?.stop() }
+        onSetControlLayout = nil
+        timelinePreview.stop()
+        aiSubtitles.stop()
         cancelManualSeek()
         onVolumeChange = nil
         volumeObservations.removeAll()
@@ -1197,21 +1446,81 @@ final class NativePlaybackController: ObservableObject {
             self.player.replaceCurrentItem(with: nil)
             self.localEngine?.shutdown()
             self.stopping = false
+            if self.didStart { self.onPlaybackStopped?(self.item) }
         }
         await stopTask?.value
     }
 }
 
+/// On macOS 26, setting AVPlayerView.controlsStyle to .none can detach the
+/// transport without dismissing its glass if AVKit missed the pointer exit.
+@MainActor
+final class PlaybackTransportGlass {
+    private weak var hiddenShell: NSView?
+
+    func restore() {
+        hiddenShell?.isHidden = false
+        hiddenShell = nil
+    }
+
+    @available(macOS 26.0, *)
+    func hidingControls(in player: NSView, excluding overlay: NSView?, changeStyle: () -> Void) {
+        func contains(_ type: NSControl.Type, in view: NSView) -> Bool {
+            view.isKind(of: type) || view.subviews.contains { contains(type, in: $0) }
+        }
+        func transport(in view: NSView) -> NSGlassEffectContainerView? {
+            guard view !== overlay, !view.isHidden else { return nil }
+            if let shell = view as? NSGlassEffectContainerView,
+               let glass = shell.contentView as? NSGlassEffectView,
+               let controls = glass.contentView, controls.isDescendant(of: glass),
+               contains(NSButton.self, in: controls), contains(NSSlider.self, in: controls) {
+                return shell
+            }
+            return view.subviews.lazy.compactMap { transport(in: $0) }.first
+        }
+
+        let shell = transport(in: player)
+        let glass = shell?.contentView as? NSGlassEffectView
+        let controls = glass?.contentView
+        changeStyle()
+        // Ignore other overlays, existing empty panels and replacements. Only
+        // the exact, previously attached transport may leave a shell to hide.
+        guard let shell, let glass, let controls, shell.isDescendant(of: player),
+              !shell.isHiddenOrHasHiddenAncestor, shell.contentView === glass,
+              glass.contentView === controls, controls.superview == nil else { return }
+        shell.isHidden = true
+        hiddenShell = shell
+    }
+}
+
 private struct NativeVideoView: NSViewRepresentable {
     let player: AVPlayer
+    let controlsVisible: Bool
+    private var controlsStyle: AVPlayerViewControlsStyle { controlsVisible ? .floating : .none }
+
+    func makeCoordinator() -> PlaybackTransportGlass { PlaybackTransportGlass() }
+
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
-        view.player = player; view.controlsStyle = .floating
+        view.player = player
+        view.controlsStyle = controlsStyle
         view.showsFullScreenToggleButton = true
         view.allowsPictureInPicturePlayback = true
         return view
     }
-    func updateNSView(_ view: AVPlayerView, context: Context) { view.player = player }
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        // Keep the video surface, active player and native gestures intact.
+        if view.player !== player { view.player = player }
+        guard view.controlsStyle != controlsStyle else { return }
+        if #available(macOS 26.0, *), view.controlsStyle == .floating, !controlsVisible {
+            context.coordinator.hidingControls(in: view, excluding: view.contentOverlayView) {
+                view.controlsStyle = .none
+            }
+        } else {
+            context.coordinator.restore()
+            view.controlsStyle = controlsStyle
+        }
+    }
 }
 
 private struct LocalVideoView: NSViewRepresentable {
@@ -1219,7 +1528,8 @@ private struct LocalVideoView: NSViewRepresentable {
     let interaction: PlaybackInteractionController
     func makeCoordinator() -> PlaybackSurfaceClicks {
         PlaybackSurfaceClicks(onSingle: { interaction.clickedVideo(doubleClick: false) },
-                              onDouble: { interaction.clickedVideo(doubleClick: true) })
+                              onDouble: { interaction.clickedVideo(doubleClick: true) },
+                              shouldBegin: { interaction.canBeginVideoClick($0) })
     }
     func makeNSView(context: Context) -> NSView {
         let view = engine.videoView
@@ -1235,33 +1545,79 @@ private struct LocalVideoView: NSViewRepresentable {
 struct PlaybackContent: View {
     @ObservedObject var controller: NativePlaybackController
     @ObservedObject var interaction: PlaybackInteractionController
+
     var body: some View {
-        ZStack {
+        PlaybackStage(controller: controller, interaction: interaction) {
             ZStack(alignment: .top) {
                 Color.black
+                if let picture = controller.pictureInPicture {
+                    PictureInPictureSource(display: picture.display)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
                 if let engine = controller.localEngine {
                     LocalVideoView(engine: engine, interaction: interaction)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    NativeVideoView(player: controller.player)
+                        .contextMenu {
+                            PlaybackMenuItems(target: interaction.menuTarget(for: controller), contextual: true)
+                        }
+                    if controller.isInPictureInPicture {
+                        PictureInPicturePlaceholder(controller: controller)
+                    }
+                } else if !controller.isInPictureInPicture {
+                    NativeVideoView(player: controller.player, controlsVisible: interaction.controlsVisible)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                if interaction.controlsVisible {
-                    LinearGradient(stops: [
-                        .init(color: .black.opacity(0.76), location: 0),
-                        .init(color: .black.opacity(0.54), location: 0.46),
-                        .init(color: .clear, location: 1)
-                    ], startPoint: .top, endPoint: .bottom)
-                    .frame(height: interaction.isFullScreen ? 72 : 56)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-                }
             }
-            .ignoresSafeArea(.container, edges: .top)
+        }
+    }
+}
+
+/// Both engines fill the titlebar. Status, subtitles and controls share a
+/// single overlay so they can avoid each other without resizing the video.
+struct PlaybackStage<Video: View>: View {
+    @ObservedObject var controller: NativePlaybackController
+    @ObservedObject var interaction: PlaybackInteractionController
+    @ViewBuilder var video: Video
+    @State private var dockHeight: CGFloat = 0
+    @State private var headerHeight: CGFloat = 0
+    @State private var aiCaptionHeight: CGFloat = 0
+
+    private var activityLabel: String? {
+        if controller.stopping { return "正在保存进度" }
+        if controller.preparing { return "正在准备播放" }
+        guard controller.episodeRecoveryChoice == nil else { return nil }
+        if controller.switchingEpisode || controller.loadingNextEpisode { return "正在切换单集" }
+        if controller.localEngine != nil && controller.isActive && controller.isBuffering { return "正在缓冲" }
+        return nil
+    }
+
+    var body: some View {
+        ZStack {
+            video.ignoresSafeArea(.container, edges: .top)
 
             GeometryReader { available in
+                let visible = interaction.controlsVisible
+                let top = (visible || controller.progressWarning != nil ? headerHeight : 0)
+                    + (visible && interaction.controlsAtTop ? dockHeight : 0)
+                let bottom = !controller.isInPictureInPicture && visible && !interaction.controlsAtTop && dockHeight > 0 ? dockHeight + 8 : 0
                 ZStack {
-                    if controller.preparing { ProgressView("正在准备播放…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) }
-                    if let message = controller.errorMessage {
+                    if let engine = controller.localEngine {
+                        AISubtitleOverlay(session: controller.aiSubtitles, presentation: controller.subtitlePresentation,
+                                          hasOriginal: controller.selectedSubtitleTrackID != nil,
+                                          topInset: top + 8, bottomInset: bottom)
+                            .onPreferenceChange(SeatSidebarFrameKey.self) { frames in
+                                aiCaptionHeight = frames["ai-caption-block"]?.height ?? 0
+                            }
+                            .opacity(controller.isInPictureInPicture ? 0 : 1)
+                            .accessibilityHidden(controller.isInPictureInPicture)
+                            .onChange(of: bottom / max(1, available.size.height), initial: true) { _, fraction in
+                                engine.setSubtitleBottomInset(fraction)
+                            }
+                            .id(ObjectIdentifier(engine))
+                    }
+                    // Keep a failure readable while the player saves progress.
+                    // During a retry, the old episode's error no longer applies.
+                    if let message = controller.errorMessage, !controller.switchingEpisode {
                         VStack(spacing: 14) {
                             Image(systemName: "exclamationmark.triangle").font(.largeTitle)
                             Text(message).multilineTextAlignment(.center).frame(maxWidth: 440)
@@ -1269,15 +1625,26 @@ struct PlaybackContent: View {
                         }
                         .padding(min(32, available.size.width / 12))
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    } else if let activityLabel {
+                        ProgressView()
+                            .controlSize(.large)
+                            .tint(.white)
+                            .shadow(color: .black, radius: 2)
+                            .accessibilityLabel(activityLabel)
+                            .allowsHitTesting(false)
                     }
-                    if controller.stopping { ProgressView("正在保存进度…").padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) }
                 }
                 .frame(width: available.size.width, height: available.size.height)
                 .overlay(alignment: .top) { overlays(width: available.size.width) }
+                .playbackPreviewOverlay(controller.timelinePreview, avoiding: PlaybackPreviewArea(
+                    size: available.size, top: top, bottom: bottom, aiHeight: aiCaptionHeight,
+                    originalFontSize: controller.selectedSubtitleTrackID == nil ? nil : controller.subtitlePresentation.normalized.fontSize,
+                    text: controller.localEngine?.snapshot.subtitleText))
             }
-        }.preferredColorScheme(.dark)
+        }
+        .preferredColorScheme(.dark)
     }
-    private func overlays(width: CGFloat) -> some View {
+    private func header(width: CGFloat) -> some View {
         VStack(spacing: 0) {
             if interaction.isFullScreen {
                 HStack(spacing: 8) {
@@ -1286,6 +1653,8 @@ struct PlaybackContent: View {
                     }
                     Text(controller.item.name)
                         .font(.headline).lineLimit(1)
+                        .foregroundStyle(.white)
+                        .shadow(color: .black, radius: 1).shadow(color: .black.opacity(0.8), radius: 3)
                         .frame(maxWidth: .infinity)
                         .accessibilityAddTraits(.isHeader)
                         .background(SeatSidebarGeometry(id: "player-fullscreen-title"))
@@ -1327,11 +1696,18 @@ struct PlaybackContent: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .modifier(PlaybackOverlayVisibility(visible: interaction.controlsVisible))
             }
+        }
+    }
+
+    private func overlays(width: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            header(width: width)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
             if !interaction.controlsAtTop { Spacer(minLength: 0) }
             if controller.localEngine != nil {
                 LocalPlaybackControls(controller: controller, interaction: interaction, availableWidth: width)
                     .padding(.top, interaction.controlsAtTop ? 6 : 0)
-                    .onHover { interaction.setControlsHovered($0) }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
                     .modifier(PlaybackOverlayVisibility(visible: interaction.controlsVisible))
             }
             if interaction.controlsAtTop { Spacer(minLength: 0) }
@@ -1347,7 +1723,8 @@ struct PlaybackEpisodeHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ViewThatFits(in: .horizontal) {
-                episodeOptions.fixedSize(horizontal: true, vertical: false).padding(10)
+                episodeOptions.fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 9).padding(.vertical, 6)
                 Button { showOptions.toggle() } label: {
                     Image(systemName: "rectangle.stack")
                         .frame(width: 32, height: 28).contentShape(Rectangle())
@@ -1369,6 +1746,14 @@ struct PlaybackEpisodeHeader: View {
             }
         }
         .playbackControlGlass(cornerRadius: 12)
+        // Keep one popover anchor when the header switches to its compact button.
+        .popover(isPresented: PlaybackEpisodePicker.isPresented(on: interaction), arrowEdge: .top) {
+            PlaybackEpisodePicker(controller: controller, interaction: interaction)
+        }
+        .onChange(of: interaction.showEpisodePicker) { _, open in
+            if open { showOptions = false }
+            interaction.setPopoverOpen(open, owner: "episode-selection")
+        }
         .onChange(of: showOptions) { _, isOpen in interaction.setPopoverOpen(isOpen, owner: "episode-header") }
         .onChange(of: controller.episodeRecoveryChoice != nil, initial: true) { _, needsChoice in
             interaction.setPopoverOpen(needsChoice, owner: "episode-header-recovery")
@@ -1376,6 +1761,7 @@ struct PlaybackEpisodeHeader: View {
         .onHover { interaction.setControlsHovered($0, owner: "episode-header") }
         .onDisappear {
             interaction.setControlsHovered(false, owner: "episode-header")
+            interaction.setPopoverOpen(false, owner: "episode-selection")
             interaction.setPopoverOpen(false, owner: "episode-header")
             interaction.setPopoverOpen(false, owner: "episode-header-recovery")
         }
@@ -1483,14 +1869,15 @@ final class PlaybackWindowController: NSWindowController, NSWindowDelegate {
         controller.onFitWindowToVideo = nil
         controller.onOpeningAspectRatio = nil
         geometry.cancelOpeningFit()
+        next.inheritPictureInPicture(from: controller)
         next.inheritWindowPause(from: controller)
         // Release the previous SwiftUI controls before binding the new episode's input.
         window.contentView = nil
         controller = next; window.title = next.item.name
         next.setWindowMiniaturized(window.isMiniaturized)
         bindWindowActions()
-        interaction.attach(to: window, controller: next)
         installContent(in: window)
+        interaction.attach(to: window, controller: next)
     }
     private func bindWindowActions() {
         controller.setWindowOnTop(behavior.keepOnTop)

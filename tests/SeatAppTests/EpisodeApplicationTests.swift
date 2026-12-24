@@ -60,6 +60,81 @@ final class EpisodeApplicationTests: XCTestCase {
             return .init(body: show)
         }
     }
+    func testEpisodeOverflowMenuOpensDetailThroughTheCurrentPresentation() async throws {
+        _ = NSApplication.shared
+        let (model, _) = model()
+        let series = try decode(item("show", type: "Series"))
+        installBrowseReply()
+        model.showDetail(series)
+        try await waitUntil { !model.seriesLoading && !model.detailLoading }
+        let episode = try XCTUnwrap(model.episodes.first)
+        var sources: [String: CGRect] = [:]
+        let host = NSHostingController(rootView: SeriesEpisodesView(model: model, series: series)
+            .resolveDetailSourceFrames()
+            .onPreferenceChange(DetailSourceFrameKey.self) { sources = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 890, height: 440),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.contentViewController = nil; window.close() }
+        window.contentViewController = host
+        host.view.frame = NSRect(x: 0, y: 0, width: 890, height: 440)
+        let source = DetailSourceKey(kind: "episode-menu", itemID: episode.id).id
+        try await waitUntil {
+            host.view.layoutSubtreeIfNeeded()
+            return sources[source] != nil
+        }
+        XCTAssertEqual(sources[source]?.size, CGSize(width: 24, height: 24))
+        var visits: [String] = []
+        let actions = DetailInteractionActions(open: { item, anchor, _ in
+            XCTAssertEqual(anchor, source)
+            visits.append(item.id)
+        })
+        let target = EpisodeMenuTarget(episode: episode, seriesID: series.id, model: model)
+        target.open(in: model, actions: actions)
+        XCTAssertEqual(visits, [episode.id])
+        XCTAssertEqual(model.detail?.id, series.id, "The injected handler owns navigation")
+        model.selectSeason("season-2")
+        target.open(in: model, actions: actions)
+        model.selectSeason("season-1")
+        model.saved.connections[0].userID = "another-account"
+        target.open(in: model, actions: actions)
+        XCTAssertEqual(visits, [episode.id], "A stale menu cannot navigate a different season or account")
+        await model.shutdown()
+    }
+
+    func testEpisodeOverflowRestartRejectsAChangedSeasonOrAccountBeforeMakingARequest() async throws {
+        var starts: [Int64] = []
+        let (model, _) = model { _, _, _, _, ticks in starts.append(ticks) }
+        let show = try decode(item("show", type: "Series"))
+        installBrowseReply()
+        model.showDetail(show)
+        try await waitUntil { !model.seriesLoading && !model.detailLoading }
+        let target = EpisodeMenuTarget(episode: try XCTUnwrap(model.episodes.first), seriesID: show.id, model: model)
+        let fresh = item("e1", ticks: 80_000_000)
+        EpisodeModelProtocol.handler = { request in
+            XCTAssertTrue(request.url!.path.hasSuffix("/e1"))
+            return .init(body: fresh)
+        }
+        target.restart(in: model)
+        try await waitUntil { starts == [0] && !model.launchingPlayback && model.resumeLoadingID == nil }
+        EpisodeModelProtocol.handler = { _ in
+            XCTFail("A stale menu must not even start a metadata request")
+            return .init(body: fresh)
+        }
+        model.selectSeason("season-2")
+        target.restart(in: model)
+        XCTAssertNil(model.resumeLoadingID)
+        try await waitUntil { !model.launchingPlayback && model.resumeLoadingID == nil }
+        model.selectSeason("season-1")
+        model.saved.connections[0].userID = "replacement"
+        target.restart(in: model)
+        XCTAssertNil(model.resumeLoadingID)
+        try await waitUntil { !model.launchingPlayback && model.resumeLoadingID == nil }
+        XCTAssertEqual(starts, [0])
+        await model.shutdown()
+    }
+
     func testColdSeriesReservesEpisodeCardHeightAndCanSwitchSeasonsImmediately() async throws {
         let (model, _) = model()
         let show = item("show", type: "Series")
@@ -79,6 +154,7 @@ final class EpisodeApplicationTests: XCTestCase {
         XCTAssertTrue(model.seriesLoading)
         let pending = railHeight()
         try await waitUntil { !model.seriesLoading && model.episodes.count == 2 }
+        XCTAssertTrue(model.hasSeasonPicker)
         let loaded = railHeight()
         XCTAssertGreaterThan(pending, 200, "Reserve the episode artwork, titles and actions from the first frame")
         XCTAssertEqual(pending, loaded, accuracy: 10, "A populated preview should replace one episode-card row in place")
@@ -86,6 +162,77 @@ final class EpisodeApplicationTests: XCTestCase {
         XCTAssertFalse(model.seriesLoading)
         XCTAssertEqual(model.episodes.map(\.id), ["e3"])
         XCTAssertEqual(railHeight(), loaded, accuracy: 2)
+        await model.shutdown()
+    }
+
+    func testPreviewKeepsTheEpisodeRailInPlaceAndFullSeasonUsesSixColumns() async throws {
+        let (model, _) = model { _, _, _, _, _ in XCTFail("Browsing episodes must never launch playback") }
+        let show = item("show", type: "Series")
+        let season = item("season-1", type: "Season")
+        let episodes = (1...18).map { item("episode-\($0)", episode: $0) }
+        EpisodeModelProtocol.handler = { request in
+            if request.url!.path.hasSuffix("/Seasons") { return .init(body: ["Items": [season], "TotalRecordCount": 1]) }
+            if request.url!.path.hasSuffix("/Episodes") { return .init(body: ["Items": episodes, "TotalRecordCount": episodes.count]) }
+            return .init(body: show)
+        }
+        defer { EpisodeModelProtocol.handler = nil }
+        let series = try decode(show)
+        model.showDetail(series)
+        try await waitUntil { !model.seriesLoading && !model.detailLoading && model.episodes.count == episodes.count }
+        XCTAssertFalse(model.hasSeasonPicker)
+        let size = CGSize(width: 1508, height: 800)
+        var cards: [CGRect] = []
+        var preview: CGRect?
+        let view = SeriesEpisodesView(model: model, series: series)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .background(SeatSidebarGeometry(id: "root"))
+            .shelfRefreshViewport(size)
+            .onPreferenceChange(ShelfRefreshRegionsKey.self) { regions in
+                cards = regions.filter { $0.isBackdrop && $0.cornerRadius == 8 }.map(\.frame)
+            }
+            .onPreferenceChange(SeatSidebarFrameKey.self) { frames in
+                guard let root = frames["root"] else { return }
+                preview = frames["series-episode-preview"]?.offsetBy(dx: -root.minX, dy: -root.minY)
+            }
+        let host = NSHostingController(rootView: view)
+        host.sizingOptions = []
+        let bounds = NSRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        host.view.frame = bounds
+        defer { window.contentViewController = nil; window.close() }
+        func settle() async throws {
+            for _ in 0..<3 {
+                host.view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try await settle()
+        let initial = try XCTUnwrap(cards.first)
+        XCTAssertEqual(initial.width, 210, accuracy: 1)
+        XCTAssertNil(preview)
+        model.preview(try XCTUnwrap(model.episodes.first))
+        try await settle()
+        XCTAssertEqual(try XCTUnwrap(cards.first), initial, "A new preview cannot push the selected thumbnail away")
+        XCTAssertGreaterThan(try XCTUnwrap(preview).minY, initial.maxY)
+        model.showAllEpisodes()
+        try await settle()
+        XCTAssertNil(preview)
+        let top = try XCTUnwrap(cards.map(\.minY).min())
+        let firstRow = cards.filter { abs($0.minY - top) < 1 }
+        XCTAssertEqual(firstRow.count, 6)
+        XCTAssertEqual(try XCTUnwrap(firstRow.first).width, 238, accuracy: 1)
+        XCTAssertEqual(model.seriesPresentation.selectedEpisodeID, "episode-1")
+
+        // Selecting a card from the full season should reveal it in the rail,
+        // including a selection outside the initially visible thumbnails.
+        model.preview(model.episodes[9])
+        try await settle()
+        XCTAssertEqual(model.seriesPresentation.selectedEpisodeID, "episode-10")
+        XCTAssertEqual(try XCTUnwrap(cards.last).maxX, size.width, accuracy: 1)
+        XCTAssertNotNil(preview)
+        XCTAssertNil(model.player)
         await model.shutdown()
     }
 
@@ -154,6 +301,28 @@ final class EpisodeApplicationTests: XCTestCase {
         }
     }
 
+    func testSingleListedSeasonStillOffersAllWhenAnEpisodeIsUnassigned() async throws {
+        let (model, _) = model()
+        let show = item("show", type: "Series")
+        let season = item("season-1", type: "Season")
+        let unassigned = item("unassigned").filter { !["SeasonId", "ParentIndexNumber"].contains($0.key) }
+        let episodes = [item("regular"), unassigned]
+        EpisodeModelProtocol.handler = { request in
+            if request.url!.path.hasSuffix("/Seasons") { return .init(body: ["Items": [season], "TotalRecordCount": 1]) }
+            if request.url!.path.hasSuffix("/Episodes") { return .init(body: ["Items": episodes, "TotalRecordCount": 2]) }
+            return .init(body: show)
+        }
+        defer { EpisodeModelProtocol.handler = nil }
+        model.showDetail(try decode(show))
+        try await waitUntil { !model.seriesLoading && !model.detailLoading }
+        XCTAssertTrue(model.hasSeasonPicker)
+        XCTAssertEqual(model.episodes.map(\.id), ["regular"])
+        model.selectSeason("")
+        XCTAssertEqual(model.episodes.map(\.id), ["regular", "unassigned"])
+        XCTAssertTrue(model.hasSeasonPicker)
+        await model.shutdown()
+    }
+
     func testSeasonSelectionAndExplicitAllSurviveDetailRefresh() async throws {
         installBrowseReply(); let (model, _) = model()
         let show = try decode(item("show", type: "Series"))
@@ -171,6 +340,70 @@ final class EpisodeApplicationTests: XCTestCase {
         try await waitUntil { !model.seriesLoading && model.episodes.count == 3 }
         XCTAssertEqual(model.selectedSeasonID, "")
     }
+    func testLocateSeriesEpisodeRestoresResumeSeasonBatchAndPreviewWithoutPlaying() async throws {
+        let (model, connection) = model { _, _, _, _, _ in XCTFail("Locating an episode must not start playback") }
+        let show = item("show", type: "Series")
+        let seasons = [item("season-1", type: "Season"), item("season-2", type: "Season", season: 2)]
+        let episodes = (1...20).map { index in
+            item("ep-\(index)", episode: index, ticks: index == 19 ? 800_000_000 : 0)
+        } + [item("other-season", season: 2)]
+        EpisodeModelProtocol.handler = { request in
+            if request.url!.path.hasSuffix("/Seasons") { return .init(body: ["Items": seasons, "TotalRecordCount": seasons.count]) }
+            if request.url!.path.hasSuffix("/Episodes") { return .init(body: ["Items": episodes, "TotalRecordCount": episodes.count]) }
+            return .init(body: show)
+        }
+        defer { EpisodeModelProtocol.handler = nil }
+        model.showDetail(try decode(show))
+        XCTAssertFalse(model.locateSeriesEpisode(seriesID: "show", episodeID: "ep-19", connectionID: connection.id))
+        try await waitUntil { !model.seriesLoading && !model.detailLoading }
+        model.selectSeason("season-2")
+        model.preview(try XCTUnwrap(model.episodes.first))
+        XCTAssertEqual(model.previewEpisode?.id, "other-season")
+        XCTAssertEqual(model.seriesResumeCandidate?.id, "ep-19")
+        model.showAllEpisodes()
+        let before = model.seriesPresentation
+        XCTAssertFalse(model.locateSeriesEpisode(seriesID: "show", episodeID: "ep-19", connectionID: UUID()))
+        XCTAssertFalse(model.locateSeriesEpisode(seriesID: "different", episodeID: "ep-19", connectionID: connection.id))
+        XCTAssertFalse(model.locateSeriesEpisode(seriesID: "show", episodeID: "ep-18", connectionID: connection.id))
+        XCTAssertEqual(model.seriesPresentation, before)
+        XCTAssertEqual(model.selectedSeasonID, "season-2")
+        XCTAssertTrue(model.locateSeriesEpisode(seriesID: "show", episodeID: "ep-19", connectionID: connection.id))
+        XCTAssertFalse(model.seriesPresentation.showsAll)
+        XCTAssertEqual(model.selectedSeasonID, "season-1")
+        XCTAssertEqual(model.seriesPresentation.batch, 1)
+        XCTAssertEqual(model.previewEpisode?.id, "ep-19")
+        XCTAssertEqual(model.seriesResumeCandidate?.id, "ep-19")
+        XCTAssertNil(model.resumeLoadingID)
+        XCTAssertFalse(model.launchingPlayback)
+        model.selectEpisodeBatch(0)
+        XCTAssertNil(model.previewEpisode)
+        XCTAssertTrue(model.locateSeriesEpisode(seriesID: "show", episodeID: "ep-19", connectionID: connection.id))
+        XCTAssertEqual(model.previewEpisode?.id, "ep-19")
+        model.dismissDetail()
+        XCTAssertFalse(model.locateSeriesEpisode(seriesID: "show", episodeID: "ep-19", connectionID: connection.id))
+        await model.shutdown()
+    }
+
+    func testLocateSeriesEpisodeUsesAllSeasonsWhenTheSeasonNumberIsAmbiguous() async throws {
+        let (model, connection) = model()
+        let show = item("show", type: "Series")
+        let seasons = [item("release-a", type: "Season"), item("release-b", type: "Season")]
+        let episode = item("ep-1").filter { $0.key != "SeasonId" }
+        EpisodeModelProtocol.handler = { request in
+            if request.url!.path.hasSuffix("/Seasons") { return .init(body: ["Items": seasons, "TotalRecordCount": 2]) }
+            if request.url!.path.hasSuffix("/Episodes") { return .init(body: ["Items": [episode], "TotalRecordCount": 1]) }
+            return .init(body: show)
+        }
+        defer { EpisodeModelProtocol.handler = nil }
+        model.showDetail(try decode(show))
+        try await waitUntil { !model.seriesLoading && !model.detailLoading }
+        XCTAssertTrue(model.episodes.isEmpty)
+        XCTAssertTrue(model.locateSeriesEpisode(seriesID: "show", episodeID: "ep-1", connectionID: connection.id))
+        XCTAssertEqual(model.selectedSeasonID, "")
+        XCTAssertEqual(model.previewEpisode?.id, "ep-1")
+        await model.shutdown()
+    }
+
     func testDismissedSeriesCannotBeRepopulatedByLateReply() async throws {
         let seasons = [item("season-1", type: "Season")], episodes = [item("e1")], show = item("show", type: "Series")
         EpisodeModelProtocol.handler = { request in
@@ -220,6 +453,10 @@ final class EpisodeApplicationTests: XCTestCase {
     }
     func testDisablingAutoPlayDuringNextEpisodeFetchPreventsLaunch() async throws {
         try await exercisePendingContinuation(cancel: { controller in controller.autoPlayNextEpisode = false }, expectedLaunches: [])
+        try await exercisePendingContinuation(cancel: { controller in
+            controller.autoPlayNextEpisode = false
+            controller.autoPlayNextEpisode = true
+        }, expectedLaunches: [])
     }
     func testNaturalCompletionRemainsEligibleDuringNextEpisodeFetch() async throws {
         try await exercisePendingContinuation(cancel: { _ in }, expectedLaunches: ["e2"])
@@ -405,6 +642,7 @@ final class EpisodeApplicationTests: XCTestCase {
         if afterPrompt { XCTAssertTrue(model.saveRecovery(item: "e2", connection: connection, ticks: 200_000_000, confirmed: false)) }
         let transition = Task { await model.advanceEpisode(after: controller, sequence: sequence, requestID: requestID) }
         await fulfillment(of: [fetching], timeout: 2)
+        XCTAssertTrue(controller.loadingNextEpisode)
         if afterPrompt {
             await transition.value
             XCTAssertNotNil(model.recoveryPrompt)
@@ -417,8 +655,12 @@ final class EpisodeApplicationTests: XCTestCase {
             try await waitUntil { !model.launchingPlayback }
         } else {
             await cancel(controller)
+            if !controller.autoPlayNextEpisode {
+                XCTAssertFalse(controller.loadingNextEpisode, "Disabling continuation must remove the spinner before the response")
+            }
             await transition.value
         }
+        XCTAssertFalse(controller.loadingNextEpisode)
         XCTAssertEqual(launches, expectedLaunches)
         if let expectedLaunchTicks { XCTAssertEqual(launchTicks, expectedLaunchTicks) }
         XCTAssertFalse(model.launchingPlayback)

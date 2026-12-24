@@ -4,6 +4,124 @@ import XCTest
 
 @MainActor
 final class HomeAtmosphereTests: XCTestCase {
+    func testSidebarReversalUsesTheCancelledFieldWhenTheOriginalHasNoImage() throws {
+        let b = HomeSidebarField(image: try image(width: 32, height: 18, left: .white, right: .white),
+                                 tone: .light, samples: nil)
+        var wash = HomeSidebarDissolve(retained: nil)
+        let advance = HomeSidebarRequest(retained: nil, incoming: b, moving: true, travel: .manual)
+        let back = HomeSidebarRequest(retained: nil, incoming: nil, moving: true,
+                                      travel: .redirect, departing: b)
+        wash.request(advance)
+        let first = wash.generation
+        var beforeLayout = wash
+        beforeLayout.request(back)
+        var simultaneous = beforeLayout
+        simultaneous.request(advance)
+        XCTAssertTrue(simultaneous.needsLayout)
+        XCTAssertEqual(simultaneous.travel, .manual)
+        simultaneous.drive(simultaneous.generation)
+        simultaneous.completeDrive(simultaneous.generation)
+        XCTAssertEqual(simultaneous.origin, b)
+        XCTAssertFalse(simultaneous.isTransitioning)
+        beforeLayout.request(.init(retained: nil, incoming: b, moving: true, travel: .redirect))
+        XCTAssertTrue(beforeLayout.needsLayout)
+        XCTAssertEqual(beforeLayout.travel, .manual)
+        XCTAssertFalse(beforeLayout.canDrive(first))
+        wash.drive(first)
+        wash.request(back)
+        let turn = wash.generation
+        XCTAssertNotEqual(first, turn)
+        wash.request(back)
+        XCTAssertEqual(wash.generation, turn, "A delayed duplicate must not reverse the same field twice")
+        wash.drive(turn)
+        wash.completeDrive(first)
+        XCTAssertTrue(wash.isTransitioning)
+        XCTAssertEqual(wash.progress, 0)
+        wash.completeDrive(turn)
+        XCTAssertFalse(wash.isTransitioning)
+        XCTAssertNil(wash.origin)
+        XCTAssertNil(wash.destination)
+    }
+
+    func testSidebarReversalRecognizesAnUpgradedPreviewButNotAnotherPendingPoster() throws {
+        func field(_ key: String) throws -> HomeSidebarField {
+            HomeSidebarField(image: try image(width: 32, height: 18, left: .white, right: .white),
+                             tone: .light, samples: nil, heroRequestKey: key)
+        }
+        let preview = try field("b")
+        let upgraded = try field("b")
+        let unrelated = try field("c")
+        let selection = UUID()
+        var wash = HomeSidebarDissolve(retained: nil)
+        wash.request(.init(retained: nil, incoming: preview, moving: true, selectionID: selection, travel: .manual))
+        let first = wash.generation
+        wash.drive(first)
+        var other = wash
+        other.request(.init(retained: nil, incoming: unrelated, moving: true, selectionID: UUID(), travel: .manual))
+        other.request(.init(retained: nil, incoming: nil, moving: true, travel: .redirect, departing: unrelated))
+        XCTAssertEqual(other.generation, first, "A queued image is not the visible destination")
+        wash.request(.init(retained: nil, incoming: upgraded, moving: true, selectionID: selection, travel: .manual))
+        var finishUpgrade = wash
+        finishUpgrade.completeDrive(first)
+        XCTAssertTrue(finishUpgrade.origin?.image === preview.image)
+        XCTAssertTrue(finishUpgrade.destination?.image === upgraded.image)
+        XCTAssertTrue(finishUpgrade.isTransitioning)
+        wash.request(.init(retained: nil, incoming: nil, moving: true, travel: .redirect, departing: upgraded))
+        XCTAssertNotEqual(wash.generation, first)
+        wash.drive(wash.generation)
+        wash.completeDrive(wash.generation)
+        XCTAssertNil(wash.origin)
+        XCTAssertFalse(wash.isTransitioning)
+    }
+
+    func testSidebarReversesOnlyOnTheMatchingFieldAndIgnoresLateCallbacks() throws {
+        let a = HomeSidebarField(image: try image(width: 32, height: 18, left: .white, right: .white),
+                                 tone: .light, samples: nil)
+        let b = HomeSidebarField(image: try image(width: 32, height: 18, left: .black, right: .black),
+                                 tone: .dark, samples: nil)
+        var wash = HomeSidebarDissolve(retained: a)
+        wash.request(.init(retained: a, incoming: b, moving: true, selectionID: UUID(), travel: .manual))
+        let first = wash.generation
+        wash.drive(first)
+        XCTAssertEqual(wash.travel, .manual)
+        wash.request(.init(retained: a, incoming: nil, moving: true, selectionID: UUID(), travel: .redirect))
+        XCTAssertEqual(wash.generation, first)
+        wash.request(.init(retained: a, incoming: a, moving: true, selectionID: UUID(), travel: .redirect))
+        let back = wash.generation
+        wash.drive(back)
+        wash.completeDrive(first)
+        XCTAssertEqual(wash.travel, .redirect)
+        XCTAssertEqual(wash.origin, a)
+        XCTAssertEqual(wash.destination, b)
+        XCTAssertEqual(wash.progress, 0)
+        XCTAssertTrue(wash.isTransitioning)
+        var again = wash
+        wash.completeDrive(back)
+        XCTAssertEqual(wash.destination, a)
+        XCTAssertFalse(wash.isTransitioning)
+        again.request(.init(retained: a, incoming: b, moving: true, selectionID: UUID(), travel: .redirect))
+        again.drive(again.generation)
+        again.completeDrive(back)
+        XCTAssertEqual(again.progress, 1)
+        XCTAssertTrue(again.isTransitioning)
+        again.completeDrive(again.generation)
+        XCTAssertEqual(again.origin, b)
+        XCTAssertFalse(again.isTransitioning)
+    }
+
+    func testToolbarContrastFollowsTheVisiblePartOfACentredBackdrop() {
+        let band = ToolbarTitleBand(aspect: 2, columns: [true, false, false, true, false, false, false, false])
+        let title = CGRect(x: 48, y: 12, width: 40, height: 24)
+        let wide = CGSize(width: 1600, height: 900)
+        XCTAssertTrue(band.needsContrast(in: title, viewport: wide))
+        // With a 440 pt minimum height the 880 pt image loses its first
+        // 200 pt. The same label now lands in the third column.
+        let narrow = CGSize(width: 480, height: 700)
+        XCTAssertFalse(band.needsContrast(in: title, viewport: narrow))
+        XCTAssertTrue(band.needsContrast(in: title.offsetBy(dx: 90, dy: 0), viewport: narrow))
+        XCTAssertFalse(band.needsContrast(in: title.offsetBy(dx: 500, dy: 0), viewport: narrow))
+    }
+
     func testBackdropThumbnailPreservesSpatialColorAndBoundsMemory() throws {
         let original = try image(width: 1600, height: 900, left: .red, right: .blue)
         let thumbnail = try XCTUnwrap(HomeAtmosphereArtwork.thumbnail(from: original))
@@ -129,6 +247,11 @@ final class HomeAtmosphereTests: XCTestCase {
                 XCTAssertEqual(reduced.showsArtwork, normal.showsArtwork)
                 XCTAssertEqual(normal.allowsAnimation, normal.showsArtwork)
                 XCTAssertFalse(reduced.allowsAnimation)
+                let sidebar = SeatSidebarAppearancePolicy(reduceTransparency: reduceTransparency,
+                    increasedContrast: highContrast, reduceMotion: true, tone: .light)
+                XCTAssertEqual(sidebar.tone, normal.showsArtwork ? .light : .neutral)
+                XCTAssertEqual(sidebar.ink, normal.showsArtwork ? SeatSidebarAppearancePolicy.darkInk : .white)
+                XCTAssertFalse(sidebar.allowsAnimation)
             }
         }
     }
@@ -173,7 +296,8 @@ final class HomeAtmosphereTests: XCTestCase {
         XCTAssertEqual(dissolve.destination, gray.sidebarField)
         XCTAssertEqual(sidebar.tone, .light, "Dark ink stays readable over the retained white blend")
         sidebar.progress = 1
-        XCTAssertEqual(sidebar.tone, .dark)
+        XCTAssertEqual(sidebar.tone, .light, "The gray poster keeps the same dark sidebar ink")
+        XCTAssertEqual(gray.homeAppearance.tone, .dark, "The shelf still uses the gray poster's light ink")
 
         // Rapid A → B → missing C must not inherit uncommitted B. A newly
         // loaded but offscreen image must likewise leave A untouched.
@@ -184,6 +308,43 @@ final class HomeAtmosphereTests: XCTestCase {
             XCTAssertEqual(unchanged.origin, retained)
             XCTAssertFalse(unchanged.isTransitioning)
             XCTAssertEqual(unchanged.destination?.tone, .light)
+        }
+    }
+
+    func testSidebarKeepsDarkInkAcrossBrightAndDarkSlidesWithoutChangingShelfColor() throws {
+        let scope = scope(), revision = UUID()
+        let viewport = HomeSidebarViewport(windowSize: CGSize(width: 1607, height: 978), width: 277)
+        var previous: HomeSidebarField?
+        for (id, color) in [("white", NSColor.white), ("night", .black), ("red", .red),
+                            ("mint", .green), ("blue", .blue), ("whiteAgain", .white)] {
+            let art = try image(width: 320, height: 180, left: color, right: color)
+            let poster = try XCTUnwrap(HomeArtworkSnapshot.make(scope: scope, itemID: id, requestKey: id,
+                loadedKey: id, image: art, accessRevision: revision))
+            let field = try XCTUnwrap(poster.sidebarField)
+            XCTAssertEqual(field.sidebarTone, .light, id)
+            XCTAssertEqual(field.tone, poster.homeAppearance.tone, "Do not retint the rest of the window")
+            let original = try XCTUnwrap(poster.homeAppearance.colorField)
+            XCTAssertTrue(field.image === original)
+            let shelf = try XCTUnwrap(ArtworkColorSamples(image: original, maximumDimension: 12))
+            XCTAssertEqual(poster.headingColor, shelf.headingColor, "The shelf retains the poster's own brightness")
+            let tint = field.sample(in: viewport)
+            XCTAssertGreaterThan(tint.relativeLuminance, 0.28, "Leave room for selected and hovered rows on \(id)")
+            if !poster.homeAppearance.isLight {
+                XCTAssertLessThan(tint.relativeLuminance, 0.6, "Dark posters must retain depth")
+                XCTAssertLessThan(poster.headingColor.relativeLuminance, 0.19)
+            }
+            if id == "red" { XCTAssertGreaterThan(tint.red - tint.blue, 0.20) }
+            if id == "blue" { XCTAssertGreaterThan(tint.blue - tint.red, 0.25) }
+            if let previous {
+                var dissolve = HomeSidebarDissolve(retained: previous)
+                dissolve.request(.init(retained: previous, incoming: field, moving: true))
+                for frame in 0...20 {
+                    let blend = HomeSidebarBlend(dissolve: dissolve, viewport: viewport,
+                                                 progress: Double(frame) / 20, inkChanged: { _ in })
+                    XCTAssertEqual(blend.tone, .light, "Never flip sidebar labels at frame \(frame) for \(id)")
+                }
+            }
+            previous = field
         }
     }
 
@@ -302,8 +463,8 @@ final class HomeAtmosphereTests: XCTestCase {
             return try XCTUnwrap(HomeArtworkSnapshot.make(scope: scope, itemID: id, requestKey: id,
                 loadedKey: id, image: art, accessRevision: revision))
         }
-        // These two posters have the same full-frame average. Only the left
-        // region is still light enough for black ink 55% into a fade to black.
+        // These two posters have the same full-frame average. Preserve the
+        // distinct leading crops without flipping ink during either dissolve.
         let left = try snapshot("bright-left", left: .white, right: .black)
         let right = try snapshot("bright-right", left: .black, right: .white)
         let dark = try snapshot("black", left: .black, right: .black)
@@ -314,12 +475,15 @@ final class HomeAtmosphereTests: XCTestCase {
                 let scaled = viewport.scaledSize(for: left.image.size)
                 XCTAssertEqual(scaled.width / scaled.height, 16.0 / 9, accuracy: 0.001)
                 XCTAssertEqual(min(scaled.width / size.width, scaled.height / size.height), 1, accuracy: 0.001)
-                for (source, expected) in [(left, DetailArtworkTone.light), (right, .dark)] {
+                let brightEdge = try XCTUnwrap(left.sidebarField).sample(in: viewport)
+                let dimEdge = try XCTUnwrap(right.sidebarField).sample(in: viewport)
+                XCTAssertGreaterThan(brightEdge.relativeLuminance, dimEdge.relativeLuminance + 0.25)
+                for source in [left, right] {
                     let field = try XCTUnwrap(source.sidebarField)
                     var dissolve = HomeSidebarDissolve(retained: field)
                     dissolve.request(.init(retained: field, incoming: dark.sidebarField, moving: true))
                     let blend = HomeSidebarBlend(dissolve: dissolve, viewport: viewport, progress: 0.55, inkChanged: { _ in })
-                    XCTAssertEqual(blend.tone, expected, "Window \(size), sidebar \(width), poster \(source.itemID)")
+                    XCTAssertEqual(blend.tone, .light, "Window \(size), sidebar \(width), poster \(source.itemID)")
                 }
             }
         }

@@ -1,17 +1,44 @@
 import SwiftUI
 import SeatCore
 
-// The split and toolbar track this signal. Media rows observe the model
-// but do not need to rebuild when only the divider preference changes.
-@Observable private final class SidebarChanges {
-    var revision: UInt = 0
+// Window-only changes must not rebuild every observed media row.
+// Keep these signals separate so dragging a divider never invalidates artwork.
+@Observable private final class WindowChanges {
+    var sidebar: UInt = 0
+    var artwork: UInt = 0
+    var artworkOwnership: UInt = 0
+    var cardArtwork: UInt = 0
+    var searchDraft = ""
+
+    // The picker may finish discovery before either media request. Views
+    // already showing that catalog need no new layout for this phase alone.
+    enum LibraryDiscovery { case awaitingLaunch, fetching, idle }
+    var libraryDiscovery = LibraryDiscovery.idle
+    // A background recheck can finish each request separately. Only the
+    // controls waiting for that phase need to redraw when the rows are equal.
+    var catalogComplete = false
+    enum CatalogLoad: Equatable { case idle, reading, rechecking(libraryID: String) }
+    var catalogLoad = CatalogLoad.idle
+    var continuingLoading = false
+    var loading = false
+    // A complete snapshot stays usable while the server checks it again.
+    var serverBrowseLoading = false
+    var serverBrowseComplete = false
+    var serverBrowseLibraryIDs: [String] = []
+    var activeCatalog: ServerBrowseFeed.Catalog?
+    // A response may enrich the current item without navigating. The controls
+    // that wait for metadata also distinguish resolving an episode's series.
+    var detail: MediaItem?
+    var detailLoading = false
+    var detailMetadataID: String?
 }
 
 @MainActor
 final class ApplicationModel: ObservableObject {
-    private let sidebarChanges = SidebarChanges()
+    private let windowChanges = WindowChanges()
+    var cardArtworkRevision: UInt { windowChanges.cardArtwork }
     var sidebarPreferences: ApplicationPreferences {
-        _ = sidebarChanges.revision
+        _ = windowChanges.sidebar
         return applicationPreferences
     }
 
@@ -24,9 +51,30 @@ final class ApplicationModel: ObservableObject {
     }
     private var storedApplication = SavedApplication() {
         didSet {
+            if oldValue.selectedID != saved.selectedID || oldValue.connections != saved.connections {
+                let previous = oldValue.connections.first(where: { $0.id == oldValue.selectedID })
+                if previous != connection {
+                    windowChanges.cardArtwork &+= 1
+                    invalidateSearch(resetRecommendations: true)
+                    pendingLibraryID = nil
+                    invalidateContinuingSnapshot()
+                    clearHomeContinuing()
+                    clearBrowseSnapshots()
+                    if !canKeepLiveBanner(from: previous, to: connection) { clearHomeRecommendations() }
+                    provisionalLibraryIDs = []
+                    accessibleHistoryLibraries = []
+                    latestLibraryResponse = nil
+                    restorePending = true
+                    if loadedServerPage != nil { invalidateServerBrowse() }
+                }
+                for old in oldValue.connections where saved.connections.first(where: { $0.id == old.id }) != old {
+                    cancelPlaybackReadbacks(for: old.id)
+                    continuingCache?.remove(connectionID: old.id)
+                }
+            }
             if oldValue.applicationPreferences.sidebarCollapsed != applicationPreferences.sidebarCollapsed ||
                 oldValue.applicationPreferences.sidebarWidth != applicationPreferences.sidebarWidth {
-                sidebarChanges.revision &+= 1
+                windowChanges.sidebar &+= 1
             }
             if let session = toolbarRefreshSession, session.connection != connection { endToolbarRefresh() }
         }
@@ -37,14 +85,70 @@ final class ApplicationModel: ObservableObject {
     @Published var items: [MediaItem] = [] {
         didSet {
             libraryRecentCache = nil
-            librarySearchCache = nil
+            if !searchUsesServerFeed { searchRowsChanged(from: oldValue, to: items) }
             catalogFacets = LibraryCatalogFacets(items: items)
-            updateLibraryResults()
+            if !restoringVisitQuery { displayedItems = currentLibraryQuery.apply(to: items) }
         }
     }
     private var libraryRecentCache: [MediaItem]?
-    private var librarySearchCache: (criteria: LibraryQuery, results: [MediaItem])?
     @Published var continuing: [MediaItem] = []
+    // A confirmed empty rail also replaces the loading placeholder.
+    @Published private var homeContinuingScope: (libraryIDs: [String], homeLibraryID: String?)?
+    var hasCachedHomeContinuing: Bool { homeContinuingScope != nil }
+    var homeContinuingHasMultipleLibraries: Bool {
+        libraries.count > 1 || (libraries.isEmpty && (homeContinuingScope?.libraryIDs.count ?? 0) > 1)
+    }
+    private var silentHomeRefresh = false
+    // Display-only snapshots must never populate the authorized picker,
+    // search directory, playback versions or the underlying library browser.
+    @Published private(set) var homeSnapshot: ContinuingCache.BrowseEntry?
+    private var aggregateSnapshots: [ContinuingCache.BrowseScope: ServerBrowseFeed.Catalog] = [:]
+    // Until the first visit this is only a local preview, never evidence of
+    // library membership for search, playback or changes to the collection.
+    private(set) var preparedFavorites: ContinuingCache.BrowseEntry?
+    private(set) var triedFavoritesPreview = false
+    // The saved sidebar and its grid can be displayed while Views is in
+    // flight. Neither is a grant for search, playback, or restoring a detail.
+    @Published private var provisionalLibraries: [MediaLibrary] = []
+    @Published private var pendingLibraryID: String?
+    private var recentLibraries: [ContinuingCache.LibraryEntry] = []
+    @Published private var libraryPreview: ContinuingCache.LibraryEntry? {
+        didSet {
+            if !searchUsesServerFeed { invalidateSearch() }
+            previewFacets = libraryPreview.map { LibraryCatalogFacets(items: $0.items) }
+            updatePreviewRows()
+            libraryGridRevision &+= 1
+        }
+    }
+    private var previewRows: [MediaItem] = []
+    private var previewFacets: LibraryCatalogFacets?
+    var libraryDisplayID: String { pendingLibraryID ?? selectedLibraryID }
+    var libraryDisplayLibraries: [MediaLibrary] { libraries.isEmpty ? provisionalLibraries : libraries }
+    private var usesLibraryGrid: Bool {
+        page == "library" || page == "searchLibrary" || (page == "searchList" && searchSource == .library)
+    }
+    var showsLibraryPreview: Bool { libraryPreview != nil && libraryPreview?.libraryID == libraryDisplayID }
+    var searchUsesLibraryPreview: Bool { usesLibraryGrid && hasSearchableLibrary && showsLibraryPreview }
+    var libraryGridItems: [MediaItem] { showsLibraryPreview ? previewRows : displayedItems }
+    var libraryGridCount: Int { showsLibraryPreview ? libraryPreview?.items.count ?? 0 : items.count }
+    var libraryGridFacets: LibraryCatalogFacets { showsLibraryPreview ? previewFacets ?? catalogFacets : catalogFacets }
+    var libraryGridSort: LibrarySortOrder {
+        guard let pendingLibraryID, let connection else { return sortOrder }
+        let identity = LibrarySortIdentity(connection: connection, libraryID: pendingLibraryID)
+        return saved.librarySortPreferences.first(where: { $0.identity == identity })?.sort ?? applicationPreferences.defaultLibrarySort
+    }
+    private var browseRevision = 0
+    var homeDisplayLibraries: [MediaLibrary] {
+        libraries.isEmpty ? homeSnapshot?.homeLibraries ?? [] : libraries
+    }
+    var homeDisplayLibraryID: String {
+        selectedLibraryID.isEmpty ? homeSnapshot?.homeLibraryID ?? "" : selectedLibraryID
+    }
+    var hasDisplayHomeLibrary: Bool { selectedLibrary != nil || homeSnapshot != nil }
+    var showsCachedHome: Bool {
+        homeSnapshot != nil && (catalogLoading || catalogFailed || libraryListPending)
+    }
+    var showsHomeCatalogFailure: Bool { catalogFailed && !(silentHomeRefresh && homeSnapshot != nil) }
     @Published private(set) var homeRecommendations: [MediaItem] = []
     private struct HomeRecommendationScope: Equatable {
         let connectionID: UUID
@@ -53,14 +157,33 @@ final class ApplicationModel: ObservableObject {
         let libraryID: String
     }
     private var homeRecommendationScope: HomeRecommendationScope?
+    // Adding another library to an otherwise identical profile does not
+    // revoke the live, fully read banner in the currently selected library.
+    // Disk and aggregate snapshots still require an exact match.
+    private func canKeepLiveBanner(from previous: ServerConnection?, to next: ServerConnection?) -> Bool {
+        guard var previous, let next, catalogComplete, selectedLibrary != nil,
+              previous.libraryIDs.contains(selectedLibraryID),
+              next.libraryIDs.starts(with: previous.libraryIDs) else { return false }
+        previous.libraryIDs = next.libraryIDs
+        return previous == next
+    }
+
     private var currentHomeRecommendationScope: HomeRecommendationScope? {
-        guard let connection, !selectedLibraryID.isEmpty else { return nil }
+        guard let connection, !homeDisplayLibraryID.isEmpty else { return nil }
         return HomeRecommendationScope(connectionID: connection.id, serverID: connection.serverID,
-                                       userID: connection.userID, libraryID: selectedLibraryID)
+                                       userID: connection.userID, libraryID: homeDisplayLibraryID)
     }
     @Published var selectedLibraryID = "" {
         didSet {
             if selectedLibraryID != oldValue {
+                if !searchUsesServerFeed { invalidateSearch(resetRecommendations: true) }
+                if let prior = homeSnapshot?.homeLibraryID, prior != selectedLibraryID {
+                    homeSnapshot = nil
+                    clearHomeRecommendations()
+                }
+                if let expected = homeContinuingScope?.homeLibraryID, expected != selectedLibraryID {
+                    clearHomeContinuing()
+                }
                 if oldValue.isEmpty, resolvingBrowsingLocation, toolbarRefreshSession?.generation == generation {
                     toolbarRefreshSession?.libraryID = selectedLibraryID
                 } else { endToolbarRefresh() }
@@ -70,97 +193,232 @@ final class ApplicationModel: ObservableObject {
         }
     }
     @Published var searchTerm = "" {
-        didSet { searchDraft = searchTerm }
+        didSet {
+            if searchTerm != oldValue { invalidateSearch(resetRecommendations: true) }
+            searchDraft = searchTerm
+        }
     }
-    @Published private(set) var searchDraft = ""
+    // Typing only changes the native editor. Publishing a draft on the
+    // whole model would also rebuild every mounted grid on each keystroke.
+    private(set) var searchDraft: String {
+        get { windowChanges.searchDraft }
+        set { windowChanges.searchDraft = newValue }
+    }
+    @Published private var searchPosition = BrowseVisit.SearchPosition()
+    var searchVisitID: UUID { searchPosition.id }
+    var searchRecommendationOffset: Int { searchPosition.recommendationOffset }
     @Published private(set) var searchSource: BrowseDestination?
     @Published var query = "" { didSet { updateLibraryResults() } }
     @Published var filterYear: Int? { didSet { updateLibraryResults() } }
     @Published var filterGenre: String? { didSet { updateLibraryResults() } }
     @Published var watchFilter: LibraryWatchFilter = .all { didSet { updateLibraryResults() } }
     @Published var favoritesOnly = false { didSet { updateLibraryResults() } }
-    @Published private(set) var userStateBusy = false
+    @Published private var userStateWrite: (connection: ServerConnection, item: MediaItem)?
     @Published private(set) var userStateError: String?
     private var userStateTask: Task<Void, Never>?
-    private var userStateConnectionID: UUID?
     private var changingPlayedAccount: (serverID: String, userID: String)?
     @Published var sortOrder: LibrarySortOrder = .nameAscending {
-        didSet { if sortOrder != oldValue { rememberLibrarySort(previous: oldValue) }; updateLibraryResults() }
+        didSet {
+            guard sortOrder != oldValue else { return }
+            rememberLibrarySort(previous: oldValue)
+            updateLibraryResults()
+        }
     }
     private var restoringLibrarySort = false
     private var restoringVisitQuery = false
     @Published private(set) var preferencesError: String?
     var applicationPreferences: ApplicationPreferences { saved.applicationPreferences }
-    @Published private(set) var displayedItems: [MediaItem] = []
+    // Keyboard navigation observes the prepared rows, including equal-size
+    // replacements and preview swaps, without walking the grid on every paint.
+    private(set) var libraryGridRevision: UInt = 0
+    @Published private(set) var displayedItems: [MediaItem] = [] {
+        didSet { libraryGridRevision &+= 1 }
+    }
     @Published private(set) var catalogFacets = LibraryCatalogFacets(items: [])
-    @Published private(set) var catalogComplete = false
-    @Published private(set) var catalogLoading = false
-    @Published private(set) var continuingLoading = false
+    private(set) var catalogComplete: Bool {
+        get { windowChanges.catalogComplete }
+        set { windowChanges.catalogComplete = newValue }
+    }
+    var catalogLoading: Bool { windowChanges.catalogLoad != .idle }
+    // A complete, live rail remains usable during the tab-return check.
+    // A partial read or a disk-only preview must never expose this link.
+    var canOpenHomeLibraryRail: Bool {
+        guard !catalogFailed, hasSearchableLibrary else { return false }
+        return catalogComplete || (windowChanges.catalogLoad == .rechecking(libraryID: selectedLibraryID)
+            && homeSnapshot?.homeLibraryID == selectedLibraryID)
+    }
+    private(set) var continuingLoading: Bool {
+        get { windowChanges.continuingLoading }
+        set { windowChanges.continuingLoading = newValue }
+    }
     @Published private var resumeReadFailed = false
-    private enum LibraryDiscovery { case awaitingLaunch, fetching, idle }
-    @Published private var libraryDiscovery = LibraryDiscovery.idle
 
-    var isAwaitingInitialCatalogRequest: Bool { libraryDiscovery == .awaitingLaunch }
+    var isAwaitingInitialCatalogRequest: Bool { windowChanges.libraryDiscovery == .awaitingLaunch }
     private var hasConfiguredLibraries: Bool { connection?.libraryIDs.isEmpty == false }
-    var libraryListPending: Bool { hasConfiguredLibraries && libraryDiscovery != .idle }
-    var catalogContentPending: Bool { hasConfiguredLibraries && (isAwaitingInitialCatalogRequest || catalogLoading) }
+    var libraryListPending: Bool { hasConfiguredLibraries && windowChanges.libraryDiscovery != .idle }
+    var catalogContentPending: Bool { hasConfiguredLibraries && (catalogLoading || isAwaitingInitialCatalogRequest) }
     var continuingContentPending: Bool {
-        hasConfiguredLibraries && (isAwaitingInitialCatalogRequest || (connection?.usesCatalogResume == true ? catalogLoading : continuingLoading))
+        !hasCachedHomeContinuing && hasConfiguredLibraries && (isAwaitingInitialCatalogRequest || (connection?.usesCatalogResume == true ? catalogLoading : continuingLoading))
     }
     var continuingContentFailed: Bool {
-        connection?.usesCatalogResume == true ? catalogFailed : resumeReadFailed
+        if silentHomeRefresh && hasCachedHomeContinuing { return false }
+        return resumeReadFailed || (connection?.usesCatalogResume == true && catalogFailed)
     }
     @Published private(set) var catalogFailed = false
-    @Published private(set) var serverRecentItems: [MediaItem] = []
-    @Published private(set) var serverContinuingItems: [MediaItem] = []
-    @Published private(set) var serverBrowseCatalogItems: [MediaItem] = [] {
-        didSet { serverTypeCache = nil }
+    @Published private(set) var serverContinuingItems: [MediaItem] = [] {
+        didSet {
+            if searchUsesServerFeed { searchRowsChanged(from: oldValue, to: serverContinuingItems) }
+        }
     }
-    private var serverTypeCache: (type: BrowseDestination, items: [MediaItem])?
-    @Published private(set) var serverBrowseLibraryIDs: [String] = []
-    @Published private(set) var serverBrowseLoading = false
+    private var activeCatalog: ServerBrowseFeed.Catalog? {
+        get { windowChanges.activeCatalog }
+        set {
+            let previous = windowChanges.activeCatalog
+            guard previous !== newValue else { return }
+            windowChanges.activeCatalog = newValue
+            guard searchUsesServerFeed else { return }
+            if let old = previous?.entry, let new = newValue?.entry, old.libraryIDs == new.libraryIDs {
+                searchRowsChanged(from: old.items, to: new.items)
+            } else { invalidateSearch() }
+        }
+    }
+    var serverBrowseCatalogItems: [MediaItem] { activeCatalog?.entry.items ?? [] }
+    var serverRecentItems: [MediaItem] {
+        loadedServerPage == "recent" ? activeCatalog?.recent ?? [] : []
+    }
+    var serverBrowseMissingDateCount: Int {
+        loadedServerPage == "recent" ? activeCatalog?.missingDates ?? 0 : 0
+    }
+    // Only the foreground grid can present a season popover. Its artwork
+    // stays grouped beneath a list search while search shows individual seasons.
+    var seriesPosterGrid: SeriesPosterGrid? { page == "series" ? seriesListGrid : nil }
+    var seriesListGrid: SeriesPosterGrid? {
+        guard page == "series" || coveredSearchList == .series,
+              serverBrowseComplete, canDisplayServerFeed(.series) else { return nil }
+        let order = typeSort(for: .series)
+        guard order == .nameAscending || order == .nameDescending else { return nil }
+        return activeCatalog?.posters(order: order)
+    }
+    private(set) var serverBrowseLibraryIDs: [String] {
+        get { windowChanges.serverBrowseLibraryIDs }
+        set { windowChanges.serverBrowseLibraryIDs = newValue }
+    }
+    private(set) var serverBrowseLoading: Bool {
+        get { windowChanges.serverBrowseLoading }
+        set { windowChanges.serverBrowseLoading = newValue }
+    }
+    // A complete snapshot can be on screen while the next scan is running.
     var serverBrowseContentPending: Bool {
-        hasConfiguredLibraries && (serverBrowseLoading || (isAwaitingInitialCatalogRequest && serverFeedPage != nil
-            && !serverBrowseComplete && serverBrowseError == nil))
+        hasConfiguredLibraries && !serverBrowseComplete && (serverBrowseLoading
+            || (isAwaitingInitialCatalogRequest && serverFeedPage != nil && serverBrowseError == nil))
     }
-    @Published private(set) var serverBrowseComplete = false
+    private(set) var serverBrowseComplete: Bool {
+        get { windowChanges.serverBrowseComplete }
+        set { windowChanges.serverBrowseComplete = newValue }
+    }
     @Published private(set) var serverBrowseError: String?
-    @Published private(set) var serverBrowseMissingDateCount = 0
     private var serverBrowseTask: Task<Void, Never>?
     private var serverBrowseGeneration = UUID()
+    private var continuingSnapshot: ServerBrowseFeed.ContinuingSnapshot?
+    private var continuingRevision = 0
+    let continuingCache: ContinuingCache?
+    private var continuingRestore: Task<Void, Never>?
+    private var restorePending = true
+    // An explicit refresh bypasses the last full list for display. Keep its
+    // scope for revocation checks until a successful scan replaces it.
+    private var bypassContinuingSnapshot = false
+    // Provisional disk rows may open a detail, but never grant library access.
+    private var provisionalLibraryIDs: Set<String> = []
     private var loadedServerPage: String?
     /// The list and its search share an in-flight feed. Type and date lists
     /// already read the ordinary catalog, so widening those searches is local.
-    private var serverFeedPage: String? {
-        if page == "searchList" { return searchSource?.isServerBrowse == true ? searchSource?.rawValue : nil }
+    var coveredSearchList: BrowseDestination? {
+        if page == "searchList" { return searchSource }
         if page == "searchServer", let source = searchSource,
-           [.movies, .series, .other, .recent].contains(source) { return source.rawValue }
+           [.movies, .series, .other, .recent].contains(source) { return source }
+        return nil
+    }
+    private var serverFeedPage: String? {
+        if let source = coveredSearchList, source.isServerBrowse { return source.rawValue }
         return ServerBrowseFeed.isPage(page) ? page : nil
     }
+    @Published private(set) var browseLevel = BrowseLevel.root {
+        didSet { if browseLevel != oldValue { invalidateSearch() } }
+    }
+    var displaysBackButton: Bool {
+        hasBackDestination && (detail != nil || (browseLevel != .root && BrowseDestination(rawValue: page)?.isSearch != true))
+    }
+
     @Published var page = "home" {
         willSet { if newValue != page { recordBrowserDeparture() } }
         didSet {
             if page != oldValue {
+                settledHomeRefresh?.cancel()
+                settledHomeRefresh = nil
+                // Switching search scope doesn't leave the original visit. A
+                // short-lived server search can be cancelled before /Views.
+                if page != "home", BrowseDestination(rawValue: page)?.isSearch != true { pendingHomeCheck = nil }
+                if !applyingBrowserNavigation, browseLevel != .root { browseLevel = .root }
+                invalidateSearch(resetRecommendations: true)
                 cancelResumeWatching()
                 endToolbarRefresh()
-                if BrowseDestination(rawValue: page)?.isSearch != true { searchSource = nil }
+                if searchSource != nil, BrowseDestination(rawValue: page)?.isSearch != true { searchSource = nil }
+                if !usesLibraryGrid, pendingLibraryID != nil { pendingLibraryID = nil }
+                syncLibraryPreview()
+                // A transient error from a cacheless Home belongs to that
+                // page. Each aggregate has its own read and failure state.
+                if serverFeedPage != nil, automaticHomeError { displayError() }
             }
             // Selecting the already-visible Home is still an explicit request
             // and must cancel a pending restoration to a different page.
-            browsingLocationChanged()
+            let switchingTabs = (oldValue == "home" && page == "favorites") ||
+                (oldValue == "favorites" && page == "home")
+            let resumingHomeCheck = page == "home" && pendingHomeCheck == generation
+            let returningToLiveHome = page == "home" && (switchingTabs || resumingHomeCheck) && hasReusableHomeCatalog
+            browsingLocationChanged(coalesce: switchingTabs)
             if loadedServerPage != serverFeedPage {
-                if serverFeedPage != nil { refreshServerBrowse() } else { invalidateServerBrowse() }
+                if serverFeedPage != nil {
+                    refreshServerBrowse(verifiedLibraryIDs: nil, reuseSnapshot: true)
+                } else { invalidateServerBrowse() }
             } else if page == oldValue, serverFeedPage != nil, !serverBrowseLoading, !serverBrowseComplete {
                 refreshServerBrowse()
             }
+            if page == "home", oldValue != page, !resolvingBrowsingLocation, !reusingSearchOriginCatalog || resumingHomeCheck,
+               !catalogLoading, !continuingLoading, !isAwaitingInitialCatalogRequest,
+               !userStateBusy, !userStateNeedsRefresh, detail == nil,
+               homeSnapshot != nil || hasCachedHomeContinuing || (catalogFailed && silentHomeRefresh && canBrowseCurrentMedia) {
+                if returningToLiveHome { refreshAfterTabSelection() }
+                else { refresh(preservingHomeRecommendations: true, automatic: true) }
+            }
         }
     }
-    @Published var loading = false
+    var loading: Bool {
+        get { windowChanges.loading }
+        set { windowChanges.loading = newValue }
+    }
     @Published var total = 0
-    @Published var errorMessage: String?
-    @Published var detail: MediaItem? {
-        didSet {
+    private var automaticHomeError = false
+    @Published var errorMessage: String? {
+        didSet { automaticHomeError = false }
+    }
+    var detail: MediaItem? {
+        get { windowChanges.detail }
+        set {
+            let oldValue = windowChanges.detail
+            // Keep navigation in the window's animation transaction. A
+            // same-item readback only invalidates consumers of its fields.
+            if oldValue?.id != newValue?.id || oldValue?.type != newValue?.type {
+                objectWillChange.send()
+            }
+            windowChanges.detail = newValue
+            // A definitive rejection belongs to its detail. An unresolved
+            // write, including failed local cleanup, still blocks the account.
+            if userStateError != nil, !userStateNeedsRefresh, let oldValue,
+               detail?.matchesPlaybackTarget(oldValue) != true {
+                userStateError = nil
+            }
             if detail?.id != oldValue?.id {
+                if page == "home", pendingHomeCheck == generation { refreshAfterTabSelection() }
                 detailFromHero = false
                 if detailStartsFromBeginning { detailStartsFromBeginning = false }
                 endToolbarRefresh()
@@ -170,10 +428,13 @@ final class ApplicationModel: ObservableObject {
     private(set) var detailFromHero = false
     // A restart that needs a version choice belongs to this visit alone.
     @Published private(set) var detailStartsFromBeginning = false
-    @Published var detailLoading = false
-    private var detailMetadataID: String?
+    var detailLoading: Bool {
+        get { windowChanges.detailLoading }
+        set { windowChanges.detailLoading = newValue }
+    }
     var isLoadingPresentedDetailMetadata: Bool {
-        detailLoading && detailMetadataID != nil && detailMetadataID == detail?.id
+        guard detailLoading, let id = windowChanges.detailMetadataID else { return false }
+        return id == detail?.id
     }
     @Published private(set) var seasons: [MediaItem] = []
     @Published private(set) var episodes: [MediaItem] = []
@@ -182,11 +443,18 @@ final class ApplicationModel: ObservableObject {
     @Published private(set) var seriesLoading = false
     @Published private(set) var seriesError: String?
     private var displayedSequence: EpisodeSequence?
+    // Keep the requested location for retries and history, separate from the
+    // playable sequence. Only a successful read can publish an episode.
+    private var pendingSeries: (connection: ServerConnection, location: DetailLocation)?
     private var detailEpisodeSequence: EpisodeSequence?
     private var detailHistory: [DetailLocation] = []
     private var detailOriginPage = "home"
+    // Home has independently authorized hero, catalog and Resume entries.
+    // Keep the root entry's scope through nested details and back/forward.
+    private var detailFromHomeResume = false
     @Published private var browseHistory = BrowseHistory()
     private var applyingBrowserNavigation = false
+    private var reusingSearchOriginCatalog = false
     private var accessibleHistoryLibraries: Set<String> = []
     private var continuingLibrariesByItem: [String: Set<String>] = [:]
     private var libraryResponseRevision = 0
@@ -203,7 +471,33 @@ final class ApplicationModel: ObservableObject {
     private var terminating = false
     @Published var showLogin = false
     @Published var reauthenticate: ServerConnection?
-    @Published var player: NativePlaybackController?
+    private struct PlaybackReadback {
+        let connectionID: UUID
+        let task: Task<Void, Never>
+        var newerIDs: Set<String> = []
+    }
+    private var playbackReadbacks: [MediaIdentity: PlaybackReadback] = [:]
+    @Published var player: NativePlaybackController? {
+        didSet {
+            guard oldValue !== player else { return }
+            if let previous = oldValue?.connection { retireEarlierScans(for: previous) }
+            if let player {
+                let source = player.connection
+                retireEarlierScans(for: source)
+                let key = MediaIdentity(serverID: source.serverID, userID: source.userID, itemID: player.item.id)
+                playbackReadbacks.removeValue(forKey: key)?.task.cancel()
+                player.onPlaybackStopped = { [weak self, weak player] item in
+                    guard let self, let player else { return }
+                    // Replacing a window can finish the old stop after the next
+                    // session for this very same item has already started.
+                    if let current = self.player, current !== player,
+                       current.connection.serverID == key.serverID, current.connection.userID == key.userID,
+                       current.item.id == key.itemID { return }
+                    self.readPlaybackState(item, key: key, source: source)
+                }
+            }
+        }
+    }
     @Published var launchingPlayback = false
     @Published private(set) var resumeLoadingID: String?
     private var resumeTask: Task<Void, Never>?
@@ -211,23 +505,46 @@ final class ApplicationModel: ObservableObject {
     /// Only pending direct-resume work belongs to browser navigation. An already
     /// playing window keeps its own playback intent when the user browses elsewhere.
     private var resumePlaybackIntent: UUID?
+    /// A detail launch also depends on browse access, but unlike a direct
+    /// resume, it needs its own metadata check and survives normal navigation.
+    private var preparingBrowserPlayback: UUID?
     @Published var recoveryPrompt: RecoveryPrompt?
-    @Published private(set) var posterRevision = UUID()
+    @Published private(set) var posterRevision = UUID() {
+        didSet { windowChanges.cardArtwork &+= 1 }
+    }
+    @Published private(set) var manualArtworkRefresh = 0 {
+        didSet { windowChanges.cardArtwork &+= 1 }
+    }
     /// Reject artwork from a request that lost access before the background was ready.
     @Published private(set) var windowArtworkRevision = UUID()
-    @Published private var retainedWindowPalette: WindowArtworkPalette?
-    // Returning to the same banner republishes its loaded image. Only a new
-    // picture or a new carousel selection should supersede a detail.
+    // Preference callbacks can cause a synchronous paint. Store the palette
+    // first, then invalidate its readers so they cannot pick up the old frame.
+    private var retainedWindowPalette: WindowArtworkPalette? {
+        didSet {
+            guard oldValue != retainedWindowPalette else { return }
+            if detailFromHero, retainedWindowPalette?.inheritsRecommendationPixels(from: oldValue) == true {
+                windowChanges.artworkOwnership &+= 1
+            } else {
+                windowChanges.artwork &+= 1
+            }
+        }
+    }
+    // Deduplicate only while this banner (or its own HD detail) owns the field.
+    // Returning from another film must restore even an unchanged, paused banner.
     private var lastHomeArtwork: (id: HomeArtworkSnapshot.ImageID, selectionID: UUID?)?
-    private var visibleHomeBanner: HomeBannerSelection?
-    private var supersededPendingBanner: HomeBannerSelection?
     private var paletteLibraryIDs: Set<String> = []
     var windowPalette: WindowArtworkPalette? {
+        _ = windowChanges.artworkOwnership
+        return visibleWindowPalette
+    }
+    var visibleWindowPalette: WindowArtworkPalette? {
+        _ = windowChanges.artwork
         guard let palette = retainedWindowPalette,
               palette.scope.sharesArtworkAccess(with: HomeArtworkScope(model: self, requiresLibrary: false)) else { return nil }
         return palette
     }
-    var windowColorField: NSImage? { windowPalette?.field }
+    var windowColorField: NSImage? { visibleWindowPalette?.field }
+    let diagnostics: SeatErrorRecorder
     private var storage: (any ApplicationPersisting)?
     private let subtitleArchive: SubtitleArchive
     private let credentials: CredentialAccess
@@ -241,6 +558,8 @@ final class ApplicationModel: ObservableObject {
     private var playbackGeneration = UUID()
     private var playbackOpeningScreen: NSRect?
     private var browseTask: Task<Void, Never>?
+    private var settledHomeRefresh: Task<Void, Never>?
+    private var pendingHomeCheck: UUID?
     private struct ToolbarRefreshSession: Equatable {
         let generation: UUID
         let connection: ServerConnection
@@ -295,19 +614,36 @@ final class ApplicationModel: ObservableObject {
                      sort: sortOrder, favoritesOnly: favoritesOnly)
     }
     private func updateLibraryResults() {
-        if !restoringVisitQuery { displayedItems = currentLibraryQuery.apply(to: items) }
+        guard !restoringVisitQuery else { return }
+        displayedItems = currentLibraryQuery.apply(to: items)
+        updatePreviewRows()
+    }
+    private func updatePreviewRows() {
+        guard let libraryPreview else { previewRows = []; return }
+        var criteria = currentLibraryQuery
+        criteria.sort = libraryGridSort
+        previewRows = criteria.apply(to: libraryPreview.items)
     }
     func clearLibraryFilters(resetSearch: Bool = true) {
         if resetSearch { searchTerm = "" }
+        guard hasActiveFilters || !query.isEmpty else { return }
+        // Avoid sorting a large cached catalog once for every filter.
+        restoringVisitQuery = true
         query = ""; filterYear = nil; filterGenre = nil; watchFilter = .all; favoritesOnly = false
+        restoringVisitQuery = false
+        updateLibraryResults()
     }
     var displayedContinuing: [MediaItem] {
-        guard connection?.usesCatalogResume == true else { return continuing }
-        return items.filter { ($0.isPlayable || $0.type == "Series") && $0.userData.resumePositionTicks > 0 }
+        guard connection?.usesCatalogResume == true, !hasCachedHomeContinuing else { return continuing }
+        guard !resumeReadFailed, !terminating else { return [] }
+        return Self.catalogHomeRows(items)
+    }
+    private static func catalogHomeRows(_ items: [MediaItem]) -> [MediaItem] {
+        items.filter { ($0.isPlayable || $0.type == "Series") && $0.userData.resumePositionTicks > 0 }
     }
     // The home page's height depends on both independent requests. Library
     // browsing still becomes ready as soon as the catalog itself is loaded.
-    var homeContentReady: Bool { !isAwaitingInitialCatalogRequest && !catalogLoading && !continuingLoading }
+    var homeContentReady: Bool { !catalogLoading && !continuingLoading && !isAwaitingInitialCatalogRequest }
 
     init(storage: (any ApplicationPersisting)? = nil,
          credentials: CredentialAccess? = nil,
@@ -315,7 +651,10 @@ final class ApplicationModel: ObservableObject {
          focusPlayback: (() -> Void)? = nil,
          playbackLauncher: ((MediaItem, ServerConnection, PlaybackMode, String?, Int64) async -> Void)? = nil,
          subtitleArchive: SubtitleArchive? = nil,
+         continuingCache: ContinuingCache? = nil,
+         errorLog: SeatErrorLog = .shared,
          invalidatePosters: @escaping @MainActor (UUID) -> Void = { PosterCache.shared.remove(connectionID: $0) }) {
+        self.diagnostics = SeatErrorRecorder(log: errorLog)
         self.clientFactory = clientFactory
         self.focusPlayback = focusPlayback
         self.playbackLauncher = playbackLauncher
@@ -323,7 +662,9 @@ final class ApplicationModel: ObservableObject {
         let resolvedStorage: (any ApplicationPersisting)?
         do { resolvedStorage = try storage ?? ApplicationStorage() }
         catch { resolvedStorage = nil }
-        let supportDirectory = (resolvedStorage as? ApplicationStorage)?.directory ?? ApplicationStorage.defaultDirectory()
+        self.continuingCache = continuingCache ?? (resolvedStorage as? ApplicationStorage).map {
+            ContinuingCache(directory: $0.directory)
+        }
         // An injected in-memory/custom store must never silently access the
         // user's real credentials. Tests and custom stores inject their vault.
         self.credentials = credentials ?? (resolvedStorage as? ApplicationStorage).map {
@@ -331,7 +672,13 @@ final class ApplicationModel: ObservableObject {
         } ?? CredentialAccess(read: { _ in throw CredentialStoreError.unavailable },
                               save: { _, _ in throw CredentialStoreError.unavailable },
                               remove: { _ in throw CredentialStoreError.unavailable })
-        self.subtitleArchive = subtitleArchive ?? SubtitleArchive(directory: supportDirectory.appendingPathComponent("SubtitleArchive", isDirectory: true))
+        // A fully injected profile has no reason to probe the user's current or legacy profile.
+        if let subtitleArchive {
+            self.subtitleArchive = subtitleArchive
+        } else {
+            let support = (resolvedStorage as? ApplicationStorage)?.directory ?? ApplicationStorage.defaultDirectory()
+            self.subtitleArchive = SubtitleArchive(directory: support.appendingPathComponent("SubtitleArchive", isDirectory: true))
+        }
         do {
             guard let resolvedStorage else { throw ApplicationPersistenceError.unavailable }
             self.storage = resolvedStorage
@@ -339,7 +686,7 @@ final class ApplicationModel: ObservableObject {
             saved.applicationPreferences = saved.applicationPreferences.normalized
             sortOrder = saved.applicationPreferences.defaultLibrarySort
             if let connection {
-                libraryDiscovery = .awaitingLaunch
+                windowChanges.libraryDiscovery = .awaitingLaunch
                 // Lay out the saved destination on the first frame. Its data
                 // and library selection still require the live access check.
                 if saved.applicationPreferences.startupPage == .lastBrowsed,
@@ -348,38 +695,41 @@ final class ApplicationModel: ObservableObject {
                    destination.isAvailable(on: connection),
                    destination.isServerBrowse || location.libraryID.map(connection.libraryIDs.contains) == true {
                     _page = Published(initialValue: location.page)
+                    if destination == .library { _pendingLibraryID = Published(initialValue: location.libraryID) }
                 }
             }
         } catch {
+            diagnostics.record(.storage, error: error)
             storageErrorMessage = "无法读取本地连接配置。为保护已有数据，未覆盖原配置。"
             errorMessage = storageErrorMessage; self.storage = nil
         }
     }
     func persist() throws { try write(saved) }
 
-    func recordVisibleHomeBanner(_ banner: HomeBannerSelection) {
-        guard page == "home", detail == nil, banner.scope == HomeArtworkScope(model: self) else { return }
-        visibleHomeBanner = banner
-    }
-
     func acceptHomeWindowPalette(_ snapshot: HomeArtworkSnapshot) {
         guard page == "home", detail == nil, !isToolbarRefreshing, applicationPreferences.showHomeRecommendations,
               snapshot.accessRevision == windowArtworkRevision, snapshot.matches(scope: HomeArtworkScope(model: self)),
-              accessibleHistoryLibraries.contains(snapshot.scope.libraryID), canBrowseCurrentMedia,
+              accessibleHistoryLibraries.contains(snapshot.scope.libraryID) || homeSnapshot?.homeLibraryID == snapshot.scope.libraryID,
+              canBrowseCurrentMedia,
               homeRecommendationScope == currentHomeRecommendationScope,
               homeRecommendations.contains(where: { $0.id == snapshot.itemID }) else { return }
-        if supersededPendingBanner?.matches(scope: snapshot.scope, itemID: snapshot.itemID,
-                                            selectionID: snapshot.selectionID) == true { return }
         if let previous = lastHomeArtwork, previous.id == snapshot.imageID,
            snapshot.selectionID == nil || previous.selectionID == snapshot.selectionID { return }
         lastHomeArtwork = (snapshot.imageID, snapshot.selectionID)
-        supersededPendingBanner = nil
         let palette = WindowArtworkPalette(scope: snapshot.scope, accessRevision: snapshot.accessRevision,
             itemID: snapshot.itemID, field: snapshot.blurredBackground, source: .recommendation,
             sidebarField: snapshot.sidebarField, sidebarSource: snapshot.original?.source)
         guard retainedWindowPalette != palette else { return }
         paletteLibraryIDs = [snapshot.scope.libraryID]
         retainedWindowPalette = palette
+    }
+
+    func withdrawHomePreview(_ snapshot: HomeArtworkSnapshot) {
+        guard lastHomeArtwork?.id == snapshot.imageID, retainedWindowPalette?.source == .recommendation,
+              snapshot.accessRevision == windowArtworkRevision else { return }
+        paletteLibraryIDs = []
+        lastHomeArtwork = nil
+        retainedWindowPalette = nil
     }
 
     func acceptWindowPalette(_ palette: WindowArtworkPalette) {
@@ -393,14 +743,11 @@ final class ApplicationModel: ObservableObject {
                let prior = previous.sidebarSource,
                PosterCache.shared.cachedDetailSource(for: detail, model: self, through: source) == prior { return }
         }
-        // A banner that was visible but still loading has no pixel identity to
-        // remember. Its late first image must not take the window back from B.
-        if let banner = visibleHomeBanner {
-            let wasReady = lastHomeArtwork.map {
-                $0.id.scope == banner.scope && $0.id.itemID == banner.itemID &&
-                    (banner.selectionID == nil || banner.selectionID == $0.selectionID)
-            } ?? false
-            supersededPendingBanner = wasReady ? nil : banner
+        // A non-hero detail uses a different navigation surface, even when
+        // opened from a shelf for the same film. Returning to a visible banner
+        // restores it through the regular sidebar dissolve, without refetching.
+        if !detailFromHero || lastHomeArtwork?.id.itemID != palette.itemID || lastHomeArtwork?.id.scope != palette.scope {
+            lastHomeArtwork = nil
         }
         paletteLibraryIDs = accessibleHistoryLibraries
         retainedWindowPalette = palette
@@ -421,8 +768,6 @@ final class ApplicationModel: ObservableObject {
         if !paletteLibraryIDs.isEmpty && paletteLibraryIDs.isSubset(of: remainingAccess) { return }
         paletteLibraryIDs = []
         lastHomeArtwork = nil
-        visibleHomeBanner = nil
-        supersededPendingBanner = nil
         retainedWindowPalette = nil
     }
     @discardableResult
@@ -479,28 +824,55 @@ final class ApplicationModel: ObservableObject {
     }
     var rememberedPlaybackVolume: PlaybackVolumeState { pendingPlaybackVolume ?? saved.playbackVolume }
 
-    private func browsingLocationChanged() {
+    private var locationSaveTask: Task<Void, Never>?
+
+    private func browsingLocationChanged(coalesce: Bool = false) {
         guard !resolvingBrowsingLocation else { return }
         // Explicit navigation while the initial request is loading wins over
         // restoration. Details and management pages are never persisted.
         startupResolutionPending = false
-        rememberBrowsingLocation()
+        rememberBrowsingLocation(coalesce: coalesce)
     }
-    private func rememberBrowsingLocation() {
+    private func rememberBrowsingLocation(coalesce: Bool = false) {
         guard !resolvingBrowsingLocation, let connection, BrowseDestination(rawValue: page)?.isRestorable == true else { return }
         let library = libraries.contains { $0.id == selectedLibraryID } ? selectedLibraryID : nil
         guard BrowseDestination(rawValue: page)?.isLibraryList != true || library != nil else { return }
         let location = BrowsingLocation(connection: connection, page: page, libraryID: library)
         guard saved.browsingLocations.first(where: { $0.belongs(to: connection) }) != location else { return }
+        // The last route has no visible readers. Updating it must not
+        // invalidate every card, or force a file sync during a tab press.
+        var locations = saved.browsingLocations.filter { !$0.belongs(to: connection) }
+        locations.append(location)
+        if coalesce {
+            storedApplication.browsingLocations = locations
+            locationSaveTask?.cancel()
+            locationSaveTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.locationSaveTask = nil
+                // Read the current profile, never replay an old account or
+                // overwrite a setting that changed while the timer ran.
+                do { try self.persist() }
+                catch { self.preferencesError = error.localizedDescription }
+            }
+            return
+        }
         var candidate = saved
-        candidate.browsingLocations.removeAll { $0.belongs(to: connection) }
-        candidate.browsingLocations.append(location)
-        do { try write(candidate); saved = candidate }
+        candidate.browsingLocations = locations
+        do { try write(candidate); storedApplication.browsingLocations = locations }
         catch { preferencesError = error.localizedDescription }
     }
     private func resolveBrowsingLocation(available: [MediaLibrary], connection: ServerConnection) {
         resolvingBrowsingLocation = true
-        if startupResolutionPending, applicationPreferences.startupPage == .lastBrowsed,
+        if let requested = pendingLibraryID {
+            pendingLibraryID = nil
+            if available.contains(where: { $0.id == requested }) {
+                selectedLibraryID = requested
+            } else {
+                libraryPreview = nil
+                if page == "library" { page = "home" }
+            }
+        } else if startupResolutionPending, applicationPreferences.startupPage == .lastBrowsed,
            let location = saved.browsingLocations.first(where: { $0.belongs(to: connection) }),
            let destination = BrowseDestination(rawValue: location.page), destination.isRestorable,
            destination.isAvailable(on: connection) {
@@ -568,6 +940,9 @@ final class ApplicationModel: ObservableObject {
         }
         do {
             try storage.save(candidate)
+            // All profile commits include the most recent tab selection.
+            locationSaveTask?.cancel()
+            locationSaveTask = nil
             if let previous = storageErrorMessage, preferencesError == previous { preferencesError = nil }
             if let previous = storageErrorMessage, let message = errorMessage {
                 let remaining = message.components(separatedBy: "\n").filter { $0 != previous }
@@ -576,6 +951,7 @@ final class ApplicationModel: ObservableObject {
             storageErrorMessage = nil
         }
         catch {
+            diagnostics.record(.storage, error: ApplicationPersistenceError.saveFailed)
             storageErrorMessage = ApplicationPersistenceError.saveFailed.localizedDescription
             errorMessage = storageErrorMessage
             throw ApplicationPersistenceError.saveFailed
@@ -583,7 +959,18 @@ final class ApplicationModel: ObservableObject {
     }
     private func displayError(_ message: String? = nil) {
         let parts = [storageErrorMessage, message].compactMap { $0 }
-        errorMessage = parts.isEmpty ? nil : Array(NSOrderedSet(array: parts)).compactMap { $0 as? String }.joined(separator: "\n")
+        let text = parts.isEmpty ? nil : Array(NSOrderedSet(array: parts)).compactMap { $0 as? String }.joined(separator: "\n")
+        if errorMessage != text { errorMessage = text }
+        else { automaticHomeError = false }
+    }
+
+    private func displayHomeError(_ message: String, transient: Bool, hasFallback: Bool) {
+        let silent = silentHomeRefresh && transient
+        // A loaded catalog cannot stand in for a missing Resume response,
+        // and an aggregate list reports its own errors independently.
+        guard !silent || (!hasFallback && serverFeedPage == nil) else { return }
+        displayError(message)
+        automaticHomeError = silent
     }
     func client(for connection: ServerConnection) throws -> MediaServerClient {
         guard !revokingConnections.contains(connection.id) else { throw CertificateRevocationError.inProgress }
@@ -669,9 +1056,16 @@ final class ApplicationModel: ObservableObject {
             try rollbackCredential(previousCredential, for: connection.id, after: error)
             throw error
         }
+        // Reauthentication can keep the same connection UUID and certificate.
+        if previousConnection == connection {
+            cancelPlaybackReadbacks(for: connection.id)
+            continuingCache?.remove(connectionID: connection.id)
+        }
+        invalidateContinuingSnapshot()
+        clearHomeContinuing()
+        clearBrowseSnapshots()
         saved = candidate; tokens[connection.id] = authenticated.token
-        if previousConnection?.certificatePin != connection.certificatePin ||
-            (previousConnection != nil && previousConnection?.baseURL != connection.baseURL) {
+        if previousConnection != nil || connection.certificatePin != nil {
             invalidatePosters(connection.id); posterRevision = UUID()
         }
         showLogin = false; reauthenticate = nil
@@ -688,27 +1082,40 @@ final class ApplicationModel: ObservableObject {
         invalidateWindowPalette()
         deniedCatalogScopes.removeAll()
         browseHistory = BrowseHistory()
+        browseLevel = .root
         invalidateServerBrowse()
         invalidatePlaybackIntent()
         userStateError = nil
         startupResolutionPending = false; resolvingBrowsingLocation = true
         page = "home"; clearLibraryFilters(); dismissDetail(); selectedLibraryID = ""
-        libraries = []; continuing = []
+        libraries = []
         resolvingBrowsingLocation = false
-        refresh()
+        refresh(automatic: true)
     }
     /// A catalog belongs to one connection, user and library. Invalidate synchronously before
     /// starting any asynchronous work so late replies cannot repopulate a different scope.
-    private func beginCatalogRequest(discoverLibraries: Bool = false, preservingHomeRecommendations: Bool = false) -> UUID {
+    private func beginCatalogRequest(discoverLibraries: Bool = false, preservingHomeRecommendations: Bool = false,
+                                     retainingLiveCatalog: Bool = false) -> UUID {
+        settledHomeRefresh?.cancel()
+        settledHomeRefresh = nil
+        pendingHomeCheck = nil
         browseTask?.cancel()
         let requestID = UUID(); generation = requestID
-        libraryDiscovery = discoverLibraries ? .fetching : .idle
-        resumeReadFailed = false
-        catalogComplete = false; catalogFailed = false; catalogLoading = true; continuingLoading = true
-        items = []; total = 0; loading = true
+        windowChanges.libraryDiscovery = discoverLibraries ? .fetching : .idle
+        if resumeReadFailed { resumeReadFailed = false }
+        if catalogFailed { catalogFailed = false }
+        catalogComplete = false; continuingLoading = true
+        windowChanges.catalogLoad = retainingLiveCatalog ? .rechecking(libraryID: selectedLibraryID) : .reading
+        syncLibraryPreview()
+        if !retainingLiveCatalog { clearCatalogRows() }
+        loading = true
         if !preservingHomeRecommendations { clearHomeRecommendations() }
         displayError()
         return requestID
+    }
+    private func clearCatalogRows() {
+        if !items.isEmpty { items = [] }
+        if total != 0 { total = 0 }
     }
     private func clearHomeRecommendations() {
         homeRecommendations = []; homeRecommendationScope = nil
@@ -719,7 +1126,8 @@ final class ApplicationModel: ObservableObject {
 
     func refreshFromToolbar() {
         guard let connection, browserNavigationAllowed, !userStateBusy else { return }
-        refresh(preservingHomeRecommendations: true)
+        manualArtworkRefresh &+= 1
+        refresh(preservingHomeRecommendations: true, automatic: false)
         let session = ToolbarRefreshSession(generation: generation, connection: connection, page: page,
                                            libraryID: selectedLibraryID, detailID: detail?.id)
         toolbarRefreshSession = session
@@ -740,20 +1148,32 @@ final class ApplicationModel: ObservableObject {
         }
     }
 
-    func refresh(preservingHomeRecommendations: Bool = false) {
+    func refresh(preservingHomeRecommendations: Bool = false, automatic: Bool? = nil) {
+        refresh(preservingHomeRecommendations: preservingHomeRecommendations, automatic: automatic,
+                retainingLiveCatalog: false)
+    }
+
+    private func refresh(preservingHomeRecommendations: Bool, automatic: Bool?, retainingLiveCatalog: Bool) {
+        guard !terminating else { return }
+        silentHomeRefresh = automatic ?? (isAwaitingInitialCatalogRequest && !serverBrowseComplete)
+        if !silentHomeRefresh { bypassContinuingSnapshot = true }
         invalidateServerBrowse()
-        let retainedScope = preservingHomeRecommendations && homeRecommendationScope == currentHomeRecommendationScope
+        let retainedScope = (preservingHomeRecommendations || silentHomeRefresh) && homeRecommendationScope == currentHomeRecommendationScope
             ? homeRecommendationScope : nil
-        let retainedIDs = retainedScope == nil ? [] : homeRecommendations.map(\.id)
-        let requestID = beginCatalogRequest(discoverLibraries: connection != nil, preservingHomeRecommendations: retainedScope != nil)
-        guard let connection else { startupResolutionPending = false; page = "home"; loading = false; catalogLoading = false; continuingLoading = false; return }
-        if serverFeedPage != nil { refreshServerBrowse() }
+        let requestID = beginCatalogRequest(discoverLibraries: connection != nil, preservingHomeRecommendations: retainedScope != nil,
+                                            retainingLiveCatalog: retainingLiveCatalog)
+        guard let connection else { startupResolutionPending = false; page = "home"; loading = false; windowChanges.catalogLoad = .idle; continuingLoading = false; return }
+        if serverFeedPage != nil { refreshServerBrowse(verifiedLibraryIDs: nil, reuseSnapshot: silentHomeRefresh) }
         if let detail { showDetail(detail) }
         browseTask = Task {
             var checkingViews = false
             do {
                 try Task.checkCancellation()
                 let api = try client(for: connection)
+                await restoreHomeAndContinuingIfNeeded(for: connection)
+                try Task.checkCancellation()
+                await restoreLibraryIfNeeded(connection, requestID: requestID)
+                try Task.checkCancellation()
                 try await reconcilePendingUserState(api: api, connection: connection)
                 try Task.checkCancellation()
                 checkingViews = true
@@ -763,38 +1183,69 @@ final class ApplicationModel: ObservableObject {
                 guard generation == requestID else { return }
                 let available = currentLibraryResponse(response, startingRevision: revision)
                 deniedCatalogScopes.remove(.views)
-                libraries = available
-                libraryDiscovery = .idle
+                // A tab return can retain the already verified selection while
+                // checking it. Never carry its rows to a replacement library.
+                if retainingLiveCatalog && !available.contains(where: { $0.id == selectedLibraryID }) {
+                    clearCatalogRows()
+                }
+                // Reconcile grants and retire provisional data on every reply,
+                // including an identical list. Only publish a changed picker.
+                if libraries == available {
+                    observeBrowserAccess(available.map(\.id))
+                } else {
+                    libraries = available
+                }
+                windowChanges.libraryDiscovery = .idle
                 resolveBrowsingLocation(available: available, connection: connection)
                 // A removed library may resolve to a different one after the Views
                 // response. Never carry the previous library's banner into it.
-                let canRetain = retainedScope != nil && retainedScope == currentHomeRecommendationScope
+                let canRetain = homeRecommendationScope != nil && homeRecommendationScope == currentHomeRecommendationScope
                 if !canRetain { clearHomeRecommendations() }
                 async let resumeError = loadContinuing(api: api, requestID: requestID)
                 if let library = selectedLibrary {
                     await loadCatalog(api: api, libraryID: library.id, requestID: requestID,
-                                      retainingRecommendationIDs: canRetain ? retainedIDs : [])
+                                      retainingRecommendationIDs: canRetain ? homeRecommendations.map(\.id) : [],
+                                      retainingLiveCatalog: retainingLiveCatalog)
                 } else {
-                    catalogComplete = true; catalogLoading = false; loading = false
+                    catalogComplete = true; windowChanges.catalogLoad = .idle; loading = false
                 }
                 try Task.checkCancellation()
                 guard generation == requestID else { return }
                 let message = await resumeError
                 guard generation == requestID else { return }
-                if let message, !catalogFailed { displayError(message) }
+                if let message, !catalogFailed, !(silentHomeRefresh && usesLibraryGrid) {
+                    displayHomeError(message.text, transient: message.transient, hasFallback: hasCachedHomeContinuing)
+                } else if message == nil {
+                    await prepareFavoritesPreview(for: connection, requestID: requestID)
+                }
             } catch is CancellationError { }
             catch {
                 if generation == requestID {
-                    libraryDiscovery = .idle
+                    diagnostics.record(.refresh, error: error)
+                    windowChanges.libraryDiscovery = .idle
+                    if retainingLiveCatalog { clearCatalogRows() }
                     resumeReadFailed = true
                     discardDeniedBrowseHistory(error, catalog: checkingViews ? .views : nil)
-                    if startupResolutionPending { startupResolutionPending = false; page = "home" }
-                    displayError(error.localizedDescription); catalogFailed = true; catalogLoading = false; continuingLoading = false; loading = false
+                    let transient = ServerBrowseFeed.canRetainSnapshot(after: error)
+                    if transient { bypassContinuingSnapshot = false }
+                    if startupResolutionPending {
+                        startupResolutionPending = false
+                        if !showsLibraryPreview && (serverFeedPage == nil || (!serverBrowseComplete && !serverBrowseLoading)) {
+                            resolvingBrowsingLocation = true
+                            pendingLibraryID = nil
+                            page = "home"
+                            resolvingBrowsingLocation = false
+                        }
+                    }
+                    displayHomeError(error.localizedDescription, transient: transient,
+                                     hasFallback: usesLibraryGrid ? showsLibraryPreview : hasCachedHomeContinuing || homeSnapshot != nil)
+                    catalogFailed = true; windowChanges.catalogLoad = .idle; continuingLoading = false; loading = false
                 }
             }
         }
     }
-    private func loadContinuing(api: MediaServerClient, requestID: UUID) async -> String? {
+    private func loadContinuing(api: MediaServerClient, requestID: UUID) async -> (text: String, transient: Bool)? {
+        let scanRevision = continuingRevision
         defer {
             // An older cancelled response must not mark the next source's home
             // geometry ready while its own resume request is still in flight.
@@ -803,11 +1254,13 @@ final class ApplicationModel: ObservableObject {
         do {
             try Task.checkCancellation()
             guard generation == requestID else { return nil }
+            guard let connection, !connection.usesCatalogResume else { return nil }
             while generation == requestID, deniedResumeGeneration != requestID {
                 let revision = homeAccessRevision
+                let scope = libraries.map(\.id)
                 var recent: [MediaItem] = []
                 var owners: [String: Set<String>] = [:]
-                let authorized = (connection?.libraryIDs ?? []).filter {
+                let authorized = connection.libraryIDs.filter {
                     accessibleHistoryLibraries.contains($0) && !deniedCatalogScopes.contains(.library($0))
                 }
                 do {
@@ -816,7 +1269,8 @@ final class ApplicationModel: ObservableObject {
                         guard generation == requestID, revision == homeAccessRevision else { break }
                         let rows = try await api.resumeItems(libraryIDs: [library])
                         try Task.checkCancellation()
-                        guard generation == requestID, deniedResumeGeneration != requestID else { return nil }
+                        guard generation == requestID, deniedResumeGeneration != requestID,
+                              scanRevision == continuingRevision else { return nil }
                         for item in rows {
                             if owners[item.id] == nil { recent.append(item) }
                             owners[item.id, default: []].insert(library)
@@ -826,66 +1280,110 @@ final class ApplicationModel: ObservableObject {
                     if revision != homeAccessRevision { continue }
                     throw error
                 }
-                guard generation == requestID else { return nil }
+                guard generation == requestID, deniedResumeGeneration != requestID,
+                      scanRevision == continuingRevision else { return nil }
                 // An aggregate page may have discovered a narrower role while
                 // Resume was in flight. Retry with the current libraries only.
-                guard revision == homeAccessRevision else { continue }
+                guard revision == homeAccessRevision, scope == libraries.map(\.id) else { continue }
                 continuingLibrariesByItem = owners
-                continuing = recent
-                resumeReadFailed = false
+                publishHomeContinuing(recent, connection: connection)
+                if resumeReadFailed { resumeReadFailed = false }
                 return nil
             }
         } catch is CancellationError { }
         catch {
             guard generation == requestID, deniedResumeGeneration != requestID else { return nil }
+            diagnostics.record(.refresh, error: error)
             resumeReadFailed = true
             // A transport failure leaves the last confirmed rows usable. An
             // explicit access denial must also retire their authorization.
-            let serverError = error as? MediaServerError
-            if serverError == .httpStatus(401) || serverError == .httpStatus(403) || serverError == .invalidScope {
-                continuingLibrariesByItem = [:]
-                continuing = []
-                if serverFeedPage == "continuing" {
-                    discardDeniedBrowseHistory(error, catalog: .resume)
-                }
-            }
-            return "继续观看暂时无法加载，媒体库仍可浏览。\n" + error.localizedDescription
+            let transient = ServerBrowseFeed.canRetainSnapshot(after: error)
+            if transient { bypassContinuingSnapshot = false }
+            discardDeniedBrowseHistory(error, catalog: .resume)
+            return ("继续观看暂时无法加载，媒体库仍可浏览。\n" + error.localizedDescription, transient)
         }
         return nil
     }
     private func loadCatalog(api: MediaServerClient, libraryID: String, requestID: UUID,
-                             retainingRecommendationIDs: [String] = []) async {
+                             retainingRecommendationIDs: [String] = [], retainingLiveCatalog: Bool = false) async {
         do {
             try Task.checkCancellation()
+            let revision = browseRevision
+            let refreshingGrid = showsLibraryPreview
+            let revalidating = retainingLiveCatalog || refreshingGrid || (homeSnapshot != nil && silentHomeRefresh)
             let result = try await api.libraryCatalog(libraryID: libraryID) { [weak self] snapshot in
-                await self?.acceptCatalog(snapshot, libraryID: libraryID, requestID: requestID)
+                guard !revalidating else { return }
+                await self?.acceptCatalog(snapshot, libraryID: libraryID, requestID: requestID, revision: revision)
             }
             try Task.checkCancellation()
             guard generation == requestID, selectedLibraryID == libraryID else { return }
+            // Keep the patched preview when a scan began before a player or
+            // state change. This also covers catalogs still on their first page.
+            if revision != browseRevision {
+                catalogFailed = true
+                windowChanges.catalogLoad = .idle
+                loading = false
+                return
+            }
             deniedCatalogScopes.remove(.library(libraryID))
-            acceptCatalog(result, libraryID: libraryID, requestID: requestID)
+            acceptCatalog(result, libraryID: libraryID, requestID: requestID, revision: revision)
+            if libraryPreview != nil { libraryPreview = nil }
+            if let connection, connection.usesCatalogResume, deniedResumeGeneration != requestID {
+                publishHomeContinuing(Self.catalogHomeRows(result.items), connection: connection)
+            }
             // The final snapshot is also delivered through onProgress. Choose once
             // here so a completed load cannot reshuffle the visible banner twice.
-            homeRecommendations = HomeRecommendationSelection.select(from: result.items, retainingIDs: retainingRecommendationIDs)
+            let recommendations = HomeRecommendationSelection.select(from: result.items, retainingIDs: retainingRecommendationIDs)
+            if homeRecommendations != recommendations { homeRecommendations = recommendations }
             homeRecommendationScope = currentHomeRecommendationScope
+            if revision == browseRevision, result.isComplete, canCacheContinuing, let connection, hasSearchableLibrary {
+                let entry = ContinuingCache.LibraryEntry(libraries: libraries, libraryID: libraryID, items: result.items)
+                if !recentLibraries.contains(where: { $0.libraryID == libraryID && $0.libraries == libraries && $0.items == result.items }) {
+                    rememberLibrary(entry)
+                    continuingCache?.saveLibrary(entry, for: connection)
+                }
+                let recent = Array(browseItems(for: .libraryRecent).prefix(12))
+                let snapshot = ContinuingCache.BrowseEntry(libraryIDs: libraries.map(\.id),
+                    items: recent.isEmpty ? Array(result.items.prefix(12)) : recent,
+                    homeLibraryID: libraryID, homeLibraries: libraries,
+                    recommendations: homeRecommendations, homeFallback: recent.isEmpty)
+                if homeSnapshot != snapshot { homeSnapshot = snapshot }
+                continuingCache?.saveBrowse(snapshot, scope: .home, for: connection)
+            }
         } catch is CancellationError { return }
         catch {
             guard generation == requestID, selectedLibraryID == libraryID else { return }
+            if retainingLiveCatalog { clearCatalogRows() }
+            diagnostics.record(.refresh, error: error)
             discardDeniedBrowseHistory(error, catalog: .library(libraryID))
             catalogFailed = true; catalogComplete = false
-            displayError("完整媒体库读取未完成，当前搜索和筛选结果可能有遗漏。请重试。\n" + error.localizedDescription)
+            let transient = ServerBrowseFeed.canRetainSnapshot(after: error)
+            if transient {
+                bypassContinuingSnapshot = false
+            } else if let connection {
+                recentLibraries.removeAll { $0.libraryID == libraryID }
+                if libraryPreview?.libraryID == libraryID { libraryPreview = nil }
+                continuingCache?.removeLibrary(libraryID, connectionID: connection.id)
+            }
+            let fallback = usesLibraryGrid ? showsLibraryPreview : homeSnapshot != nil
+            let message = showsLibraryPreview ? "片库更新失败，显示上次的内容。" : "完整媒体库读取未完成，当前搜索和筛选结果可能有遗漏。请重试。"
+            displayHomeError(message + "\n" + error.localizedDescription, transient: transient, hasFallback: fallback)
         }
         guard generation == requestID else { return }
-        catalogLoading = false; loading = false
+        windowChanges.catalogLoad = .idle; loading = false
     }
-    private func acceptCatalog(_ snapshot: LibraryCatalogSnapshot, libraryID: String, requestID: UUID) {
-        guard generation == requestID, selectedLibraryID == libraryID else { return }
-        items = snapshot.items; total = snapshot.total; catalogComplete = snapshot.isComplete
+    private func acceptCatalog(_ snapshot: LibraryCatalogSnapshot, libraryID: String, requestID: UUID, revision: Int) {
+        guard generation == requestID, selectedLibraryID == libraryID, revision == browseRevision else { return }
+        // Completion can repeat the last progress page. Keep the prepared
+        // facets and sorted grid when only the completion state changes.
+        if items != snapshot.items { items = snapshot.items }
+        if total != snapshot.total { total = snapshot.total }
+        if catalogComplete != snapshot.isComplete { catalogComplete = snapshot.isComplete }
     }
     func searchChanged() { /* Search is local and always includes every fetched page. */ }
 
     var hasSearchableLibrary: Bool {
-        canBrowseCurrentMedia && !selectedLibraryID.isEmpty && selectedLibrary != nil
+        pendingLibraryID == nil && canBrowseCurrentMedia && !selectedLibraryID.isEmpty && selectedLibrary != nil
             && connection?.libraryIDs.contains(selectedLibraryID) == true
     }
 
@@ -897,15 +1395,35 @@ final class ApplicationModel: ObservableObject {
         return ids.isSubset(of: accessibleHistoryLibraries) && ids.isSubset(of: connection.libraryIDs)
     }
 
+    // A provisional snapshot is only a presentation of its own route. In
+    // particular it does not widen search or grant access to a library.
+    private func canDisplayServerFeed(_ destination: BrowseDestination) -> Bool {
+        hasSearchableServerFeed || (page == destination.rawValue && loadedServerPage == page && serverBrowseComplete)
+    }
+
     func openLibraryRecent() {
         guard hasSearchableLibrary else { return }
-        navigate(to: BrowseDestination.libraryRecent.rawValue)
+        navigate(to: BrowseDestination.libraryRecent.rawValue, level: .shelf)
+    }
+
+    func typeSort(for destination: BrowseDestination) -> LibrarySortOrder {
+        browseHistory.typeSorts[destination] ?? .nameAscending
+    }
+
+    func setTypeSort(_ order: LibrarySortOrder, for destination: BrowseDestination) {
+        guard destination.supportsTypeSort, connection != nil, typeSort(for: destination) != order else { return }
+        browseHistory.typeSorts[destination] = order
     }
 
     /// A list search uses the same ordering and membership as its source,
     /// including episodes only fetched by the favorites and resume endpoints.
+    var favoriteGroups: [SearchPresentation.Group] {
+        guard loadedServerPage == "favorites", canDisplayServerFeed(.favorites) else { return [] }
+        return activeCatalog?.favoriteGroups ?? []
+    }
+
     func browseItems(for destination: BrowseDestination) -> [MediaItem] {
-        if destination.isServerBrowse && !hasSearchableServerFeed { return [] }
+        if destination.isServerBrowse && !canDisplayServerFeed(destination) { return [] }
         switch destination {
         case .libraryRecent:
             guard hasSearchableLibrary else { return [] }
@@ -913,18 +1431,15 @@ final class ApplicationModel: ObservableObject {
             let recent = ServerBrowseFeed.recent(items)
             libraryRecentCache = recent
             return recent
-        case .favorites: return serverBrowseCatalogItems
+        case .favorites:
+            if let category = browseLevel.category {
+                return favoriteGroups.first { $0.category == category }?.items ?? []
+            }
+            return serverBrowseCatalogItems
         case .continuing: return serverContinuingItems
         case .recent: return serverRecentItems
         case .movies, .series, .other:
-            if let serverTypeCache, serverTypeCache.type == destination { return serverTypeCache.items }
-            let sorted = LibraryQuery().apply(to: serverBrowseCatalogItems.filter { item in
-                if destination == .movies { return item.type == "Movie" }
-                if destination == .series { return item.type == "Series" }
-                return item.type != "Movie" && item.type != "Series" && item.isPlayable
-            })
-            serverTypeCache = (destination, sorted)
-            return sorted
+            return activeCatalog?.rows(destination, order: typeSort(for: destination)) ?? []
         default: return []
         }
     }
@@ -933,31 +1448,102 @@ final class ApplicationModel: ObservableObject {
     var searchFeedID: UUID? { searchUsesServerFeed ? serverBrowseGeneration : nil }
     var searchDirectory: [MediaItem] {
         if page == "searchServer" { return hasSearchableServerFeed ? serverBrowseCatalogItems : [] }
-        return page == "searchLibrary" && hasSearchableLibrary ? items : []
+        guard page == "searchLibrary", hasSearchableLibrary else { return [] }
+        return searchUsesLibraryPreview ? libraryPreview?.items ?? [] : items
     }
 
-    func searchResults(offset: Int = 0) -> [MediaItem] {
-        guard page == "searchList" else {
-            return SearchPresentation.results(searchDirectory, query: searchTerm, offset: offset)
+    // Revisions follow the rows, not just the catalog request. A response
+    // can add another page or revise a favorite without changing the feed ID.
+    private var searchRevision: UInt = 0
+    private var cachedSearch: (id: SearchPresentation.Request.ID, batch: SearchPresentation.Batch)?
+
+    private func searchRowsChanged(from previous: [MediaItem], to current: [MediaItem]) {
+        // The final page arrives twice, via progress and completion. A change
+        // to season origins alone doesn't affect individual search rows either.
+        guard previous != current else { return }
+        invalidateSearch(keepingMatches: SearchPresentation.isExtension(of: previous, in: current))
+    }
+
+    private func invalidateSearch(resetRecommendations: Bool = false, keepingMatches: @autoclosure () -> Bool = false) {
+        searchRevision &+= 1
+        if cachedSearch != nil, !keepingMatches() { cachedSearch = nil }
+        if resetRecommendations, searchRecommendationOffset != 0 || BrowseDestination(rawValue: page)?.isSearch == true {
+            searchPosition = .init()
         }
-        guard let source = searchSource else { return [] }
-        if source == .library {
-            guard hasSearchableLibrary else { return [] }
-            if searchTerm == query { return displayedItems }
-            var criteria = currentLibraryQuery
-            criteria.text = searchTerm
-            if let librarySearchCache, librarySearchCache.criteria == criteria { return librarySearchCache.results }
-            let results = criteria.apply(to: items)
-            librarySearchCache = (criteria, results)
-            return results
+    }
+
+    func advanceSearchRecommendations() {
+        guard browserNavigationAllowed, detail == nil,
+              searchTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let count = searchDirectory.count
+        guard count > 1 else { return }
+        let stride = min(SearchPresentation.recommendationCount, count - 1)
+        searchPosition = .init(recommendationOffset: (searchRecommendationOffset + stride) % count)
+    }
+
+    private func searchRequest(offset: Int? = nil) -> SearchPresentation.Request? {
+        let term = searchTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope: SearchPresentation.Request.Scope
+        let rows: [MediaItem]
+        if page == "searchList" {
+            guard let source = searchSource,
+                  source.isLibraryList ? hasSearchableLibrary : hasSearchableServerFeed else { return nil }
+            if source == .library {
+                var criteria = currentLibraryQuery
+                let useGrid = searchTerm == criteria.text
+                criteria.text = searchTerm
+                scope = .library(criteria: criteria, useGrid: useGrid)
+                if useGrid { rows = libraryGridItems }
+                else { rows = searchUsesLibraryPreview ? libraryPreview?.items ?? [] : items }
+            } else {
+                scope = .list(source, query: term, order: source.supportsTypeSort ? typeSort(for: source) : nil)
+                rows = browseItems(for: source)
+            }
+        } else {
+            guard (page == "searchLibrary" && hasSearchableLibrary) ||
+                  (page == "searchServer" && hasSearchableServerFeed) else { return nil }
+            scope = .directory(query: term, offset: offset ?? searchRecommendationOffset)
+            rows = searchDirectory
         }
-        let list = browseItems(for: source)
-        if searchTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return list }
-        return SearchPresentation.results(list, query: searchTerm, offset: 0)
+        return .init(id: .init(revision: searchRevision, scope: scope), rows: rows)
+    }
+
+    // SwiftUI requests a cheap placeholder for expensive scans, then drives
+    // preparation with .task(id:). Never publish during body evaluation.
+    func searchPresentation() -> SearchPresentation.Batch {
+        guard let request = searchRequest() else { return .init() }
+        if let cachedSearch, cachedSearch.id == request.id { return cachedSearch.batch }
+        if request.needsPreparation {
+            let preview = cachedSearch?.id.scope == request.id.scope ? cachedSearch?.batch : nil
+            return .init(pendingID: request.id, showing: preview)
+        }
+        return evaluateSearch(request)
+    }
+
+    func prepareSearch(_ id: SearchPresentation.Request.ID?) async {
+        guard let id, !Task.isCancelled, let request = searchRequest(), request.id == id,
+              request.needsPreparation, cachedSearch?.id != id,
+              let batch = await request.prepare(), !Task.isCancelled,
+              searchRequest()?.id == id, cachedSearch?.id != id else { return }
+        objectWillChange.send()
+        cachedSearch = (id, batch)
+    }
+
+    private func evaluateSearch(_ request: SearchPresentation.Request) -> SearchPresentation.Batch {
+        if let cachedSearch, cachedSearch.id == request.id { return cachedSearch.batch }
+        let batch = request.evaluate(checkCancellation: {})
+        cachedSearch = (request.id, batch)
+        return batch
+    }
+
+    func searchResults(offset: Int? = nil) -> [MediaItem] {
+        guard let request = searchRequest(offset: offset) else { return [] }
+        return evaluateSearch(request).items
     }
 
     func editSearchDraft(_ value: String) {
         if value.isEmpty {
+            if !searchDraft.isEmpty, searchTerm.isEmpty { searchPosition = .init() }
             searchTerm = ""
         } else {
             searchDraft = value
@@ -968,38 +1554,493 @@ final class ApplicationModel: ObservableObject {
     func submitSearchDraft() -> Bool {
         let term = searchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return false }
+        if BrowseDestination(rawValue: page)?.isSearch == true, connection != nil {
+            browseHistory.rememberSearch(term)
+        }
+        if searchTerm == term { searchPosition = .init() }
         searchTerm = term
         return true
     }
+
+    var recentSearches: [String] { browseHistory.recentSearches }
+
+    func forgetSearch(_ term: String? = nil) { browseHistory.forgetSearch(term) }
+
+    func repeatSearch(_ term: String) {
+        guard detail == nil, BrowseDestination(rawValue: page)?.isSearch == true,
+              recentSearches.contains(term) else { return }
+        editSearchDraft(term)
+        submitSearchDraft()
+    }
+
+    private func clearHomeContinuing() {
+        homeContinuingScope = nil
+        continuingLibrariesByItem = [:]
+        if !continuing.isEmpty { continuing = [] }
+    }
+
+    private func publishHomeContinuing(_ rows: [MediaItem], connection: ServerConnection) {
+        let ids = libraries.map(\.id)
+        let homeID = connection.usesCatalogResume ? selectedLibraryID : nil
+        if rows != continuing { continuing = rows }
+        if ids.isEmpty {
+            if homeContinuingScope != nil { homeContinuingScope = nil }
+        } else if homeContinuingScope?.libraryIDs != ids || homeContinuingScope?.homeLibraryID != homeID {
+            homeContinuingScope = (ids, homeID)
+        }
+        guard !ids.isEmpty, canCacheContinuing, self.connection == connection,
+              !ids.contains(where: { deniedCatalogScopes.contains(.library($0)) }) else { return }
+        continuingCache?.save(.init(libraryIDs: ids, homeLibraryID: homeID, items: rows), scope: .home, for: connection)
+    }
+
+    // Both network routes first verify local credentials, then join one disk read.
+    // Neither route can publish an older disk response after live results.
+    private func restoreHomeAndContinuingIfNeeded(for connection: ServerConnection) async {
+        if let continuingRestore { await continuingRestore.value; return }
+        guard restorePending, latestLibraryResponse == nil, let continuingCache, self.connection == connection else { return }
+        restorePending = false
+        // Reads are provisional even when a mutation still needs read-only
+        // reconciliation. They never enable playback or grant library access.
+        let revision = browseRevision
+        let task = Task {
+            @MainActor func selected(_ ids: [String]) -> String? {
+                let last = applicationPreferences.startupPage == .lastBrowsed && startupResolutionPending
+                    ? saved.browsingLocations.first(where: {
+                        guard $0.belongs(to: connection), let destination = BrowseDestination(rawValue: $0.page) else { return false }
+                        return destination.isRestorable && destination.isAvailable(on: connection)
+                    })?.libraryID : nil
+                return last.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
+            }
+            let banner = await continuingCache.loadBrowse(.home, for: connection)
+            guard !Task.isCancelled, self.connection == connection else { return }
+            if let banner {
+                provisionalLibraryIDs.formUnion(banner.libraryIDs)
+                if canPresentSnapshots { provisionalLibraries = banner.homeLibraries }
+                if revision == browseRevision, canPresentSnapshots, banner.homeLibraryID == selected(banner.libraryIDs) {
+                    homeSnapshot = banner
+                    homeRecommendations = banner.recommendations
+                    homeRecommendationScope = currentHomeRecommendationScope
+                }
+            }
+            let home = await continuingCache.load(.home, for: connection)
+            guard !Task.isCancelled, self.connection == connection else { return }
+            if let home {
+                provisionalLibraryIDs.formUnion(home.libraryIDs)
+                if revision == browseRevision, canPresentSnapshots, !connection.usesCatalogResume || home.homeLibraryID == selected(home.libraryIDs) {
+                    homeContinuingScope = (home.libraryIDs, home.homeLibraryID)
+                    continuing = home.items
+                }
+            }
+            guard let all = await continuingCache.load(.all, for: connection),
+                  !Task.isCancelled, self.connection == connection else { return }
+            provisionalLibraryIDs.formUnion(all.libraryIDs)
+            guard revision == browseRevision, canPresentSnapshots else { return }
+            continuingSnapshot = .init(connection: connection, libraryIDs: all.libraryIDs, items: all.items)
+            if loadedServerPage == "continuing" { showContinuingSnapshot(for: connection) }
+        }
+        continuingRestore = task
+        await task.value
+        if !task.isCancelled { continuingRestore = nil }
+    }
+
+    private func showContinuingSnapshot(for connection: ServerConnection) {
+        guard !bypassContinuingSnapshot, canPresentSnapshots, let snapshot = continuingSnapshot else { return }
+        let ids = latestLibraryResponse == nil ? snapshot.libraryIDs : libraries.map(\.id)
+        guard let rows = snapshot.rows(for: connection, libraryIDs: ids) else { return }
+        serverBrowseLibraryIDs = ids
+        serverContinuingItems = rows
+        serverBrowseComplete = true
+    }
+
+    // Keep the last few complete grids for synchronous sidebar switches. A
+    // larger or older collection can always be loaded from its own disk file.
+    private func rememberLibrary(_ entry: ContinuingCache.LibraryEntry) {
+        recentLibraries.removeAll { $0.libraryID == entry.libraryID }
+        recentLibraries.insert(entry, at: 0)
+        while recentLibraries.count > 1 &&
+            (recentLibraries.count > 4 || recentLibraries.reduce(0, { $0 + $1.items.count }) > 10_000) {
+            recentLibraries.removeLast()
+        }
+    }
+
+    // Switching search scope or stepping back can return to an existing
+    // catalog request without starting a new one. Reattach that grid too.
+    private func syncLibraryPreview() {
+        guard usesLibraryGrid, !catalogComplete, canPresentSnapshots else {
+            if libraryPreview != nil { libraryPreview = nil }
+            return
+        }
+        if !showsLibraryPreview {
+            let preview = recentLibraries.first { $0.libraryID == libraryDisplayID }
+            if preview != nil || libraryPreview != nil { libraryPreview = preview }
+        }
+    }
+
+    private func restoreLibraryIfNeeded(_ connection: ServerConnection, requestID: UUID) async {
+        let id = libraryDisplayID
+        guard usesLibraryGrid, !id.isEmpty, !showsLibraryPreview, canPresentSnapshots,
+              generation == requestID, let continuingCache else { return }
+        let revision = browseRevision
+        guard let entry = await continuingCache.loadLibrary(id, for: connection),
+              !Task.isCancelled, generation == requestID, self.connection == connection,
+              usesLibraryGrid, id == libraryDisplayID, revision == browseRevision, canPresentSnapshots else { return }
+        if latestLibraryResponse == nil {
+            guard provisionalLibraries.isEmpty || provisionalLibraries.map(\.id) == entry.libraryIDs else { return }
+            provisionalLibraryIDs.formUnion(entry.libraryIDs)
+            if provisionalLibraries.isEmpty { provisionalLibraries = entry.libraries }
+        } else if entry.libraryIDs != libraries.map(\.id) { return }
+        rememberLibrary(entry)
+        libraryPreview = entry
+    }
+
+    private func retireEarlierScans(for affected: ServerConnection) {
+        guard connection?.serverID == affected.serverID, connection?.userID == affected.userID else { return }
+        continuingRevision &+= 1
+        browseRevision &+= 1
+        preparedFavorites = nil
+        bypassContinuingSnapshot = false
+    }
+
+    /// The detail read has already confirmed the changed fields. A warm
+    /// unfiltered catalog needs a permission check, not another pagination
+    /// pass through every movie on the server.
+    private func revalidateAfterMediaChange(_ kind: MediaCacheChange.Kind) {
+        guard let connection, canPresentSnapshots else { return }
+        guard catalogComplete, hasSearchableLibrary else {
+            // A cold selection interrupted by the old player still needs its
+            // first complete catalog. Keep any existing preview visible.
+            refresh(preservingHomeRecommendations: true, automatic: true)
+            return
+        }
+        if let detail, detailLoading { showDetail(detail) }
+        else if let detail, detail.type == "Series", kind != .favorite {
+            loadSeries(detail.id, connection: connection)
+        }
+        if let feed = serverFeedPage {
+            let membershipChanged = (kind == .favorite && feed == "favorites")
+                || (kind != .favorite && feed == "continuing")
+            if !serverBrowseComplete || (membershipChanged && player == nil) {
+                // This route already verifies Views. There is no second Home
+                // scan and no reason to fetch the other filtered lists.
+                refreshServerBrowse(verifiedLibraryIDs: nil, reuseSnapshot: true)
+                return
+            }
+            if serverBrowseLoading {
+                serverBrowseTask?.cancel()
+                serverBrowseTask = nil
+                serverBrowseLoading = false
+                serverBrowseGeneration = UUID()
+            }
+        }
+        browseTask?.cancel()
+        let requestID = UUID()
+        generation = requestID
+        continuingLoading = true
+        browseTask = Task {
+            defer { if generation == requestID { continuingLoading = false } }
+            do {
+                let api = try client(for: connection)
+                let revision = libraryResponseRevision
+                let response = try await api.libraries().filter { connection.libraryIDs.contains($0.id) }
+                try Task.checkCancellation()
+                guard generation == requestID, self.connection == connection else { return }
+                let available = currentLibraryResponse(response, startingRevision: revision, aggregate: true)
+                reconcileAggregateAccess(available, libraryIDs: available.map(\.id), connection: connection)
+                guard generation == requestID, page == "home", kind != .favorite,
+                      !connection.usesCatalogResume, canCacheContinuing else { return }
+                _ = await loadContinuing(api: api, requestID: requestID)
+            } catch {
+                guard !Task.isCancelled, generation == requestID, self.connection == connection else { return }
+                discardDeniedBrowseHistory(error, catalog: .views)
+            }
+        }
+    }
+
+    // A positive membership change needs evidence from this connection.
+    // An item's detail alone does not identify the library the user selected.
+    private func scopedChange(_ change: MediaCacheChange, source: ServerConnection) -> MediaCacheChange {
+        guard source == connection, !libraries.isEmpty, canBrowseCurrentMedia, change.kind != .played,
+              !source.compatibilityMode || ["Movie", "Series"].contains(change.item.type) else { return change }
+        func from(_ row: MediaItem, libraries: Set<String>) -> MediaCacheChange {
+            .init(item: change.updated(row) ?? row, kind: change.kind, libraryIDs: libraries,
+                  newerPlaybackIDs: change.newerPlaybackIDs)
+        }
+        if hasSearchableLibrary, let row = items.first(where: change.matches) {
+            return from(row, libraries: [selectedLibraryID])
+        }
+        let ids = libraries.map(\.id)
+        for entry in recentLibraries where entry.libraryIDs == ids {
+            if let row = entry.items.first(where: change.matches) {
+                return from(row, libraries: [entry.libraryID])
+            }
+        }
+        // A merged result proves membership in the union only. Never assume
+        // the currently selected library is its owner.
+        for scope in [ContinuingCache.BrowseScope.catalog, .favorites] {
+            if let entry = aggregateSnapshots[scope]?.entry, entry.libraryIDs == ids,
+               let row = entry.items.first(where: change.matches) {
+                return from(row, libraries: Set(ids))
+            }
+        }
+        if let row = continuing.first(where: change.matches), homeContinuingScope?.libraryIDs == ids {
+            return from(row, libraries: continuingLibrariesByItem[row.id] ?? Set(ids))
+        }
+        if let row = continuingSnapshot?.rows(for: source, libraryIDs: ids)?.first(where: change.matches) {
+            return from(row, libraries: Set(ids))
+        }
+        if change.item.type == "Episode", let series = change.item.seriesID, !source.usesCatalogResume,
+           hasSearchableLibrary, items.contains(where: { $0.type == "Series" && $0.id == series }) {
+            return from(change.item, libraries: [selectedLibraryID])
+        }
+        return change
+    }
+
+    private func publishMediaChange(_ change: MediaCacheChange, source: ServerConnection) {
+        let scoped = scopedChange(change, source: source)
+        for account in saved.connections where account.serverID == source.serverID && account.userID == source.userID
+            && !revokingConnections.contains(account.id) {
+            // An alias shares user state, but may have a narrower library selection.
+            continuingCache?.apply(account == source ? scoped : change, for: account)
+        }
+        guard let connection, connection.serverID == source.serverID, connection.userID == source.userID,
+              canPresentSnapshots else { return }
+        retireEarlierScans(for: source)
+        let update = connection == source ? scoped : change
+        if let rows = update.applying(to: items) { items = rows }
+        if let rows = update.applying(to: homeRecommendations) { homeRecommendations = rows }
+        if let homeSnapshot, let entry = update.applying(to: homeSnapshot, scope: .home) {
+            self.homeSnapshot = entry
+        }
+        for index in recentLibraries.indices {
+            let previous = recentLibraries[index]
+            if let entry = update.applying(to: previous) {
+                recentLibraries[index] = entry
+                if libraryPreview?.libraryID == entry.libraryID { libraryPreview = entry }
+            }
+        }
+        for scope in [ContinuingCache.BrowseScope.catalog, .favorites] {
+            guard let catalog = aggregateSnapshots[scope],
+                  let entry = update.applying(to: catalog.entry, scope: scope) else { continue }
+            let replacement = ServerBrowseFeed.Catalog(entry)
+            aggregateSnapshots[scope] = replacement
+            if activeCatalog === catalog { activeCatalog = replacement }
+        }
+        if let activeCatalog, let page = loadedServerPage, let scope = ServerBrowseFeed.browseScope(for: page),
+           activeCatalog !== aggregateSnapshots[scope],
+           let entry = update.applying(to: activeCatalog.entry, scope: scope) {
+            self.activeCatalog = ServerBrowseFeed.Catalog(entry)
+        }
+        if let home = homeContinuingScope,
+           let entry = update.applying(to: .init(libraryIDs: home.libraryIDs, homeLibraryID: home.homeLibraryID,
+                                                 items: continuing), scope: .home) {
+            continuing = entry.items
+            let retained = Set(continuing.map(\.id))
+            continuingLibrariesByItem = continuingLibrariesByItem.filter { retained.contains($0.key) }
+        }
+        if let snapshot = continuingSnapshot,
+           let entry = update.applying(to: .init(libraryIDs: snapshot.libraryIDs, homeLibraryID: nil,
+                                                 items: snapshot.items), scope: .all) {
+            continuingSnapshot = .init(connection: snapshot.connection, libraryIDs: entry.libraryIDs, items: entry.items)
+        }
+        if loadedServerPage == "continuing",
+           let entry = update.applying(to: .init(libraryIDs: serverBrowseLibraryIDs, homeLibraryID: nil,
+                                                 items: serverContinuingItems), scope: .all) {
+            serverContinuingItems = entry.items
+        }
+        if let detail, let row = update.updated(detail) { self.detail = row }
+        if let rows = update.applying(to: episodes) { episodes = rows }
+    }
+
+    private func cancelPlaybackReadbacks(for connectionID: UUID) {
+        for (key, job) in playbackReadbacks where job.connectionID == connectionID {
+            job.task.cancel()
+            playbackReadbacks[key] = nil
+        }
+    }
+
+    private func readPlaybackState(_ item: MediaItem, key: MediaIdentity, source: ServerConnection) {
+        guard !terminating, saved.connections.contains(source), !revokingConnections.contains(source.id) else { return }
+        playbackReadbacks.removeValue(forKey: key)?.task.cancel()
+        for earlier in playbackReadbacks.keys where earlier.serverID == key.serverID && earlier.userID == key.userID {
+            playbackReadbacks[earlier]?.newerIDs.insert(key.itemID)
+        }
+        let job = Task { [weak self] in
+            guard let self else { return }
+            var denied = false
+            defer {
+                if !Task.isCancelled {
+                    playbackReadbacks[key] = nil
+                    if !denied, !terminating, player == nil, connection?.serverID == key.serverID, connection?.userID == key.userID,
+                       !userStateBusy, !userStateNeedsRefresh,
+                       !playbackReadbacks.keys.contains(where: { $0.serverID == key.serverID && $0.userID == key.userID }) {
+                        revalidateAfterMediaChange(.progress)
+                    }
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                var full = try await client(for: source).item(id: item.id)
+                try Task.checkCancellation()
+                guard !terminating, saved.connections.contains(source), !revokingConnections.contains(source.id),
+                      Self.matchesItemIdentity(item, response: full, sequence: nil),
+                      full.userData.playedKnown, full.userData.playbackPositionKnown,
+                      full.userData.playbackPositionTicks >= 0 else { return }
+                full = Self.preservingEpisodeIdentity(in: full, from: item)
+                publishMediaChange(.init(item: full, kind: .progress, newerPlaybackIDs: playbackReadbacks[key]?.newerIDs ?? []),
+                                   source: source)
+            } catch {
+                // A failed read never promotes a local time or guesses completion.
+                guard !Task.isCancelled, !terminating, saved.connections.contains(source) else { return }
+                denied = Self.isAccessDenial(error)
+                discardDeniedStateAccess(error, source: source)
+            }
+        }
+        playbackReadbacks[key] = PlaybackReadback(connectionID: source.id, task: job)
+    }
+
+    private func clearBrowseSnapshots(grantChanged: Bool = false) {
+        // A change in Views cancels affected feeds in observeBrowserAccess.
+        // A concurrent request still discovering its scope can scan and store
+        // the new grant. Account edits also invalidate those pending requests.
+        if !grantChanged { browseRevision &+= 1 }
+        homeSnapshot = nil
+        libraryPreview = nil
+        provisionalLibraries = []
+        recentLibraries.removeAll()
+        aggregateSnapshots.removeAll()
+        preparedFavorites = nil
+        triedFavoritesPreview = false
+    }
+
+    // Only after Home has finished, use the normal cache queue and bounded
+    // file read. A miss or a click racing the read follows normal navigation.
+    private func prepareFavoritesPreview(for connection: ServerConnection, requestID: UUID) async {
+        guard !triedFavoritesPreview, aggregateSnapshots[.favorites] == nil,
+              let continuingCache, connection.kind.supportsFavorites, self.connection == connection,
+              page == "home", detail == nil, toolbarRefreshSession == nil, hasReusableHomeCatalog else { return }
+        let ids = libraries.map(\.id)
+        guard !ids.isEmpty, latestLibraryResponse?.map(\.id) == ids, accessibleHistoryLibraries == Set(ids),
+              !ids.contains(where: { deniedCatalogScopes.contains(.library($0)) }) else { return }
+        let revision = browseRevision, access = homeAccessRevision, feed = serverBrowseGeneration
+        triedFavoritesPreview = true
+        guard let entry = await continuingCache.loadBrowse(.favorites, for: connection, maximumBytes: 512 * 1024),
+              !Task.isCancelled, generation == requestID, serverBrowseGeneration == feed,
+              browseRevision == revision, homeAccessRevision == access, self.connection == connection,
+              page == "home", detail == nil, hasReusableHomeCatalog, entry.libraryIDs == ids,
+              latestLibraryResponse?.map(\.id) == ids, libraries.map(\.id) == ids else { return }
+        preparedFavorites = entry
+    }
+
+    private func showAggregateSnapshot(_ scope: ContinuingCache.BrowseScope, page: String,
+                                       requestID: UUID, connection: ServerConnection) {
+        guard canPresentSnapshots, serverBrowseIsCurrent(requestID, page: page, connection: connection),
+              let catalog = aggregateSnapshots[scope],
+              latestLibraryResponse == nil || catalog.entry.libraryIDs == libraries.map(\.id) else { return }
+        if latestLibraryResponse == nil { provisionalLibraryIDs.formUnion(catalog.entry.libraryIDs) }
+        serverBrowseLibraryIDs = catalog.entry.libraryIDs
+        activeCatalog = catalog
+        serverBrowseComplete = true
+    }
+
+    private func discardFullContinuing() {
+        // A manual refresh may have just discovered a narrower scope. Retire
+        // the old snapshot without disqualifying that new scan from saving.
+        continuingSnapshot = nil
+        if let connection { continuingCache?.remove(.all, connectionID: connection.id) }
+    }
+
+    // Navigation tears down the active feed but retains the last complete resume
+    // list. Writes and permission changes also retire any scan begun before them.
+    private func invalidateContinuingSnapshot() {
+        continuingRestore?.cancel()
+        continuingRestore = nil
+        restorePending = false
+        continuingSnapshot = nil
+        bypassContinuingSnapshot = false
+        continuingRevision &+= 1
+    }
+
+    private var canPresentSnapshots: Bool {
+        guard let connection else { return false }
+        return !terminating && !revokingConnections.contains(connection.id)
+    }
+
+    private var canCacheContinuing: Bool {
+        guard let connection, canPresentSnapshots, !launchingPlayback, !userStateBusy, !userStateNeedsRefresh else { return false }
+        guard let playing = player?.connection else { return true }
+        return playing.serverID != connection.serverID || playing.userID != connection.userID
+    }
+
     private func invalidateServerBrowse() {
         endToolbarRefresh()
         loadedServerPage = nil
         serverBrowseTask?.cancel(); serverBrowseTask = nil; serverBrowseGeneration = UUID()
-        serverBrowseLoading = false; serverBrowseComplete = false; serverBrowseError = nil
-        serverRecentItems = []; serverContinuingItems = []; serverBrowseCatalogItems = []; serverBrowseMissingDateCount = 0
-        serverBrowseLibraryIDs = []
+        if serverBrowseLoading { serverBrowseLoading = false }
+        if serverBrowseComplete { serverBrowseComplete = false }
+        if serverBrowseError != nil { serverBrowseError = nil }
+        if activeCatalog != nil { activeCatalog = nil }
+        if !serverContinuingItems.isEmpty { serverContinuingItems = [] }
+        if !serverBrowseLibraryIDs.isEmpty { serverBrowseLibraryIDs = [] }
     }
 
     /// Fetch the current server's selected, still-authorized libraries on demand.
     func refreshServerBrowse() {
+        if serverFeedPage == "continuing" { bypassContinuingSnapshot = true }
         refreshServerBrowse(verifiedLibraryIDs: nil)
     }
 
-    private func refreshServerBrowse(verifiedLibraryIDs: [String]?) {
+    private func refreshServerBrowse(verifiedLibraryIDs: [String]?, reuseSnapshot: Bool = false) {
         invalidateServerBrowse()
         guard let requestedPage = serverFeedPage, let connection, !terminating,
               !revokingConnections.contains(connection.id) else { return }
         let requestID = serverBrowseGeneration
         loadedServerPage = requestedPage
         if let verifiedLibraryIDs { serverBrowseLibraryIDs = verifiedLibraryIDs }
+        // Restore the last complete, still-authorized scope in the navigation
+        // turn, including a confirmed empty result. Always recheck it below.
+        let scope = ServerBrowseFeed.browseScope(for: requestedPage)
+        if scope == .favorites, let entry = preparedFavorites {
+            preparedFavorites = nil
+            if reuseSnapshot, canPresentSnapshots, aggregateSnapshots[.favorites] == nil,
+               entry.libraryIDs == libraries.map(\.id), entry.libraryIDs == latestLibraryResponse?.map(\.id) {
+                aggregateSnapshots[.favorites] = ServerBrowseFeed.Catalog(entry)
+            }
+        }
+        if reuseSnapshot {
+            if requestedPage == "continuing" { showContinuingSnapshot(for: connection) }
+            if let scope { showAggregateSnapshot(scope, page: requestedPage, requestID: requestID, connection: connection) }
+        }
         serverBrowseLoading = true
         serverBrowseTask = Task {
             var checkingCatalog: CatalogScope?
             do {
                 try Task.checkCancellation()
                 let api = try client(for: connection)
+                await restoreHomeAndContinuingIfNeeded(for: connection)
+                try Task.checkCancellation()
+                let diskRevision = browseRevision
+                let accessRevision = homeAccessRevision
+                // Only materialize a potentially large catalog for a route that
+                // uses it. The home and favorites reads remain independent.
+                if let scope, aggregateSnapshots[scope] == nil, canPresentSnapshots,
+                   let entry = await continuingCache?.loadBrowse(scope, for: connection) {
+                    try Task.checkCancellation()
+                    guard serverBrowseIsCurrent(requestID, page: requestedPage, connection: connection) else { return }
+                    if browseRevision == diskRevision, accessRevision == homeAccessRevision, canPresentSnapshots,
+                       latestLibraryResponse == nil || entry.libraryIDs == libraries.map(\.id) {
+                        aggregateSnapshots[scope] = ServerBrowseFeed.Catalog(entry)
+                        // A manual refresh can race the initial restore. Keep the
+                        // disk fallback for a transient failure without hiding progress.
+                        if reuseSnapshot {
+                            showAggregateSnapshot(scope, page: requestedPage, requestID: requestID, connection: connection)
+                        }
+                    }
+                }
+                try Task.checkCancellation()
                 try await reconcilePendingUserState(api: api, connection: connection)
                 try Task.checkCancellation()
+                let scanRevision = requestedPage == "continuing" ? continuingRevision : browseRevision
+                let revalidating = serverBrowseComplete
                 if verifiedLibraryIDs == nil {
                     checkingCatalog = .views
                     let revision = libraryResponseRevision
@@ -1009,16 +2050,23 @@ final class ApplicationModel: ObservableObject {
                     let available = currentLibraryResponse(response, startingRevision: revision, aggregate: true)
                     deniedCatalogScopes.remove(.views)
                     checkingCatalog = nil
-                    serverBrowseLibraryIDs = available.map(\.id)
-                    reconcileAggregateAccess(available, libraryIDs: serverBrowseLibraryIDs, connection: connection)
+                    let ids = available.map(\.id)
+                    // Keep the visible scope attached to its rows. A change will
+                    // retire this generation synchronously in observeBrowserAccess.
+                    if !revalidating { serverBrowseLibraryIDs = ids }
+                    reconcileAggregateAccess(available, libraryIDs: ids, connection: connection)
+                    try Task.checkCancellation()
                 }
                 let libraryIDs = serverBrowseLibraryIDs
+                let resultItems: [MediaItem]
+                var origins: [String: Set<String>] = [:]
                 if requestedPage == "continuing", !connection.usesCatalogResume {
                     checkingCatalog = .resume
-                    let result = try await api.completeResumeItems(libraryIDs: libraryIDs, maximumItems: ServerBrowseFeed.maximumItems) { [weak self] items in
-                        await self?.acceptServerBrowse(items, requestID: requestID, page: requestedPage, connection: connection)
+                    resultItems = try await api.completeResumeItems(libraryIDs: libraryIDs, maximumItems: ServerBrowseFeed.maximumItems) { [weak self] items in
+                        guard !revalidating else { return }
+                        await self?.acceptServerBrowse(items, requestID: requestID, page: requestedPage, connection: connection,
+                                                       revision: scanRevision)
                     }
-                    acceptServerBrowse(result, requestID: requestID, page: requestedPage, connection: connection)
                 } else {
                     var accumulated: [MediaItem] = []
                     var rawCount = 0
@@ -1028,28 +2076,90 @@ final class ApplicationModel: ObservableObject {
                         let completed = accumulated
                         let result = try await api.libraryCatalog(libraryID: libraryID, requestFavorites: requestedPage == "favorites",
                                                                   maximumItems: ServerBrowseFeed.maximumItems - rawCount) { [weak self] snapshot in
+                            guard !revalidating else { return }
                             await self?.acceptServerBrowse(ServerBrowseFeed.merging(completed, snapshot.items), requestID: requestID,
-                                                           page: requestedPage, connection: connection)
+                                                           page: requestedPage, connection: connection, revision: scanRevision)
                         }
                         try Task.checkCancellation()
                         guard serverBrowseIsCurrent(requestID, page: requestedPage, connection: connection) else { return }
                         deniedCatalogScopes.remove(.library(libraryID))
+                        if scope == .catalog {
+                            // The merged feed keeps the first row for an ID. Later rows can
+                            // invalidate its origin even if they omit or change the media type.
+                            for item in result.items where item.type == "Series" || origins[item.id] != nil {
+                                origins[item.id, default: []].insert(libraryID)
+                            }
+                        }
                         rawCount += result.total
                         accumulated = ServerBrowseFeed.merging(accumulated, result.items)
                     }
-                    acceptServerBrowse(accumulated, requestID: requestID, page: requestedPage, connection: connection)
+                    resultItems = accumulated
                 }
                 try Task.checkCancellation()
                 guard serverBrowseIsCurrent(requestID, page: requestedPage, connection: connection) else { return }
-                serverBrowseComplete = true; serverBrowseLoading = false; serverBrowseTask = nil
+                let revision = requestedPage == "continuing" ? continuingRevision : browseRevision
+                let cacheable = scanRevision == revision && canCacheContinuing && libraryIDs == libraries.map(\.id)
+                // A write or playback change during either Views or pagination
+                // retires the background response before it reaches the screen.
+                if scanRevision != revision || (revalidating && !cacheable) { throw CancellationError() }
+                acceptServerBrowse(resultItems, requestID: requestID, page: requestedPage, connection: connection,
+                                   revision: scanRevision, seriesOrigins: origins)
+                if cacheable, let scope, !libraryIDs.isEmpty, let activeCatalog, aggregateSnapshots[scope] !== activeCatalog {
+                    aggregateSnapshots[scope] = activeCatalog
+                    continuingCache?.saveBrowse(activeCatalog.entry, scope: scope, for: connection)
+                } else if cacheable, requestedPage == "continuing" {
+                    bypassContinuingSnapshot = false
+                    continuingSnapshot = .init(connection: connection, libraryIDs: libraryIDs, items: serverContinuingItems)
+                    if !libraryIDs.isEmpty {
+                        continuingCache?.save(.init(libraryIDs: libraryIDs, homeLibraryID: nil, items: serverContinuingItems),
+                                              scope: .all, for: connection)
+                    }
+                }
+                if !serverBrowseComplete { serverBrowseComplete = true }
+                serverBrowseLoading = false; serverBrowseTask = nil
             } catch is CancellationError {
                 if serverBrowseIsCurrent(requestID, page: requestedPage, connection: connection) {
                     serverBrowseLoading = false; serverBrowseTask = nil
                 }
             } catch {
                 guard serverBrowseIsCurrent(requestID, page: requestedPage, connection: connection) else { return }
+                diagnostics.record(.refresh, error: error)
+                serverBrowseLoading = false; serverBrowseTask = nil
+                if serverBrowseComplete {
+                    if ServerBrowseFeed.canRetainSnapshot(after: error) { return }
+                    invalidateServerBrowse()
+                }
+                if let scope {
+                    if ServerBrowseFeed.canRetainSnapshot(after: error) {
+                        // A failed explicit read takes precedence over an old
+                        // empty state. Keep that state for the next silent visit.
+                        if aggregateSnapshots[scope]?.entry.items.isEmpty == false {
+                            showAggregateSnapshot(scope, page: requestedPage, requestID: requestID, connection: connection)
+                            if serverBrowseComplete {
+                                serverBrowseError = error.localizedDescription
+                                return
+                            }
+                        }
+                    } else {
+                        aggregateSnapshots[scope] = nil
+                        continuingCache?.removeBrowse(scope, connectionID: connection.id)
+                    }
+                }
+                if requestedPage == "continuing" {
+                    if ServerBrowseFeed.canRetainSnapshot(after: error) {
+                        // A forced read still reports its failure. Put back the
+                        // complete list rather than leaving a partial page.
+                        bypassContinuingSnapshot = false
+                        showContinuingSnapshot(for: connection)
+                        if serverBrowseComplete {
+                            serverBrowseError = error.localizedDescription
+                            return
+                        }
+                    } else {
+                        discardFullContinuing()
+                    }
+                }
                 discardDeniedBrowseHistory(error, catalog: checkingCatalog)
-                serverBrowseComplete = false; serverBrowseLoading = false; serverBrowseTask = nil
                 if error as? LibraryCatalogError == .tooLarge {
                     serverBrowseError = "当前服务器所选媒体库合计超过 100,000 项，无法确认完整结果。请减少所选媒体库后重试。"
                 } else {
@@ -1064,39 +2174,58 @@ final class ApplicationModel: ObservableObject {
             && !revokingConnections.contains(requestedConnection.id) && connection == requestedConnection
     }
 
-    private func acceptServerBrowse(_ items: [MediaItem], requestID: UUID, page requestedPage: String, connection: ServerConnection) {
-        guard serverBrowseIsCurrent(requestID, page: requestedPage, connection: connection) else { return }
+    private func acceptServerBrowse(_ items: [MediaItem], requestID: UUID, page requestedPage: String,
+                                    connection: ServerConnection, revision: Int, seriesOrigins: [String: Set<String>] = [:]) {
+        guard serverBrowseIsCurrent(requestID, page: requestedPage, connection: connection),
+              revision == (requestedPage == "continuing" ? continuingRevision : browseRevision) else { return }
+        if requestedPage == "continuing" {
+            let rows = connection.usesCatalogResume ? ServerBrowseFeed.compatibilityContinuing(items) : items
+            if rows != serverContinuingItems { serverContinuingItems = rows }
+            return
+        }
+        let rows: [MediaItem]
         if requestedPage == "favorites" {
             let supported = items.filter { item in
                 item.type == "Movie" || item.type == "Series" || (!connection.compatibilityMode && item.isPlayable)
             }
-            serverBrowseCatalogItems = LibraryQuery(favoritesOnly: true).apply(to: supported)
-        } else if requestedPage != "continuing" || connection.usesCatalogResume {
-            serverBrowseCatalogItems = items
-        }
-        if requestedPage == "recent" {
-            serverRecentItems = ServerBrowseFeed.recent(items)
-            serverBrowseMissingDateCount = ServerBrowseFeed.missingDateCount(items)
-        } else if requestedPage == "continuing" {
-            serverContinuingItems = connection.usesCatalogResume ? ServerBrowseFeed.compatibilityContinuing(items) : items
-        }
+            rows = LibraryQuery(favoritesOnly: true).apply(to: supported)
+        } else { rows = items }
+        // Preserve projections across both no-op refreshes and repeated
+        // progress/completion callbacks. Season origins still update the grid.
+        if let old = activeCatalog?.entry,
+           old.libraryIDs == serverBrowseLibraryIDs, old.seriesLibraryIDs == seriesOrigins, old.items == rows { return }
+        activeCatalog = ServerBrowseFeed.Catalog(.init(libraryIDs: serverBrowseLibraryIDs, items: rows,
+                                                       seriesLibraryIDs: seriesOrigins))
     }
 
     private var currentDetailLocation: DetailLocation? {
-        detail.map {
-            DetailLocation(item: $0, seasonID: selectedSeasonID, sequence: displayedSequence ?? detailEpisodeSequence,
-                           seriesPresentation: seriesPresentation, fromHero: detailFromHero)
+        guard let detail else { return nil }
+        if let pendingSeries, detail.type == "Series", pendingSeries.location.item.id == detail.id {
+            guard acceptsDetailResponse(from: pendingSeries.connection) else { return nil }
+            var location = pendingSeries.location
+            location.item = detail
+            location.seriesPresentation = seriesPresentation
+            return location
         }
+        return DetailLocation(item: detail, seasonID: selectedSeasonID, sequence: displayedSequence ?? detailEpisodeSequence,
+                              seriesPresentation: seriesPresentation, fromHero: detailFromHero)
     }
 
     private var currentBrowseVisit: BrowseVisit {
-        return BrowseVisit(connection: connection, page: page, libraryID: selectedLibraryID, libraryQuery: currentLibraryQuery,
+        var criteria = currentLibraryQuery
+        if page == "library" { criteria.sort = libraryGridSort }
+        return BrowseVisit(connection: connection, page: page, level: browseLevel, libraryID: libraryDisplayID, libraryQuery: criteria,
                            searchSource: searchSource, searchTerm: searchTerm, searchDraft: searchDraft,
-                           detail: currentDetailLocation, parents: detailHistory, detailOriginPage: detailOriginPage)
+                           searchPosition: searchPosition,
+                           detail: currentDetailLocation, parents: detailHistory, detailOriginPage: detailOriginPage,
+                           detailFromHomeResume: detail != nil && detailFromHomeResume)
     }
 
     private func recordBrowserDeparture() {
         guard !applyingBrowserNavigation, !resolvingBrowsingLocation, !terminating else { return }
+        // Until Views confirms the library, only its grid is restorable.
+        // Keep that grid on top of the stack when leaving a preview detail.
+        if pendingLibraryID != nil, detail != nil { return }
         browseHistory.depart(currentBrowseVisit)
     }
 
@@ -1111,7 +2240,16 @@ final class ApplicationModel: ObservableObject {
             let permitted = Set(accepted.map(\.id))
             accepted = latestLibraryResponse.filter { permitted.contains($0.id) }
         }
+        // Playback can retire both lists while leaving reusable thumbnails.
+        // With no saved scope, a smaller first grant must retire those too.
+        if latestLibraryResponse == nil, provisionalLibraryIDs.isEmpty, let connection,
+           !Set(connection.libraryIDs).isSubset(of: Set(accepted.map(\.id))) {
+            continuingCache?.removeAllArtwork(connectionID: connection.id)
+        }
         latestLibraryResponse = accepted
+        // Empty-to-empty grants do not necessarily mutate the picker. Check
+        // unopened snapshots even when no visible library has changed.
+        if let connection { continuingCache?.pruneBrowse(except: accepted.map(\.id), for: connection) }
         libraryResponseRevision += 1
         return accepted
     }
@@ -1121,7 +2259,7 @@ final class ApplicationModel: ObservableObject {
         // launch. If an established selection loses access, discard it now and
         // reuse the normal catalog transition for the first still-accessible library.
         let hasHomeCatalog = !selectedLibraryID.isEmpty || catalogComplete
-        if libraries != available { libraries = available }
+        if libraries != available || !provisionalLibraryIDs.isEmpty { libraries = available }
         guard hasHomeCatalog, !libraryIDs.contains(selectedLibraryID),
               !selectedLibraryID.isEmpty || !available.isEmpty else { return }
         invalidatePlaybackIntent()
@@ -1133,7 +2271,30 @@ final class ApplicationModel: ObservableObject {
 
     private func observeBrowserAccess(_ ids: [String]) {
         let newAccess = Set(ids)
-        if !accessibleHistoryLibraries.isSubset(of: newAccess) {
+        let lostAccess = !accessibleHistoryLibraries.union(provisionalLibraryIDs).isSubset(of: newAccess)
+        if lostAccess || (!accessibleHistoryLibraries.isEmpty && accessibleHistoryLibraries != newAccess) {
+            invalidateSearch(resetRecommendations: true)
+        }
+        provisionalLibraryIDs = []
+        if !provisionalLibraries.isEmpty { provisionalLibraries = [] }
+        recentLibraries.removeAll { $0.libraryIDs != ids }
+        if let libraryPreview, libraryPreview.libraryIDs != ids { self.libraryPreview = nil }
+        aggregateSnapshots = aggregateSnapshots.filter { $0.value.entry.libraryIDs == ids }
+        if preparedFavorites?.libraryIDs != ids { preparedFavorites = nil }
+        if let homeSnapshot, homeSnapshot.libraryIDs != ids {
+            self.homeSnapshot = nil
+            if !catalogComplete { clearHomeRecommendations() }
+        }
+        if let continuingSnapshot, continuingSnapshot.libraryIDs != ids { discardFullContinuing() }
+        if let scope = homeContinuingScope, scope.libraryIDs != ids {
+            homeContinuingScope = nil
+            if let connection { continuingCache?.remove(.home, connectionID: connection.id) }
+            // Only live Resume reads supply exact per-row ownership.
+            if continuingLibrariesByItem.isEmpty { continuing = [] }
+        }
+        if lostAccess {
+            purgeContinuingAccess(grantChanged: true)
+            cancelRevokedBrowserPlayback()
             invalidateWindowPalette(remainingAccess: newAccess)
             homeAccessRevision += 1
             continuingLibrariesByItem = continuingLibrariesByItem.compactMapValues { libraries in
@@ -1143,7 +2304,7 @@ final class ApplicationModel: ObservableObject {
             continuing.removeAll { continuingLibrariesByItem[$0.id] == nil }
             latestLibraryResponse?.removeAll { !newAccess.contains($0.id) }
             libraryResponseRevision += 1
-            browseHistory = BrowseHistory()
+            forgetInaccessibleVisits()
             endToolbarRefresh()
             dismissDetail()
         }
@@ -1151,39 +2312,107 @@ final class ApplicationModel: ObservableObject {
         if retainedWindowPalette != nil && paletteLibraryIDs.isEmpty { paletteLibraryIDs = newAccess }
         // A feed may already be showing results, or still fetching a revoked
         // library. Replace both its data and its request generation immediately.
-        if !Set(serverBrowseLibraryIDs).isSubset(of: newAccess) {
+        let changedScope = loadedServerPage != nil && serverBrowseComplete && serverBrowseLibraryIDs != ids
+        if changedScope || !Set(serverBrowseLibraryIDs).isSubset(of: newAccess) {
             refreshServerBrowse(verifiedLibraryIDs: ids)
         }
     }
 
-    private func discardDeniedBrowseHistory(_ error: Error, catalog: CatalogScope? = nil) {
-        guard let serverError = error as? MediaServerError,
-              serverError == .httpStatus(401) || serverError == .httpStatus(403) else { return }
+    private func forgetInaccessibleVisits() {
+        browseHistory = BrowseHistory()
+        // A category is a filter, not an access grant. Losing a library
+        // must not widen a running “此列表” search to other types of favorite.
+        if searchSource != .favorites || browseLevel.category == nil { browseLevel = .root }
+    }
+
+    private func purgeContinuingAccess(grantChanged: Bool = false) {
+        guard let connection else { return }
+        clearBrowseSnapshots(grantChanged: grantChanged)
+        continuingCache?.remove(connectionID: connection.id)
+        // PosterCache invalidates its queued requests. Keep the palette of a
+        // different, still-authorized library until its own scope changes.
+        invalidatePosters(connection.id)
+    }
+
+    private static func isAccessDenial(_ error: Error) -> Bool {
+        switch error as? MediaServerError {
+        case .certificate, .httpStatus(401), .httpStatus(403), .invalidScope: return true
+        default: return error is CredentialStoreError || error is CredentialRestoreError
+        }
+    }
+
+    private func discardDeniedStateAccess(_ error: Error, source: ServerConnection) {
+        guard Self.isAccessDenial(error), saved.connections.contains(source) else { return }
+        if connection == source {
+            discardDeniedBrowseHistory(error, catalog: .views)
+        } else {
+            continuingCache?.remove(connectionID: source.id)
+            invalidatePosters(source.id)
+        }
+    }
+
+    private func discardDeniedBrowseHistory(_ error: Error, catalog requestedScope: CatalogScope? = nil) {
+        guard Self.isAccessDenial(error) else { return }
+        let serverError = error as? MediaServerError
+        let catalog: CatalogScope?
+        switch serverError {
+        case .httpStatus(401), .httpStatus(403), .invalidScope: catalog = requestedScope
+        default: catalog = .views
+        }
+        invalidateContinuingSnapshot()
+        if catalog == .resume, serverError == .httpStatus(403), let connection {
+            continuingCache?.remove(.home, connectionID: connection.id)
+            continuingCache?.remove(.all, connectionID: connection.id)
+            continuingCache?.removeAllArtwork(connectionID: connection.id)
+            invalidatePosters(connection.id)
+        } else {
+            purgeContinuingAccess()
+            if !catalogComplete { clearHomeRecommendations() }
+        }
+        clearHomeContinuing()
+        deniedResumeGeneration = generation
+        resumeReadFailed = true
+        if catalog == .resume, serverError == .httpStatus(403), serverFeedPage != "continuing" {
+            // An independent Home Resume denial cannot revoke a detail opened
+            // from an authorized catalog. Retire visits that used Resume only.
+            continuingLoading = false
+            browseHistory.removeVisits { visit in
+                if visit.page == "continuing" || (visit.page == "searchList" && visit.searchSource == .continuing) { return true }
+                return visit.detailFromHomeResume
+            }
+            if page == "home" && (detail == nil || detailFromHomeResume) {
+                cancelRevokedBrowserPlayback()
+                if detail != nil { invalidateWindowPalette() }
+                dismissDetail()
+            }
+            return
+        }
+        cancelRevokedBrowserPlayback()
+        if loadedServerPage != nil, catalog == nil {
+            invalidateServerBrowse()
+            serverBrowseError = error.localizedDescription
+        }
         if serverError == .httpStatus(403), case .library(let id) = catalog {
             invalidateWindowPalette(remainingAccess: accessibleHistoryLibraries.subtracting([id]))
         } else {
             invalidateWindowPalette()
         }
-        browseHistory = BrowseHistory()
+        forgetInaccessibleVisits()
         dismissDetail()
         guard let catalog else { return }
         if catalog != .resume { deniedCatalogScopes.insert(catalog) }
         // Aggregate lists and resume summaries cannot attribute every item to
         // one library. Discard them when any contributing scope is denied.
-        invalidateServerBrowse()
-        continuing = []
-        resumeReadFailed = true
+        if catalog != .resume || serverFeedPage == "continuing" { invalidateServerBrowse() }
         switch catalog {
         case .resume:
             // The paginated feed doesn't identify the denied library. Retire
             // both Resume surfaces and any older home request, but keep the
             // separately authorized ordinary catalogs and picker intact.
-            deniedResumeGeneration = generation
-            continuingLibrariesByItem = [:]
             continuingLoading = false
-            serverBrowseError = error.localizedDescription
+            if serverFeedPage == "continuing" { serverBrowseError = error.localizedDescription }
             return
-        case .views: libraries = []
+        case .views: pendingLibraryID = nil; libraries = []
         case .library(let id):
             if libraries.contains(where: { $0.id == id }) {
                 libraries.removeAll { $0.id == id }
@@ -1195,54 +2424,98 @@ final class ApplicationModel: ObservableObject {
         guard catalog == .views || catalog == .library(selectedLibraryID) else { return }
         generation = UUID()
         browseTask?.cancel()
-        libraryDiscovery = .idle
+        windowChanges.libraryDiscovery = .idle
         invalidatePlaybackIntent()
         clearHomeRecommendations()
         items = []; total = 0
         catalogComplete = false; catalogFailed = true
-        catalogLoading = false; continuingLoading = false; loading = false
+        windowChanges.catalogLoad = .idle; continuingLoading = false; loading = false
         displayError(error.localizedDescription)
         if serverFeedPage != nil { serverBrowseError = error.localizedDescription }
     }
 
-    private var browserNavigationAllowed: Bool {
+    private var browserSessionAvailable: Bool {
         if let id = saved.selectedID, revokingConnections.contains(id) { return false }
-        return !terminating && !showLogin && recoveryPrompt == nil && !launchingPlayback
+        return !terminating
+    }
+
+    private var browserNavigationAllowed: Bool {
+        browserSessionAvailable && !showLogin && recoveryPrompt == nil && !launchingPlayback
     }
 
     private func canRestore(_ visit: BrowseVisit?) -> Bool {
-        guard let visit, browserNavigationAllowed, visit.connection == connection else { return false }
+        guard let visit, browserSessionAvailable, visit.connection == connection else { return false }
+        // Back and Forward can revisit exactly the same provisional grids as
+        // the sidebar. Search and details still require verified access.
+        if latestLibraryResponse == nil, libraries.isEmpty, visit.page == "library",
+           visit.detail == nil, !visit.libraryID.isEmpty {
+            return provisionalLibraries.contains { $0.id == visit.libraryID }
+        }
         return visit.libraryID.isEmpty || (connection?.libraryIDs.contains(visit.libraryID) == true
             && accessibleHistoryLibraries.contains(visit.libraryID) && libraries.contains { $0.id == visit.libraryID })
     }
 
-    var canNavigateBack: Bool {
-        canRestore(browseHistory.back.last) || (browserNavigationAllowed && detail != nil && browseHistory.back.isEmpty)
+    // A modal or playback preflight disables history without removing its
+    // buttons. Revoked or inaccessible visits must still disappear immediately.
+    var hasBackDestination: Bool {
+        canRestore(browseHistory.back.last) || (browserSessionAvailable && detail != nil && browseHistory.back.isEmpty)
     }
-    var canNavigateForward: Bool { canRestore(browseHistory.forward.last) }
+    var hasForwardDestination: Bool { canRestore(browseHistory.forward.last) }
+    var canNavigateBack: Bool { browserNavigationAllowed && hasBackDestination }
+    var canNavigateForward: Bool { browserNavigationAllowed && hasForwardDestination }
     var backNavigationDetailID: String? {
         if let target = browseHistory.back.last { return target.detail?.item.id }
         return detailBackTargetID
     }
+    var backReturnsToHomeRecommendation: Bool {
+        guard page == "home", detailFromHero, canBrowseCurrentMedia,
+              applicationPreferences.showHomeRecommendations else { return false }
+        if let target = browseHistory.back.last {
+            return canRestore(target) && target.matches(page: "home", libraryID: libraryDisplayID, itemID: nil)
+        }
+        return detailOriginPage == "home" && detailBackTargetID == nil
+    }
 
     /// A sidebar/search click can change the library, dismiss a detail, and
     /// select a page together. Record the visible origin exactly once.
-    func navigate(to destination: String, libraryID: String? = nil) {
+    func navigate(to destination: String, libraryID: String? = nil, level: BrowseLevel = .root) {
         guard let target = BrowseDestination(rawValue: destination), target.isAvailable(on: connection),
               browserNavigationAllowed else { return }
         let origin = BrowseDestination(rawValue: page)
         let source = origin?.isSearch == true ? searchSource : origin
         if target == .searchList, source?.isSearchableList != true { return }
-        if let libraryID, !libraries.contains(where: { $0.id == libraryID }) { return }
-        if page != destination || detail != nil || (libraryID ?? selectedLibraryID) != selectedLibraryID {
+        if let libraryID {
+            let choices = target == .library ? libraryDisplayLibraries : libraries
+            guard choices.contains(where: { $0.id == libraryID }) else { return }
+        }
+        let nextLevel = target.isSearch ? browseLevel : level
+        if page != destination || detail != nil || (libraryID ?? libraryDisplayID) != libraryDisplayID || nextLevel != browseLevel {
             recordBrowserDeparture()
         }
         applyingBrowserNavigation = true
         defer { applyingBrowserNavigation = false }
         dismissDetail()
+        if browseLevel != nextLevel { browseLevel = nextLevel }
+        if target == .library, let libraryID {
+            selectLibraryGrid(libraryID)
+            return
+        }
         if let libraryID { changeLibrary(libraryID) }
         if target == .searchList { searchSource = source }
         page = destination
+    }
+
+    private func selectLibraryGrid(_ id: String) {
+        if page == "library", libraryDisplayID == id, catalogLoading { return }
+        if libraryDisplayID != id { clearLibraryFilters() }
+        if libraries.contains(where: { $0.id == id }) {
+            pendingLibraryID = nil
+            selectedLibraryID = id
+        } else {
+            pendingLibraryID = id
+        }
+        page = "library"
+        refresh(preservingHomeRecommendations: true, automatic: true)
     }
 
     func navigateBack() {
@@ -1256,11 +2529,59 @@ final class ApplicationModel: ObservableObject {
         restoreBrowserVisit(target)
     }
 
+    private var hasReusableHomeCatalog: Bool {
+        homeSnapshot?.homeLibraryID == selectedLibraryID && hasSearchableLibrary &&
+            homeContentReady && catalogComplete && !catalogFailed && !resumeReadFailed &&
+            serverBrowseError == nil && canCacheContinuing
+    }
+
+    // A warm tab switch can display the authorized catalog immediately. Keep
+    // the work of clearing, sorting and refreshing out of the tab animation.
+    // Cold, failed and provisional catalogs always take the immediate path.
+    private func refreshAfterTabSelection() {
+        // Search and details temporarily cover Home. They must not lose the
+        // access check, or refresh the wrong route while the user is there.
+        settledHomeRefresh?.cancel()
+        settledHomeRefresh = nil
+        pendingHomeCheck = generation
+        guard detail == nil else { return }
+        settledHomeRefresh = Task { @MainActor [weak self, generation, connection, selectedLibraryID] in
+            do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.settledHomeRefresh = nil
+            self.pendingHomeCheck = nil
+            guard self.page == "home", self.detail == nil, self.generation == generation,
+                  self.connection == connection, self.selectedLibraryID == selectedLibraryID,
+                  self.hasReusableHomeCatalog else { return }
+            // The same fully loaded scope is still on screen. Compare the
+            // server response with it before publishing or sorting any rows.
+            self.refresh(preservingHomeRecommendations: true, automatic: true, retainingLiveCatalog: true)
+        }
+    }
+
+    // Cancelling a search uncovers the same live catalog. A different route,
+    // a provisional preview or a failed read still needs normal revalidation.
+    private func canReuseSearchOriginCatalog(_ visit: BrowseVisit) -> Bool {
+        guard (page == "searchLibrary" && searchSource == nil && visit.page == "home")
+                || (page == "searchServer" && searchSource == .library && visit.page == "library"),
+              visit.connection == connection, visit.libraryID == selectedLibraryID,
+              hasReusableHomeCatalog else { return false }
+        return true
+    }
+
     private func restoreBrowserVisit(_ visit: BrowseVisit) {
         applyingBrowserNavigation = true
-        defer { applyingBrowserNavigation = false }
+        reusingSearchOriginCatalog = canReuseSearchOriginCatalog(visit)
+        defer { applyingBrowserNavigation = false; reusingSearchOriginCatalog = false }
+        if restoreSeriesPresentation(visit) { return }
         dismissDetail()
-        if !visit.libraryID.isEmpty { changeLibrary(visit.libraryID) }
+        if browseLevel != visit.level { browseLevel = visit.level }
+        if visit.page == "library", !visit.libraryID.isEmpty,
+           visit.libraryID != libraryDisplayID || (!usesLibraryGrid && !reusingSearchOriginCatalog) {
+            selectLibraryGrid(visit.libraryID)
+        } else if !visit.libraryID.isEmpty {
+            changeLibrary(visit.libraryID)
+        }
         if currentLibraryQuery != visit.libraryQuery {
             restoringVisitQuery = true
             query = visit.libraryQuery.text
@@ -1272,23 +2593,70 @@ final class ApplicationModel: ObservableObject {
             restoringVisitQuery = false
             updateLibraryResults()
         }
-        searchSource = visit.searchSource
-        searchTerm = visit.searchTerm
-        searchDraft = visit.searchDraft
+        if searchSource != visit.searchSource { searchSource = visit.searchSource }
+        if searchTerm != visit.searchTerm { searchTerm = visit.searchTerm }
+        if searchDraft != visit.searchDraft { searchDraft = visit.searchDraft }
         if page != visit.page { page = visit.page }
+        if searchPosition != visit.searchPosition { searchPosition = visit.searchPosition }
         if let location = visit.detail {
             detailOriginPage = visit.detailOriginPage
+            detailFromHomeResume = visit.detailFromHomeResume
             detailHistory = visit.parents
-            restoreDetail(location)
+            openDetail(location)
         }
     }
 
-    func cancelSearch() {
-        guard BrowseDestination(rawValue: page)?.isSearch == true else { return }
-        while BrowseDestination(rawValue: page)?.isSearch == true, canRestore(browseHistory.back.last) {
-            navigateBack()
+    /// "View all" and the preview share one live series. History owns the
+    /// selection, while the current server response owns episode membership.
+    private func restoreSeriesPresentation(_ visit: BrowseVisit) -> Bool {
+        guard let target = visit.detail, let seasonID = target.seasonID,
+              target.item.type == "Series", detail?.type == "Series",
+              visit.matches(page: page, libraryID: libraryDisplayID, itemID: detail?.id),
+              visit.connection == connection, canBrowseCurrentMedia,
+              target.seriesPresentation.showsAll != seriesPresentation.showsAll,
+              target.seriesPresentation.returnsToPreview || seriesPresentation.returnsToPreview,
+              !isToolbarRefreshing, !seriesLoading, seriesError == nil,
+              let live = displayedSequence, live.seriesID == target.item.id else { return false }
+        let current = currentBrowseVisit
+        guard visit.level == current.level, visit.libraryQuery == current.libraryQuery, visit.searchSource == searchSource,
+              visit.searchTerm == searchTerm, visit.searchDraft == searchDraft,
+              visit.detailOriginPage == detailOriginPage, visit.detailFromHomeResume == detailFromHomeResume,
+              visit.parents.map(\.item.id) == detailHistory.map(\.item.id) else { return false }
+        cancelResumeWatching()
+        let season = seasons.contains { $0.id == seasonID } ? seasonID : ""
+        selectSeason(season)
+        restoreSeriesPreview(target.seriesPresentation, from: target.sequence)
+        return true
+    }
+
+    /// Reordering a season can move a preview to another batch. A reused ID
+    /// with different episode coordinates must not inherit that selection.
+    private func restoreSeriesPreview(_ presentation: SeriesPresentation, from previousSequence: EpisodeSequence?) {
+        var state = presentation
+        if let selected = state.selectedEpisodeID, previousSequence?.seriesID == displayedSequence?.seriesID,
+           let previous = previousSequence?.orderedEpisodes.first(where: { $0.id == selected }),
+           let index = episodes.firstIndex(where: { $0.matchesPlaybackTarget(previous) }) {
+            state.batch = index / 10
+        } else {
+            state.selectedEpisodeID = nil
+            state.batch = min(state.batch, max(0, episodes.count - 1) / 10)
         }
-        if BrowseDestination(rawValue: page)?.isSearch == true { navigate(to: "home") }
+        seriesPresentation = state
+    }
+
+    func cancelSearch() {
+        guard BrowseDestination(rawValue: page)?.isSearch == true, browserNavigationAllowed else { return }
+        // Skip intermediate scopes without mounting them or restarting their
+        // catalog requests. Forward still visits them in the original order.
+        var current = currentBrowseVisit
+        while canRestore(browseHistory.back.last), let target = browseHistory.stepBack(from: current) {
+            if BrowseDestination(rawValue: target.page)?.isSearch != true {
+                restoreBrowserVisit(target)
+                return
+            }
+            current = target
+        }
+        navigate(to: "home")
     }
 
     func changeLibrary(_ id: String) {
@@ -1297,29 +2665,36 @@ final class ApplicationModel: ObservableObject {
         // There is no previous library to revisit until one was selected.
         if !selectedLibraryID.isEmpty { recordBrowserDeparture() }
         invalidateServerBrowse()
+        pendingLibraryID = nil
         selectedLibraryID = id; clearLibraryFilters(); dismissDetail()
         loadSelectedCatalog(connection)
     }
 
     private func loadSelectedCatalog(_ connection: ServerConnection) {
+        silentHomeRefresh = page == "library"
         let requestID = beginCatalogRequest()
         let id = selectedLibraryID
         guard !id.isEmpty else {
-            catalogComplete = true; catalogLoading = false; continuingLoading = false; loading = false
+            catalogComplete = true; windowChanges.catalogLoad = .idle; continuingLoading = false; loading = false
             return
         }
         browseTask = Task {
             do {
                 let api = try client(for: connection)
+                await restoreLibraryIfNeeded(connection, requestID: requestID)
+                try Task.checkCancellation()
                 async let resumeError = loadContinuing(api: api, requestID: requestID)
                 await loadCatalog(api: api, libraryID: id, requestID: requestID)
                 let message = await resumeError
                 guard generation == requestID else { return }
-                if let message, !catalogFailed { displayError(message) }
+                if let message, !catalogFailed, !(silentHomeRefresh && usesLibraryGrid) {
+                    displayHomeError(message.text, transient: message.transient, hasFallback: hasCachedHomeContinuing)
+                }
             } catch {
                 guard generation == requestID else { return }
+                diagnostics.record(.refresh, error: error)
                 resumeReadFailed = true
-                catalogFailed = true; catalogLoading = false; continuingLoading = false; loading = false
+                catalogFailed = true; windowChanges.catalogLoad = .idle; continuingLoading = false; loading = false
                 displayError(error.localizedDescription)
             }
         }
@@ -1331,6 +2706,14 @@ final class ApplicationModel: ObservableObject {
         if let account = changingPlayedAccount, account.serverID == connection.serverID, account.userID == connection.userID { return true }
         if let pending = pendingState(for: connection), case .played = pending.action { return true }
         return false
+    }
+    // Serialize all writes, but only show progress on the originating item.
+    var userStateBusy: Bool { userStateWrite != nil }
+    var detailUserStateBusy: Bool {
+        guard let write = userStateWrite, let detail, let connection,
+              connection.id == write.connection.id, connection.serverID == write.connection.serverID,
+              connection.userID == write.connection.userID else { return false }
+        return Self.matchesItemIdentity(write.item, response: detail, sequence: detailEpisodeSequence)
     }
     var userStateNeedsRefresh: Bool { !userStateBusy && (connection.flatMap { pendingState(for: $0) } != nil) }
     var canEditPlayedState: Bool {
@@ -1358,10 +2741,13 @@ final class ApplicationModel: ObservableObject {
         }
         // Capture the validated episode identity before navigation can change the visible sequence.
         let seriesID = item.type == "Episode" ? (item.seriesID ?? current.seriesID ?? detailEpisodeSequence?.seriesID) : nil
-        userStateBusy = true; userStateError = nil; userStateConnectionID = connection.id
+        var target = Self.preservingEpisodeIdentity(in: current, from: item)
+        if target.type == "Episode" { target.seriesID = seriesID }
+        userStateWrite = (connection, target)
+        userStateError = nil
         if case .played = action { changingPlayedAccount = (connection.serverID, connection.userID) }
         userStateTask = Task {
-            defer { userStateBusy = false; changingPlayedAccount = nil; userStateTask = nil; userStateConnectionID = nil }
+            defer { userStateWrite = nil; changingPlayedAccount = nil; userStateTask = nil }
             var dispatched = false
             var submittedIntentID: UUID?
             do {
@@ -1389,19 +2775,40 @@ final class ApplicationModel: ObservableObject {
                 case .played(let value): full = try await api.setPlayed(item: item, played: value)
                 }
                 try Task.checkCancellation()
-                guard try reconcileUserState(full, connection: connection, expectedIntentID: intent.id) else { return }
+                guard try await reconcileUserState(full, api: api, connection: connection, expectedIntentID: intent.id) else { return }
                 guard !terminating, let selected = self.connection,
                       selected.serverID == connection.serverID, selected.userID == connection.userID else { return }
-                if selected.id == connection.id { applyDetailReadback(full, for: item) }
-                // Replace every read started before the mutation with authoritative state.
-                refresh()
+                if selected == connection, let current = detail {
+                    var readback = full
+                    readback.userData = current.userData
+                    applyDetailReadback(readback, for: item)
+                }
+                switch action {
+                case .favorite: revalidateAfterMediaChange(.favorite)
+                case .played: revalidateAfterMediaChange(.played)
+                }
             } catch {
                 var definitelyRejected = !dispatched
                 if case MediaServerError.httpStatus(let code) = error, (400..<500).contains(code) { definitelyRejected = true }
-                if definitelyRejected, let submittedIntentID { try? removePendingState(connection: connection, expectedIntentID: submittedIntentID) }
+                if definitelyRejected, let submittedIntentID {
+                    do { try removePendingState(connection: connection, expectedIntentID: submittedIntentID) }
+                    catch {
+                        if let selected = self.connection, pendingState(for: selected)?.id == submittedIntentID {
+                            userStateError = "本机未能清理待确认的修改记录。请检查存储空间，然后重新读取状态。"
+                        }
+                    }
+                }
+                // A read-only account can still browse after a denied write.
+                // An expired credential or rejected certificate revokes access.
+                if error as? MediaServerError != .httpStatus(403) {
+                    discardDeniedStateAccess(error, source: connection)
+                }
                 guard saved.selectedID == connection.id, !terminating else { return }
-                if let submittedIntentID, let pending = pendingState(for: connection), pending.id != submittedIntentID { return }
-                if userStateError == nil { userStateError = error.localizedDescription }
+                let pending = pendingState(for: connection)
+                if let submittedIntentID, let pending, pending.id != submittedIntentID { return }
+                if userStateError == nil, detailUserStateBusy || pending != nil {
+                    userStateError = error.localizedDescription
+                }
             }
         }
     }
@@ -1411,7 +2818,8 @@ final class ApplicationModel: ObservableObject {
         candidate.pendingUserStates.removeAll { $0.id == expectedIntentID && $0.serverID == connection.serverID && $0.userID == connection.userID }
         try write(candidate); saved = candidate
     }
-    private func reconcileUserState(_ full: MediaItem, connection: ServerConnection, expectedIntentID: UUID) throws -> Bool {
+    private func reconcileUserState(_ full: MediaItem, api: MediaServerClient, connection: ServerConnection,
+                                    expectedIntentID: UUID) async throws -> Bool {
         // A read belongs to the intent captured before its suspension. Another
         // read can finish that intent and let the user submit an identical new
         // one while this response is still in flight (an ABA replacement).
@@ -1422,6 +2830,27 @@ final class ApplicationModel: ObservableObject {
         if pending.itemType == "Episode", let expected = pending.seriesID, let actual = full.seriesID, expected != actual {
             throw MediaUserStateError.outcomeUncertain
         }
+        var target = full
+        if target.type == "Episode", target.seriesID == nil { target.seriesID = pending.seriesID }
+        var change: MediaCacheChange
+        switch pending.action {
+        case .favorite: change = .init(item: target, kind: .favorite)
+        case .played:
+            change = .init(item: target, kind: .played)
+            // A Series response cannot tell us which episodes still have
+            // progress. Only merge verified children of this specific write.
+            if full.type == "Series" {
+                let children = try? await api.episodes(seriesID: full.id)
+                try Task.checkCancellation()
+                guard pendingState(for: connection)?.id == expectedIntentID,
+                      !revokingConnections.contains(connection.id) else { return false }
+                for episode in children ?? [] where episode.type == "Episode" && episode.seriesID == full.id
+                    && pending.affectedIDs.contains(episode.id) && episode.userData.playedKnown
+                    && episode.userData.playbackPositionKnown && episode.userData.playbackPositionTicks >= 0 {
+                    change.related[episode.id] = episode
+                }
+            }
+        }
         var candidate = saved
         candidate.pendingUserStates.removeAll { $0.id == expectedIntentID && $0.serverID == connection.serverID && $0.userID == connection.userID }
         if case .played(let desired) = pending.action, full.userData.played == desired {
@@ -1430,9 +2859,20 @@ final class ApplicationModel: ObservableObject {
         do { try write(candidate); saved = candidate }
         catch {
             // Retain the durable marker and block playback until local cleanup succeeds.
-            userStateError = "服务器状态已读取，但本机旧续播记录未能安全清理。请修复存储问题后重新读取状态，再继续播放。"
+            if let selected = self.connection, pendingState(for: selected)?.id == expectedIntentID {
+                userStateError = "服务器状态已读取，但本机旧续播记录未能安全清理。请修复存储问题后重新读取状态，再继续播放。"
+            }
             throw error
         }
+        if case .played = pending.action {
+            // A rejected edit must not discard a valid final playback read.
+            // Retire only overlapping reads once the newer state is confirmed.
+            for key in playbackReadbacks.keys where key.serverID == connection.serverID && key.userID == connection.userID
+                && pending.affectedIDs.contains(key.itemID) {
+                playbackReadbacks.removeValue(forKey: key)?.task.cancel()
+            }
+        }
+        publishMediaChange(change, source: connection)
         return true
     }
     private func reconcilePendingUserState(api: MediaServerClient, connection: ServerConnection) async throws {
@@ -1440,27 +2880,35 @@ final class ApplicationModel: ObservableObject {
         let full = try await api.item(id: pending.itemID)
         try Task.checkCancellation()
         guard !userStateBusy, !terminating, !revokingConnections.contains(connection.id) else { return }
-        let reconciled = try reconcileUserState(full, connection: connection, expectedIntentID: pending.id)
+        let reconciled = try await reconcileUserState(full, api: api, connection: connection, expectedIntentID: pending.id)
         if reconciled, saved.selectedID == connection.id { userStateError = nil }
     }
-    func showDetail(_ item: MediaItem, fromHero: Bool = false) {
-        showDetail(item, preflighted: false, fromHero: fromHero)
+    func showDetail(_ item: MediaItem, fromHero: Bool = false, fromHomeRecent: Bool = false) {
+        showDetail(item, preflighted: false, fromHero: fromHero, fromHomeRecent: fromHomeRecent)
     }
-    private func showDetail(_ item: MediaItem, preflighted: Bool, fromHero: Bool = false) {
+    private func showDetail(_ item: MediaItem, preflighted: Bool, fromHero: Bool = false, fromHomeRecent: Bool = false) {
         guard !terminating, canBrowseCurrentMedia else { return }
         if detail?.id != item.id { recordBrowserDeparture() }
         cancelResumeWatching()
-        let preserveSeason: String? = detail?.id == item.id ? selectedSeasonID : nil
-        let existingContext = displayedSequence ?? detailEpisodeSequence
-        if let current = currentDetailLocation, current.item.id != item.id {
+        let context = item.type == "Episode" ? displayedSequence ?? detailEpisodeSequence : nil
+        var location = DetailLocation(item: item, seasonID: nil, sequence: context, fromHero: fromHero)
+        if var current = currentDetailLocation {
+            if current.item.id == item.id {
+                current.item = item
+                openDetail(current, preflighted: preflighted)
+                return
+            }
             detailHistory.append(current)
-        } else if detail == nil {
+            if item.type == "Series", current.item.type == "Episode",
+               (current.item.seriesID ?? detailEpisodeSequence?.seriesID) == item.id {
+                location.sourceEpisode = current.item
+            }
+        } else {
             detailHistory = []
             detailOriginPage = page
+            detailFromHomeResume = page == "home" && !fromHero && !fromHomeRecent
         }
-        openDetail(item, preferredSeasonID: preserveSeason, episodeContext: existingContext,
-                   presentation: detail?.id == item.id ? seriesPresentation : SeriesPresentation(),
-                   preflighted: preflighted, fromHero: detail?.id == item.id ? detailFromHero : fromHero)
+        openDetail(location, preflighted: preflighted)
     }
     var detailBackTitle: String {
         if seriesPresentation.showsAll && seriesPresentation.returnsToPreview { return "返回剧集" }
@@ -1474,7 +2922,7 @@ final class ApplicationModel: ObservableObject {
     func goBackFromDetail() {
         guard !terminating, detail != nil else { return }
         if seriesPresentation.showsAll && seriesPresentation.returnsToPreview {
-            if canRestore(browseHistory.back.last), browseHistory.back.last?.detail?.item.id == detail?.id {
+            if browserNavigationAllowed, canRestore(browseHistory.back.last), browseHistory.back.last?.detail?.item.id == detail?.id {
                 _ = browseHistory.stepBack(from: currentBrowseVisit)
             }
             seriesPresentation.showsAll = false
@@ -1486,67 +2934,89 @@ final class ApplicationModel: ObservableObject {
         defer { applyingBrowserNavigation = false }
         cancelResumeWatching()
         if let previous = detailHistory.popLast() {
-            restoreDetail(previous)
+            openDetail(previous)
         } else {
             let origin = detailOriginPage
             dismissDetail()
             page = origin
         }
     }
-    private func restoreDetail(_ location: DetailLocation) {
-        openDetail(location.item, preferredSeasonID: location.seasonID, episodeContext: location.sequence,
-                   presentation: location.seriesPresentation, fromHero: location.fromHero)
+
+    // A saved UUID can outlive its account or server route. Display labels
+    // alone do not change access. Re-login cancels the visit in activateSelection.
+    private func acceptsDetailResponse(from requested: ServerConnection) -> Bool {
+        guard browserSessionAvailable, canBrowseCurrentMedia, var current = connection else { return false }
+        current.name = requested.name
+        current.username = requested.username
+        return current == requested
     }
-    private func openDetail(_ item: MediaItem, preferredSeasonID: String?, episodeContext: EpisodeSequence?,
-                            presentation: SeriesPresentation = SeriesPresentation(), preflighted: Bool = false,
-                            fromHero: Bool) {
+
+    private func openDetail(_ location: DetailLocation, preflighted: Bool = false) {
         guard !terminating else { return }
         endToolbarRefresh()
         detailTask?.cancel(); detailTask = nil
-        let existingContext = episodeContext
+        let item = location.item
+        let existingContext = location.sequence
         detailEpisodeSequence = item.type == "Episode" && existingContext?.orderedEpisodes.contains(where: { $0.id == item.id }) == true ? existingContext : nil
-        detailMetadataID = preflighted ? nil : item.id
-        detail = item; detailFromHero = fromHero; detailLoading = !preflighted
+        windowChanges.detailMetadataID = preflighted ? nil : item.id
+        detail = item; detailFromHero = location.fromHero; detailLoading = !preflighted
         let requestID = UUID(); detailGeneration = requestID
         resetSeries()
-        seriesPresentation = presentation
+        if seriesPresentation != location.seriesPresentation { seriesPresentation = location.seriesPresentation }
         // Only a validated, just-fetched playback choice can bypass enrichment.
         // A second response missing versions must not erase that choice.
         if preflighted { return }
         guard let connection else { detailLoading = false; return }
-        if item.type == "Series" { loadSeries(item.id, connection: connection, preferredSeasonID: preferredSeasonID) }
+        if item.type == "Series" {
+            pendingSeries = (connection, location)
+            loadSeries(item.id, connection: connection)
+        }
         detailTask = Task {
-            defer { if detailGeneration == requestID { detailTask = nil } }
+            defer {
+                if detailGeneration == requestID {
+                    detailTask = nil
+                    detailLoading = false
+                }
+            }
             do {
                 try Task.checkCancellation()
                 guard !terminating else { return }
                 let full = try await client(for: connection).item(id: item.id)
                 try Task.checkCancellation()
-                guard !terminating, detailGeneration == requestID, saved.selectedID == connection.id else { return }
+                guard detailGeneration == requestID, acceptsDetailResponse(from: connection) else { return }
                 guard applyDetailReadback(full, for: item) else {
                     throw MediaServerError.invalidResponse
                 }
-                detailLoading = false
             } catch is CancellationError { }
             catch {
-                guard !terminating, detailGeneration == requestID, saved.selectedID == connection.id else { return }
+                guard detailGeneration == requestID, acceptsDetailResponse(from: connection) else { return }
+                diagnostics.record(.detail, error: error)
                 discardDeniedBrowseHistory(error)
-                errorMessage = error.localizedDescription; detailLoading = false
+                errorMessage = error.localizedDescription
             }
         }
     }
     private func resetSeries() {
         seriesTask?.cancel(); seriesTask = nil
-        seriesGeneration = UUID(); displayedSequence = nil
-        seasons = []; episodes = []; selectedSeasonID = ""; seriesLoading = false; seriesError = nil
-        seriesPresentation = SeriesPresentation()
+        seriesGeneration = UUID(); displayedSequence = nil; pendingSeries = nil
+        if !seasons.isEmpty { seasons = [] }
+        if !episodes.isEmpty { episodes = [] }
+        if !selectedSeasonID.isEmpty { selectedSeasonID = "" }
+        if seriesLoading { seriesLoading = false }
+        if seriesError != nil { seriesError = nil }
+        if seriesPresentation != SeriesPresentation() { seriesPresentation = SeriesPresentation() }
     }
-    private func loadSeries(_ seriesID: String, connection: ServerConnection, preferredSeasonID: String?) {
+    private func loadSeries(_ seriesID: String, connection: ServerConnection) {
         guard !terminating else { return }
         seriesTask?.cancel()
         let requestID = UUID(); seriesGeneration = requestID; seriesLoading = true
         seriesTask = Task {
-            defer { if seriesGeneration == requestID { seriesTask = nil } }
+            defer {
+                if seriesGeneration == requestID {
+                    seriesTask = nil
+                    seriesLoading = false
+                }
+            }
             do {
                 try Task.checkCancellation()
                 guard !terminating else { return }
@@ -1555,29 +3025,63 @@ final class ApplicationModel: ObservableObject {
                 async let loadedEpisodes = api.episodes(seriesID: seriesID, seasonID: nil)
                 let (newSeasons, allEpisodes) = try await (loadedSeasons, loadedEpisodes)
                 try Task.checkCancellation()
-                guard !terminating, seriesGeneration == requestID, detail?.id == seriesID, saved.selectedID == connection.id else { return }
+                guard seriesGeneration == requestID, detail?.id == seriesID, detail?.type == "Series",
+                      acceptsDetailResponse(from: connection), let location = currentDetailLocation else { return }
                 let sequence = EpisodeSequence(seriesID: seriesID, episodes: allEpisodes, seasons: newSeasons)
+                pendingSeries = nil
                 displayedSequence = sequence; seasons = newSeasons
                 let selection: String
-                if let preferredSeasonID, preferredSeasonID.isEmpty || newSeasons.contains(where: { $0.id == preferredSeasonID }) { selection = preferredSeasonID }
-                else { selection = newSeasons.first?.id ?? "" }
+                if let preferredSeasonID = location.seasonID,
+                   preferredSeasonID.isEmpty || newSeasons.contains(where: { $0.id == preferredSeasonID }) {
+                    selection = preferredSeasonID
+                } else if let sourceEpisode = location.sourceEpisode {
+                    let matches = allEpisodes.filter { $0.id == sourceEpisode.id }
+                    if matches.count == 1, matches[0].matchesPlaybackTarget(sourceEpisode) {
+                        selection = EpisodeNavigationPresentation.seasonID(for: sourceEpisode.id, in: sequence)
+                    } else {
+                        selection = ""
+                    }
+                } else { selection = newSeasons.first?.id ?? "" }
                 selectedSeasonID = selection
                 episodes = selection.isEmpty ? sequence.orderedEpisodes : sequence.episodes(in: selection)
-                seriesLoading = false
+                restoreSeriesPreview(seriesPresentation, from: location.sequence)
             } catch is CancellationError { }
             catch {
-                guard !terminating, seriesGeneration == requestID, saved.selectedID == connection.id else { return }
-                seriesError = error.localizedDescription; seriesLoading = false
+                guard seriesGeneration == requestID, detail?.id == seriesID,
+                      acceptsDetailResponse(from: connection) else { return }
+                diagnostics.record(.detail, error: error)
+                seriesError = error.localizedDescription
             }
         }
     }
     var previewEpisode: MediaItem? {
         episodes.first { $0.id == seriesPresentation.selectedEpisodeID }
     }
+    var hasSeasonPicker: Bool {
+        !seasons.isEmpty && (seasons.count != 1 || displayedSequence?.hasSingleCompleteSeason != true)
+    }
     // The series header follows the complete sequence even while the shelf
     // previews a different episode or is filtered to another season.
     var seriesResumeCandidate: MediaItem? { displayedSequence?.resumeCandidate }
     var seriesPlaybackCandidate: MediaItem? { previewEpisode ?? seriesResumeCandidate }
+
+    /// Navigate within the authoritative sequence. A stale button must not move
+    /// a different account, series or newly refreshed playback target.
+    @discardableResult
+    func locateSeriesEpisode(seriesID: String, episodeID: String, connectionID: UUID) -> Bool {
+        guard !terminating, canBrowseCurrentMedia, connection?.id == connectionID,
+              detail?.type == "Series", detail?.id == seriesID,
+              !detailLoading, !seriesLoading, seriesError == nil, !isToolbarRefreshing,
+              !launchingPlayback, resumeLoadingID == nil, !userStateBusy, !userStateNeedsRefresh,
+              let sequence = displayedSequence, sequence.seriesID == seriesID,
+              let candidate = sequence.resumeCandidate, candidate.id == episodeID else { return false }
+        let season = EpisodeNavigationPresentation.seasonID(for: episodeID, in: sequence)
+        // Record the original all-episodes visit before changing its season.
+        if seriesPresentation.showsAll && seriesPresentation.returnsToPreview { goBackFromDetail() }
+        selectSeason(season)
+        preview(candidate)
+        return previewEpisode?.id == episodeID
+    }
 
     func showAllEpisodes() {
         guard detail?.type == "Series", !seriesPresentation.showsAll else { return }
@@ -1613,29 +3117,35 @@ final class ApplicationModel: ObservableObject {
             browseHistory.returnFromDetail(currentBrowseVisit, to: seriesID, on: detailOriginPage)
             let previous = detailHistory[index]
             detailHistory.removeSubrange(index...)
-            restoreDetail(previous)
+            openDetail(previous)
             seriesPresentation.showsAll = true
             return
         }
         detailTask?.cancel()
-        detailMetadataID = nil
+        windowChanges.detailMetadataID = nil
         let requestID = UUID(); detailGeneration = requestID; detailLoading = true
         detailTask = Task {
-            defer { if detailGeneration == requestID { detailTask = nil } }
+            defer {
+                if detailGeneration == requestID {
+                    detailTask = nil
+                    detailLoading = false
+                }
+            }
             do {
                 try Task.checkCancellation()
                 guard !terminating else { return }
                 let series = try await client(for: connection).item(id: seriesID)
                 try Task.checkCancellation()
-                guard !terminating, detailGeneration == requestID, saved.selectedID == connection.id else { return }
+                guard detailGeneration == requestID, acceptsDetailResponse(from: connection) else { return }
                 guard series.id == seriesID, series.type == "Series" else { throw MediaServerError.invalidResponse }
                 if let commitResolved { commitResolved(series) }
                 else { showDetail(series) }
                 if detail?.id == seriesID { seriesPresentation.showsAll = true }
             } catch is CancellationError { }
             catch {
-                guard !terminating, detailGeneration == requestID, saved.selectedID == connection.id else { return }
-                detailLoading = false; errorMessage = error.localizedDescription
+                guard detailGeneration == requestID, acceptsDetailResponse(from: connection) else { return }
+                diagnostics.record(.detail, error: error)
+                errorMessage = error.localizedDescription
             }
         }
     }
@@ -1651,7 +3161,11 @@ final class ApplicationModel: ObservableObject {
         cancelResumeWatching()
         detailTask?.cancel(); detailTask = nil
         detailHistory = []
-        detailGeneration = UUID(); detail = nil; detailLoading = false; detailEpisodeSequence = nil; resetSeries()
+        detailGeneration = UUID()
+        if detail != nil { detail = nil }
+        if detailLoading { detailLoading = false }
+        detailEpisodeSequence = nil
+        resetSeries()
     }
     /// Resolve a browser resume intent without taking ownership of the current
     /// playback session. Only a definite target/version may replace that session.
@@ -1703,10 +3217,10 @@ final class ApplicationModel: ObservableObject {
                     displayError("服务器返回的内容与所选条目不符，请刷新后重试。")
                     return
                 }
-                let fresh = Self.preservingKnownVersionChoice(in: response, from: target)
+                let fresh = Self.preservingKnownPlaybackMetadata(in: response, from: target)
                 // With no declared versions, PlaybackInfo can still negotiate.
                 // With a declared but unusable cut, preserve the active player.
-                if Self.requiresVersionChoice(fresh) {
+                if fresh.requiresExplicitPlaybackVersion {
                     showDetail(fresh, preflighted: true)
                     if let sequence { detailEpisodeSequence = sequence }
                     detailStartsFromBeginning = fromBeginning
@@ -1725,10 +3239,10 @@ final class ApplicationModel: ObservableObject {
             } catch is CancellationError { }
             catch {
                 guard resumeIntentIsCurrent(requestID, connection: connection) else { return }
-                if let denied = error as? MediaServerError,
-                   denied == .httpStatus(401) || denied == .httpStatus(403) {
-                    discardDeniedBrowseHistory(denied)
-                    displayError(denied.localizedDescription)
+                diagnostics.record(.playbackPreparation, error: error)
+                discardDeniedBrowseHistory(error)
+                guard resumeIntentIsCurrent(requestID, connection: connection) else {
+                    displayError(error.localizedDescription)
                     return
                 }
                 showDetail(item)
@@ -1737,16 +3251,29 @@ final class ApplicationModel: ObservableObject {
             }
         }
     }
-    private static func requiresVersionChoice(_ item: MediaItem) -> Bool {
-        item.mediaSources.count > 1 || item.mediaSources.first.map(MediaServerClient.isPlaybackCandidate) == false
+
+    // Keep the known coordinates after validating identity. Otherwise one
+    // sparse response could hide an episode reassignment on the next read.
+    private static func preservingEpisodeIdentity(in response: MediaItem, from target: MediaItem) -> MediaItem {
+        guard response.type == "Episode" else { return response }
+        var result = response
+        result.seriesID = response.seriesID ?? target.seriesID
+        result.seasonID = response.seasonID ?? target.seasonID
+        result.parentID = response.parentID ?? target.parentID
+        result.parentIndexNumber = response.parentIndexNumber ?? target.parentIndexNumber
+        result.indexNumber = response.indexNumber ?? target.indexNumber
+        result.indexNumberEnd = response.indexNumberEnd ?? target.indexNumberEnd
+        return result
     }
 
-    // After identity validation, an omitted source list cannot make a known
-    // ambiguous or unusable version safe to autoplay. Keep all other fresh fields.
-    private static func preservingKnownVersionChoice(in response: MediaItem, from target: MediaItem) -> MediaItem {
-        guard response.isPlayable, response.mediaSources.isEmpty, requiresVersionChoice(target) else { return response }
-        var result = response
-        result.mediaSources = target.mediaSources
+    // An omitted source list cannot make a known ambiguous or unusable
+    // version safe to autoplay. Keep all other fresh fields.
+    private static func preservingKnownPlaybackMetadata(in response: MediaItem, from target: MediaItem) -> MediaItem {
+        var result = preservingEpisodeIdentity(in: response, from: target)
+        if response.isPlayable, response.mediaSources.isEmpty, target.requiresExplicitPlaybackVersion {
+            result.mediaSources = target.mediaSources
+            result.requiresVersionReadback = target.requiresVersionReadback
+        }
         return result
     }
 
@@ -1762,17 +3289,21 @@ final class ApplicationModel: ObservableObject {
               Self.matchesItemIdentity(target, response: response, sequence: detailEpisodeSequence, current: current) else {
             return false
         }
-        detail = Self.preservingKnownVersionChoice(in: response, from: current)
+        let updated = Self.preservingKnownPlaybackMetadata(in: response, from: current)
+        if updated != current { detail = updated }
         return true
     }
 
     private static func matchesItemIdentity(_ target: MediaItem, response: MediaItem, sequence: EpisodeSequence?,
                                             current: MediaItem? = nil) -> Bool {
-        guard response.id == target.id, response.type == target.type else { return false }
-        if let current, current.id != target.id || current.type != target.type { return false }
-        guard target.type == "Episode" else { return true }
-        let seriesIDs = [sequence?.seriesID, target.seriesID, response.seriesID, current?.seriesID].compactMap { $0 }
-        return Set(seriesIDs).count <= 1
+        guard response.matchesPlaybackTarget(target) else { return false }
+        // A partial response can omit the very field on which two earlier
+        // snapshots disagree. Compare all known pairs before accepting it.
+        if let current {
+            guard current.matchesPlaybackTarget(target), response.matchesPlaybackTarget(current) else { return false }
+        }
+        guard target.type == "Episode", let seriesID = sequence?.seriesID else { return true }
+        return [target.seriesID, response.seriesID, current?.seriesID].allSatisfy { $0 == nil || $0 == seriesID }
     }
 
     private func resumeIntentIsCurrent(_ requestID: UUID, connection: ServerConnection) -> Bool {
@@ -1781,7 +3312,8 @@ final class ApplicationModel: ObservableObject {
             && !revokingConnections.contains(connection.id)
     }
     private func clearResumePreflight() {
-        resumeGeneration = UUID(); resumeTask?.cancel(); resumeTask = nil; resumeLoadingID = nil
+        resumeGeneration = UUID(); resumeTask?.cancel(); resumeTask = nil
+        if resumeLoadingID != nil { resumeLoadingID = nil }
     }
     private func cancelResumeWatching() {
         clearResumePreflight()
@@ -1810,9 +3342,17 @@ final class ApplicationModel: ObservableObject {
         let manualSwitchID: UUID?
         let playbackDefaults: ApplicationPreferences
     }
+    private func cancelRevokedBrowserPlayback() {
+        // Player-owned switches and automatic continuation can also present a
+        // recovery prompt. Only the browser's pending launch depends on this list.
+        if preparingBrowserPlayback == playbackGeneration ||
+            (recoveryPrompt?.generation == playbackGeneration && recoveryPrompt?.continuationOwner == nil) {
+            invalidatePlaybackIntent()
+        }
+    }
     /// Invalidate synchronously before awaiting a stop, metadata request, or window close.
     private func invalidatePlaybackIntent() {
-        clearResumePreflight(); resumePlaybackIntent = nil
+        clearResumePreflight(); resumePlaybackIntent = nil; preparingBrowserPlayback = nil
         playbackGeneration = UUID(); recoveryPrompt = nil; launchingPlayback = false
         playbackOpeningScreen = nil
         player?.cancelAutomaticContinuation()
@@ -1858,7 +3398,8 @@ final class ApplicationModel: ObservableObject {
 
     func requestPlayback(_ item: MediaItem, mode: PlaybackMode = .automatic, mediaSourceID: String? = nil,
                          fromBeginning: Bool = false, resolvedSequence: EpisodeSequence? = nil, openingScreen: NSRect? = nil) {
-        guard let connection, canBrowseCurrentMedia, item.isPlayable, !terminating, !userStateBusy, !userStateNeedsRefresh else { return }
+        guard let connection, canBrowseCurrentMedia, item.isPlayable, !item.requiresVersionReadback,
+              !terminating, !userStateBusy, !userStateNeedsRefresh else { return }
         if detailStartsFromBeginning, detail?.id == item.id { detailStartsFromBeginning = false }
         if !fromBeginning, let active = player, active.isActive,
            active.connection.id == connection.id, active.item.id == item.id,
@@ -1873,6 +3414,7 @@ final class ApplicationModel: ObservableObject {
         // Capture the launching display before metadata fetches or a recovery prompt can change focus.
         playbackOpeningScreen = openingScreen ?? Self.currentPlaybackScreen
         let requestID = playbackGeneration; launchingPlayback = true
+        preparingBrowserPlayback = requestID
         let defaults = applicationPreferences
         Task { await preparePlayback(item, connection: connection, mode: mode, mediaSourceID: mediaSourceID,
                                      fromBeginning: fromBeginning, sequence: sequence, requestID: requestID,
@@ -1891,6 +3433,7 @@ final class ApplicationModel: ObservableObject {
         defer {
             if playbackGeneration == requestID {
                 launchingPlayback = false
+                preparingBrowserPlayback = nil
                 if resumePlaybackIntent == requestID { resumeLoadingID = nil }
             }
             if let manualSwitchID, continuationOwner?.isEpisodeSwitchCurrent(manualSwitchID) == true,
@@ -1911,13 +3454,14 @@ final class ApplicationModel: ObservableObject {
             let api = try client(for: connection)
             // A shelf restart just fetched the authoritative episode. Unlike a
             // resume, it never needs the previous player's final stop position.
-            let full: MediaItem
-            if fromBeginning && resumePlaybackIntent == requestID { full = item }
-            else { full = try await api.item(id: item.id) }
+            let response: MediaItem
+            if fromBeginning && resumePlaybackIntent == requestID { response = item }
+            else { response = try await api.item(id: item.id) }
             guard isCurrent() else { return }
-            guard Self.matchesPlaybackTarget(item, response: full, sequence: sequence) else { throw MediaServerError.invalidResponse }
+            guard Self.matchesPlaybackTarget(item, response: response, sequence: sequence) else { throw MediaServerError.invalidResponse }
+            let full = Self.preservingEpisodeIdentity(in: response, from: item)
             var context = sequence
-            if full.type == "Episode", context == nil, let seriesID = full.seriesID ?? item.seriesID {
+            if full.type == "Episode", context == nil, let seriesID = full.seriesID {
                 // Navigation is optional: a server without a usable series index can still play this episode.
                 do {
                     async let allEpisodes = api.episodes(seriesID: seriesID, seasonID: nil)
@@ -1956,9 +3500,13 @@ final class ApplicationModel: ObservableObject {
                                 continuationOwner: continuationOwner, manualSwitchID: manualSwitchID, playbackDefaults: defaults)
         } catch {
             if isCurrent() {
+                diagnostics.record(continuationOwner == nil ? .playbackPreparation : .episode, error: error)
                 if let continuationOwner {
                     continuationOwner.nextEpisodeMessage = "切换未能完成，可在播放器中重新选集。"
-                } else { errorMessage = error.localizedDescription }
+                } else {
+                    discardDeniedBrowseHistory(error)
+                    errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -1979,6 +3527,7 @@ final class ApplicationModel: ObservableObject {
         prompt.continuationOwner?.episodeRecoveryChoice = nil
         prompt.continuationOwner?.onChooseEpisodeRecovery = nil
         prompt.continuationOwner?.onCancelEpisodeRecovery = nil
+        if prompt.continuationOwner == nil { preparingBrowserPlayback = prompt.generation }
         launchingPlayback = true
         Task {
             await startPlayback(prompt.item, connection: prompt.connection, mode: prompt.mode, mediaSourceID: prompt.mediaSourceID,
@@ -1989,7 +3538,7 @@ final class ApplicationModel: ObservableObject {
             if let switchID = prompt.manualSwitchID, prompt.continuationOwner?.isEpisodeSwitchCurrent(switchID) == true {
                 prompt.continuationOwner?.cancelEpisodeSwitch()
             }
-            if playbackGeneration == prompt.generation { launchingPlayback = false }
+            if playbackGeneration == prompt.generation { launchingPlayback = false; preparingBrowserPlayback = nil }
         }
     }
     private func startPlayback(_ item: MediaItem, connection: ServerConnection, mode: PlaybackMode, mediaSourceID: String?, ticks: Int64,
@@ -2000,19 +3549,24 @@ final class ApplicationModel: ObservableObject {
         guard continuationIsCurrent(continuationOwner, manualSwitchID: manualSwitchID) else { return }
         // From this point the playback window, rather than the browsing page, owns
         // the intent. Returning to the library must not cancel its future episodes.
+        preparingBrowserPlayback = nil
         if resumePlaybackIntent == requestID { resumePlaybackIntent = nil; resumeLoadingID = nil }
         let startTicks = ResumeRewindPolicy.startTicks(ticks, seconds: playbackDefaults.resumeRewindSeconds,
                                                      isContinuation: continuationOwner != nil)
         if let playbackLauncher {
+            retireEarlierScans(for: connection)
             await playbackLauncher(item, connection, mode, mediaSourceID, startTicks)
             return
         }
         do {
             let api = try client(for: connection)
-            let controller = NativePlaybackController(item: item, connection: connection, client: api, mediaSourceID: mediaSourceID, applicationPreferences: playbackDefaults) { [weak self] ticks, confirmed in
+            let controller = NativePlaybackController(item: item, connection: connection, client: api,
+                mediaSourceID: mediaSourceID, applicationPreferences: playbackDefaults,
+                diagnostics: diagnostics) { [weak self] ticks, confirmed in
                 self?.saveRecovery(item: item.id, connection: connection, ticks: ticks, confirmed: confirmed) ?? false
             }
             controller.preferenceAccess = playbackPreferencesAccess(item: item.id, connection: connection)
+            bindControlLayout(to: controller)
             controller.updateInterfacePreferences(applicationPreferences)
             controller.configureSeriesSkip(seriesPlaybackPreferencesAccess(item: item, sequence: sequence, connection: connection))
             controller.autoPlayNextEpisode = autoPlayNext
@@ -2055,19 +3609,37 @@ final class ApplicationModel: ObservableObject {
                     guard let self, self.player === closedController else { return }
                     self.flushPlaybackVolume()
                     self.invalidatePlaybackIntent(); self.player = nil; self.playerWindow = nil
-                    if self.connection?.id == connection.id { self.refresh(preservingHomeRecommendations: true) }
+                    if self.canBrowseCurrentMedia, self.connection?.serverID == connection.serverID,
+                       self.connection?.userID == connection.userID,
+                       self.playbackReadbacks[api.identity(for: closedController.item)] == nil {
+                        self.revalidateAfterMediaChange(.progress)
+                    }
                     NSApplication.shared.windows.first { $0.title == "Seat" }?.makeKeyAndOrderFront(nil)
                 })
                 playerWindow = window; window.showWindow(nil); window.window?.makeKeyAndOrderFront(nil)
             }
-            await controller.load(mode: mode, mediaSourceID: mediaSourceID, startTicks: startTicks)
+            // Only a current, automatic continuation can consume the optional
+            // prefix. Fresh metadata, recovery and the normal plan still win.
+            let preload = manualSwitchID == nil && applicationPreferences.preloadNextEpisode
+                ? continuationOwner?.episodePreloader.take(for: item, connection: connection) : nil
+            await controller.load(mode: mode, mediaSourceID: mediaSourceID, startTicks: startTicks, preload: preload)
         } catch {
             if playbackIntentIsCurrent(requestID, connection: connection) {
+                diagnostics.record(continuationOwner == nil ? .playbackPreparation : .episode, error: error)
                 if let continuationOwner { continuationOwner.nextEpisodeMessage = "切换未能完成，可在播放器中重新选集。" }
                 else { errorMessage = error.localizedDescription }
             }
         }
     }
+    func bindControlLayout(to controller: NativePlaybackController) {
+        controller.onSetControlLayout = { [weak self, weak controller] layout in
+            guard let self, let controller, self.player === controller else { return false }
+            var current = self.applicationPreferences
+            current.controlLayout = layout
+            return self.updateApplicationPreferences(current)
+        }
+    }
+
     /// Called only after this episode's final progress write and engine teardown complete.
     func advanceEpisode(after controller: NativePlaybackController, sequence: EpisodeSequence?, requestID: UUID) async {
         guard !userStateBlocksPlayback(for: controller.connection), player === controller, controller.item.type == "Episode", controller.autoPlayNextEpisode, controller.canAutomaticallyContinue,
@@ -2081,6 +3653,8 @@ final class ApplicationModel: ObservableObject {
             return
         }
         launchingPlayback = true
+        controller.loadingNextEpisode = true
+        defer { controller.loadingNextEpisode = false }
         await preparePlayback(next, connection: controller.connection, mode: controller.requestedMode, mediaSourceID: nil,
                               fromBeginning: false, sequence: sequence, requestID: requestID,
                               reuseWindow: true, autoPlayNext: controller.autoPlayNextEpisode, continuationOwner: controller)
@@ -2202,11 +3776,11 @@ final class ApplicationModel: ObservableObject {
         if player?.connection.id == id || saved.selectedID == id { invalidatePlaybackIntent() }
         revokingConnections.insert(id)
         defer { revokingConnections.remove(id) }
-        if saved.selectedID == id { invalidateServerBrowse() }
-        if userStateConnectionID == id { userStateTask?.cancel(); await userStateTask?.value }
+        if saved.selectedID == id { invalidateContinuingSnapshot(); invalidateServerBrowse() }
+        if userStateWrite?.connection.id == id { userStateTask?.cancel(); await userStateTask?.value }
         if saved.selectedID == id {
             generation = UUID(); detailGeneration = UUID(); playbackGeneration = UUID()
-            libraryDiscovery = .idle
+            windowChanges.libraryDiscovery = .idle
             browseTask?.cancel(); continuingLoading = false
         }
         if recoveryPrompt?.connection.id == id { recoveryPrompt = nil }
@@ -2218,7 +3792,7 @@ final class ApplicationModel: ObservableObject {
         do { try write(candidate) }
         catch {
             displayError(error.localizedDescription)
-            if saved.selectedID == id { loading = false; catalogLoading = false; detailLoading = false; launchingPlayback = false }
+            if saved.selectedID == id { loading = false; windowChanges.catalogLoad = .idle; detailLoading = false; launchingPlayback = false }
             return
         }
         saved = candidate
@@ -2227,9 +3801,10 @@ final class ApplicationModel: ObservableObject {
             posterRevision = UUID()
             invalidateWindowPalette()
             browseHistory = BrowseHistory()
+            browseLevel = .root
             dismissDetail()
             libraries = []; items = []; continuing = []; clearHomeRecommendations()
-            loading = false; catalogLoading = false; launchingPlayback = false
+            loading = false; windowChanges.catalogLoad = .idle; launchingPlayback = false
             total = 0; catalogComplete = false; catalogFailed = false
             displayError("已撤销此服务器的证书信任。重新登录时将再次验证证书。")
         }
@@ -2243,8 +3818,8 @@ final class ApplicationModel: ObservableObject {
         guard !revokingConnections.contains(id) else { return }
         revokingConnections.insert(id)
         defer { revokingConnections.remove(id) }
-        if saved.selectedID == id { invalidateServerBrowse() }
-        if userStateConnectionID == id { userStateTask?.cancel(); await userStateTask?.value }
+        if saved.selectedID == id { invalidateContinuingSnapshot(); invalidateServerBrowse() }
+        if userStateWrite?.connection.id == id { userStateTask?.cancel(); await userStateTask?.value }
         if player?.connection.id == id || saved.selectedID == id { invalidatePlaybackIntent() }
         if player?.connection.id == id { await player?.stop(); playerWindow?.close() }
         guard let removed = saved.connections.first(where: { $0.id == id }) else { return }
@@ -2278,15 +3853,26 @@ final class ApplicationModel: ObservableObject {
         invalidateWindowPalette()
         deniedCatalogScopes.removeAll()
         browseHistory = BrowseHistory()
+        browseLevel = .root
         dismissDetail()
         generation = UUID(); detailGeneration = UUID(); playbackGeneration = UUID()
         resolvingBrowsingLocation = true; startupResolutionPending = false
         selectedLibraryID = ""; page = "home"; clearLibraryFilters()
         libraries = []; items = []; continuing = []; detail = nil; total = 0; catalogComplete = false; catalogFailed = false
         resolvingBrowsingLocation = false
-        refresh()
+        refresh(automatic: true)
     }
     func shutdown() async {
+        settledHomeRefresh?.cancel()
+        settledHomeRefresh = nil
+        pendingHomeCheck = nil
+        // The final persist below includes any pending tab change.
+        locationSaveTask?.cancel()
+        locationSaveTask = nil
+        for job in playbackReadbacks.values { job.task.cancel() }
+        playbackReadbacks.removeAll()
+        invalidateContinuingSnapshot()
+        clearHomeContinuing()
         invalidateServerBrowse()
         terminating = true; invalidatePlaybackIntent(); browseTask?.cancel(); generation = UUID()
         // Invalidate before the first await. Even a completed transport callback
@@ -2294,9 +3880,11 @@ final class ApplicationModel: ObservableObject {
         detailGeneration = UUID(); seriesGeneration = UUID()
         detailTask?.cancel(); detailTask = nil
         seriesTask?.cancel(); seriesTask = nil
-        libraryDiscovery = .idle
-        loading = false; catalogLoading = false; continuingLoading = false; detailLoading = false; seriesLoading = false
+        windowChanges.libraryDiscovery = .idle
+        loading = false; windowChanges.catalogLoad = .idle; continuingLoading = false; detailLoading = false; seriesLoading = false
         await userStateTask?.value
         await player?.stop(); flushPlaybackVolume(); try? persist()
+        await continuingCache?.flush()
+        await diagnostics.finish()
     }
 }

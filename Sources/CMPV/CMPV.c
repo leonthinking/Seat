@@ -1,12 +1,28 @@
 #include "CMPV.h"
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
+#if __has_include(<mpv/stream_cb.h>)
+#include <mpv/stream_cb.h>
+#else
+// The pinned libmpv 0.41 SDK exports the stream API but packages only
+// client.h and the render headers. cancel_fn is present since API 1.106.
+typedef struct {
+    void *cookie;
+    int64_t (*read_fn)(void *, char *, uint64_t);
+    int64_t (*seek_fn)(void *, int64_t);
+    int64_t (*size_fn)(void *);
+    void (*close_fn)(void *);
+    void (*cancel_fn)(void *);
+} mpv_stream_cb_info;
+extern int mpv_stream_cb_add_ro(mpv_handle *, const char *, void *,
+                                int (*)(void *, char *, mpv_stream_cb_info *));
+#endif
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 int seat_mpv_available(void) { return 1; }
 typedef struct { const char *name; mpv_format format; int valid; double number; int flag; char *string; } cached_property;
-#define PROPERTY_COUNT 26
+#define PROPERTY_COUNT 28
 #define AUDIO_LEVEL_REPLY UINT64_MAX
 #define RENDERER_MUTE_PROPERTY_ID 24
 #define TRACK_PROPERTY_ID 1001
@@ -21,7 +37,7 @@ typedef struct {
     enum level_action pending;
 } audio_level;
 
-struct seat_mpv { audio_level level; mpv_handle *handle; mpv_render_context *render; void *render_callback_context; seat_mpv_callback release_render_callback; uint64_t rendered_frames; int frame_pending; uint64_t command_sequence; uint64_t stop_command; int audio_pts_pending, renderer_mute_read_pending; cached_property properties[PROPERTY_COUNT]; seat_mpv_track *tracks; int track_count; seat_mpv_chapter *chapters; int chapter_count; track_command_result track_commands[TRACK_COMMAND_SLOTS]; };
+struct seat_mpv { audio_level level; mpv_handle *handle; mpv_render_context *render; void *render_callback_context; seat_mpv_callback release_render_callback; uint64_t rendered_frames; int frame_pending; uint64_t command_sequence; uint64_t stop_command; int audio_pts_pending, renderer_mute_read_pending; cached_property properties[PROPERTY_COUNT]; seat_mpv_track *tracks; int track_count; seat_mpv_chapter *chapters; int chapter_count; track_command_result track_commands[TRACK_COMMAND_SLOTS]; seat_mpv_preview_stream preview; };
 static cached_property *find_property(seat_mpv *e, const char *name) {
     for (int i=0;i<PROPERTY_COUNT;i++) if(e->properties[i].name && strcmp(e->properties[i].name,name)==0) return &e->properties[i];
     return NULL;
@@ -38,9 +54,9 @@ int seat_mpv_initialize(seat_mpv *e) {
     int result=mpv_initialize(e->handle);
     if(result<0) return result;
     const char *names[PROPERTY_COUNT]={"time-pos","duration","pause","paused-for-cache","seeking","eof-reached","video-params/w","video-params/h","video-format","audio-codec-name","hwdec-current","audio-out-params/samplerate","audio-out-params/channel-count","audio-pts","volume","idle-active","current-ao","aid","sid","sub-text","speed","audio-pitch-correction","cache-speed","ao-mute",
-                                      "video-out-params/aspect","video-out-params/rotate"};
+                                      "video-out-params/aspect","video-out-params/rotate","seekable","partially-seekable"};
     mpv_format formats[PROPERTY_COUNT]={MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,
-                                        MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE};
+                                        MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG};
     for(int i=0;i<PROPERTY_COUNT;i++) {
         e->properties[i].name=names[i]; e->properties[i].format=formats[i];
         result=mpv_observe_property(e->handle,(uint64_t)i+1,names[i],formats[i]);
@@ -349,3 +365,41 @@ void seat_mpv_render_destroy(seat_mpv *e) {
     }
 }
 void seat_mpv_destroy(seat_mpv *e) { if(e) { seat_mpv_render_destroy(e); mpv_terminate_destroy(e->handle); clear_tracks(e); clear_chapters(e); for(int i=0;i<PROPERTY_COUNT;i++) free(e->properties[i].string); free(e); } }
+
+static void preview_close(void *context) { /* Owned by the preview session. */ }
+static int preview_open(void *user, char *uri, mpv_stream_cb_info *info) {
+    seat_mpv_preview_stream *s = user;
+    if (strcmp(uri, "seatpreview://source") != 0) return MPV_ERROR_LOADING_FAILED;
+    *info = (mpv_stream_cb_info){
+        .cookie = s->context, .read_fn = s->read, .seek_fn = s->seek, .size_fn = s->size,
+        .close_fn = preview_close, .cancel_fn = s->cancel
+    };
+    return 0;
+}
+
+int seat_mpv_preview_create(seat_mpv *e, seat_mpv_preview_stream stream) {
+    if (!e || e->render || !stream.context || !stream.read || !stream.size ||
+        !stream.seek || !stream.cancel) return MPV_ERROR_INVALID_PARAMETER;
+    e->preview = stream;
+    int result = mpv_stream_cb_add_ro(e->handle, "seatpreview", &e->preview, preview_open);
+    if (result < 0) return result;
+    mpv_render_param args[] = {
+        {MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_SW}, {MPV_RENDER_PARAM_INVALID, NULL}
+    };
+    return mpv_render_context_create(&e->render, e->handle, args);
+}
+
+int seat_mpv_preview_render(seat_mpv *e, void *pixels, size_t bytes) {
+    int size[] = {SEAT_MPV_PREVIEW_WIDTH, SEAT_MPV_PREVIEW_HEIGHT}, block = 0;
+    size_t stride = size[0] * 4;
+    if (!e || !e->render || !e->preview.context || !pixels || (uintptr_t)pixels % 4 ||
+        bytes < stride * size[1]) return MPV_ERROR_INVALID_PARAMETER;
+    mpv_render_param args[] = {
+        {MPV_RENDER_PARAM_SW_SIZE, size}, {MPV_RENDER_PARAM_SW_FORMAT, "rgb0"},
+        {MPV_RENDER_PARAM_SW_STRIDE, &stride}, {MPV_RENDER_PARAM_SW_POINTER, pixels},
+        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block}, {MPV_RENDER_PARAM_INVALID, NULL}
+    };
+    int result = mpv_render_context_render(e->render, args);
+    if (result >= 0) e->frame_pending = 0;
+    return result;
+}

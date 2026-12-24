@@ -72,6 +72,26 @@ final class ServerLoginFormStateTests: XCTestCase {
         XCTAssertEqual(state.source, .ugreen)
     }
 
+    func testFailedAuthenticationRecordsOnlyTheDiagnosticCode() async throws {
+        let log = SeatErrorLog(directory: nil)
+        let diagnostics = SeatErrorRecorder(log: log)
+        let state = ServerLoginState(deviceID: "test", services: services(authenticate: { _, _ in
+            throw MediaServerError.httpStatus(401)
+        }), diagnostics: diagnostics)
+        state.addressForm.host = "private.example"
+        state.username = "private-viewer"
+        state.password = "private-secret"
+        XCTAssertTrue(state.canSubmit)
+        state.login()
+        try await waitFor { state.error != nil }
+        await diagnostics.flush()
+        let rows = try await log.lines()
+        XCTAssertEqual(rows.count, 1)
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertTrue(row.contains("登录服务器") && row.contains("HTTP 401"))
+        XCTAssertFalse(row.contains("private"))
+    }
+
     func testLoginUsesNormalizedAddressAndUsernameAndPreservesPassword() async throws {
         var submissions: [ServerLoginAttempt] = []
         let state = ServerLoginState(deviceID: "test", services: services(authenticate: { attempt, _ in

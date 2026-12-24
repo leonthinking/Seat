@@ -200,6 +200,35 @@ final class NASMediaServerTests: XCTestCase {
         }
     }
 
+    func testStaticStreamsRejectDuplicateSelectedIDBeforeFilteringOpeningRequiredSources() async throws {
+        let movie = MediaItem(id: "100", name: "Movie", type: "Movie")
+        for kind in [ServerKind.fnos, .zspace, .kinoflow] {
+            let api = client(kind)
+            var duplicate = source("selected")
+            duplicate["Path"] = "/private/media/alternate"
+            duplicate["RequiresOpening"] = true
+            let versions = [source("selected"), duplicate, source("unique")]
+            Stub.enqueue(["MediaSources": versions])
+            do {
+                _ = try await api.playbackPlan(item: movie, mediaSourceID: "selected")
+                XCTFail("\(kind) accepted a duplicate selected ID")
+            } catch { XCTAssertEqual(error as? MediaServerError, .invalidResponse) }
+
+            Stub.enqueue(["MediaSources": versions])
+            let plan = try await api.playbackPlan(item: movie, mediaSourceID: "unique")
+            XCTAssertEqual(plan.mediaSourceID, "unique")
+            XCTAssertEqual(query(URLRequest(url: plan.url))["MediaSourceId"], "unique")
+
+            // Static streams also require distinct playable IDs during automatic negotiation.
+            duplicate["RequiresOpening"] = false
+            Stub.enqueue(["MediaSources": [source("selected"), duplicate]])
+            do {
+                _ = try await api.playbackPlan(item: movie)
+                XCTFail("\(kind) negotiated duplicate playable IDs")
+            } catch { XCTAssertEqual(error as? MediaServerError, .invalidResponse) }
+        }
+    }
+
     func testUGREENUsesReturnedSameOriginPathAndNeverFollowsExternalMedia() async throws {
         let api = client(.ugreen)
         let item = MediaItem(id: "100", name: "Movie", type: "Movie")

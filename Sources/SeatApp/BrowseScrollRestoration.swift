@@ -1,10 +1,12 @@
 import AppKit
+import SeatCore
 import SwiftUI
 
 /// Process-local browsing positions. No media or account data is written to disk.
 @MainActor
 final class BrowseScrollMemory: ObservableObject {
     private var positions: [String: CGFloat] = [:]
+    private var searchScopes: [String] = []
     // Disclosure geometry is part of a detail's return position. Restoring an
     // offset against a newly collapsed synopsis would land on a different episode.
     @Published private var overviewScopes: Set<String> = []
@@ -20,8 +22,39 @@ final class BrowseScrollMemory: ObservableObject {
     func position(for scope: String) -> CGFloat? { positions[scope] }
     func record(_ position: CGFloat, for scope: String) {
         guard position.isFinite else { return }
+        // Batches get fresh IDs even when no history entry is pushed.
+        // Keep a bounded window of recent searches in both display modes.
+        if scope.hasPrefix("search|"), searchScopes.last != scope {
+            searchScopes.removeAll { $0 == scope }
+            searchScopes.append(scope)
+            if searchScopes.count > (BrowseHistory.capacity + 1) * 2 {
+                positions.removeValue(forKey: searchScopes.removeFirst())
+            }
+        }
         positions[scope] = max(0, position)
     }
+
+    static func recommendationScope(_ connection: ServerConnection, itemID: String, seasonID: String) -> String {
+        // Delimit the complete identity before the season, including opaque
+        // server IDs containing separators or sharing the same prefix.
+        let key = [connection.id.uuidString, connection.serverID, connection.userID, itemID]
+        return "recommendation|" + String(reflecting: key) + "|" + seasonID
+    }
+
+    func beginRecommendation(_ connection: ServerConnection, itemID: String) {
+        // The first season is not known until the catalog replies. Clear
+        // only this banner's detail positions, never its episode grid,
+        // an ordinary library visit, or a different account's history.
+        let prefix = Self.recommendationScope(connection, itemID: itemID, seasonID: "")
+        positions = positions.filter { !$0.key.hasPrefix(prefix) }
+    }
+}
+
+// In a flipped SwiftUI scroll view, the top of a page can be a negative
+// clip origin. Persist the distance from that top, never the raw origin.
+private extension NSClipView {
+    var browseTop: CGFloat { documentRect.minY - contentInsets.top }
+    var browseOffset: CGFloat { bounds.minY - browseTop }
 }
 
 /// Observe the real clip view so programmatic catalog replacement and nested
@@ -32,6 +65,10 @@ struct BrowseScrollRestoration: NSViewRepresentable {
     var provisionalScope: String? = nil
     let isReady: () -> Bool
     let isVisible: () -> Bool
+    // A user-initiated jump takes priority over the target season's saved
+    // position. Use the same clip view for both operations to avoid a race.
+    var revealTopRequest = 0
+    var revealTopInset: CGFloat = 0
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> Probe {
@@ -45,6 +82,7 @@ struct BrowseScrollRestoration: NSViewRepresentable {
     func updateNSView(_ view: Probe, context: Context) {
         context.coordinator.configure(memory: memory, scope: scope, provisionalScope: provisionalScope, ready: isReady, visible: isVisible)
         context.coordinator.attach(view)
+        context.coordinator.revealTop(of: view, request: revealTopRequest, inset: revealTopInset)
         DispatchQueue.main.async { [weak view, weak coordinator = context.coordinator] in
             if let view { coordinator?.attach(view) }
         }
@@ -76,10 +114,24 @@ struct BrowseScrollRestoration: NSViewRepresentable {
         private var boundsObserver: NSObjectProtocol?
         private var liveScrollObserver: NSObjectProtocol?
         private var userScrollDuringLoad: CGFloat?
+        private var lastRequest = 0
+        private weak var revealProbe: Probe?
+        private var revealInset: CGFloat = 0
+
+        func revealTop(of probe: Probe, request: Int, inset: CGFloat) {
+            guard lastRequest != request else { return }
+            lastRequest = request
+            guard request != 0, visible() else { return }
+            revealProbe = probe
+            revealInset = inset
+            needsRestore = true
+            scheduleRestoration()
+        }
 
         func configure(memory: BrowseScrollMemory, scope: String, provisionalScope: String?, ready: @escaping () -> Bool, visible: @escaping () -> Bool) {
             let nowReady = ready(), nowVisible = visible()
             if self.scope != scope {
+                revealProbe = nil
                 // Startup may discover this page's first library after the user
                 // has scrolled. Only that unassigned scope can transfer a gesture.
                 if self.scope == provisionalScope, wasVisible, nowVisible, let y = userScrollDuringLoad {
@@ -116,12 +168,13 @@ struct BrowseScrollRestoration: NSViewRepresentable {
 
         private func recordPosition() {
             guard !needsRestore, ready(), visible(), let scroll else { return }
-            memory?.record(scroll.contentView.bounds.origin.y, for: scope)
+            memory?.record(scroll.contentView.browseOffset, for: scope)
         }
 
         private func recordLiveScroll() {
             guard visible(), let scroll else { return }
-            let offset = scroll.contentView.bounds.minY
+            revealProbe = nil
+            let offset = scroll.contentView.browseOffset
             if !ready() { userScrollDuringLoad = offset }
             needsRestore = false
             memory?.record(offset, for: scope)
@@ -139,17 +192,40 @@ struct BrowseScrollRestoration: NSViewRepresentable {
 
         private func restore() {
             guard needsRestore, ready(), visible(), let scroll, let document = scroll.documentView else { return }
-            guard let desired = memory?.position(for: scope) else {
-                needsRestore = false
-                scroll.contentView.scroll(to: .zero)
-                scroll.reflectScrolledClipView(scroll.contentView)
-                return
+            let clip = scroll.contentView
+            // Layout can synchronously attach another document, deliver a
+            // reveal request, change scopes, or finish a live scroll.
+            func stillAttached() -> Bool {
+                needsRestore && ready() && visible() && self.scroll === scroll
+                    && scroll.contentView === clip && scroll.documentView === document
+            }
+            var targetsTop: Bool { revealProbe == nil && (memory?.position(for: scope) ?? 0) == 0 }
+            // A page that opens at its top needs the clip's insets, not
+            // the final height of every other page in the window. Allow
+            // pending layout within this scroll view to settle first.
+            if targetsTop {
+                scroll.layoutSubtreeIfNeeded()
+                guard stillAttached() else { scheduleRestoration(); return }
+                if targetsTop, clip.bounds.height > 0, clip.browseOffset == 0 {
+                    needsRestore = false
+                    return
+                }
             }
             // The catalog's completion notification can precede the new SwiftUI
             // document layout. Do not consume its saved position against a placeholder.
             scroll.window?.contentView?.layoutSubtreeIfNeeded()
             document.layoutSubtreeIfNeeded()
-            let maximum = max(0, document.frame.height - scroll.contentView.bounds.height)
+            guard stillAttached() else { scheduleRestoration(); return }
+            let start = clip.browseTop
+            let maximum = max(0, clip.documentRect.maxY + clip.contentInsets.bottom - clip.bounds.height - start)
+            if let probe = revealProbe, probe.enclosingScrollView === scroll {
+                revealProbe = nil
+                // The episode request and the clip can reserve the same toolbar.
+                let clearance = max(revealInset, clip.contentInsets.top)
+                let origin = probe.convert(probe.bounds, to: clip).minY - clearance
+                memory?.record(min(maximum, origin - start), for: scope)
+            }
+            let desired = memory?.position(for: scope) ?? 0
             if maximum + 1 < desired && attempts < 5 {
                 attempts += 1; scheduled = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
@@ -157,8 +233,8 @@ struct BrowseScrollRestoration: NSViewRepresentable {
                 }
                 return
             }
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: min(desired, maximum)))
-            scroll.reflectScrolledClipView(scroll.contentView)
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: start + min(desired, maximum)))
+            scroll.reflectScrolledClipView(clip)
             needsRestore = false
         }
 

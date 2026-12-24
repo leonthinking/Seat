@@ -32,28 +32,63 @@ private enum ShelfViewportKey: EnvironmentKey {
     static let defaultValue: CGSize? = nil
 }
 
-private enum ShelfVisibleKey: EnvironmentKey {
-    static let defaultValue = true
+private enum CollectGridRegions: EnvironmentKey {
+    static let defaultValue = false
 }
 
+private struct GridRegion {
+    let bounds: Anchor<CGRect>
+    let radius: CGFloat
+    let backdrop: Bool
+    let tone: DetailArtworkTone
+}
+
+private struct GridRegionsKey: PreferenceKey {
+    static var defaultValue: [GridRegion] { [] }
+    static func reduce(value: inout [GridRegion], nextValue: () -> [GridRegion]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+private enum RefreshCoordinates: Hashable { case viewport, page }
+
 private extension EnvironmentValues {
+    var collectGridRegions: Bool {
+        get { self[CollectGridRegions.self] }
+        set { self[CollectGridRegions.self] = newValue }
+    }
     var shelfViewportSize: CGSize? {
         get { self[ShelfViewportKey.self] }
         set { self[ShelfViewportKey.self] = newValue }
-    }
-    var shelfVisible: Bool {
-        get { self[ShelfVisibleKey.self] }
-        set { self[ShelfVisibleKey.self] = newValue }
     }
 }
 
 extension View {
     func shelfRefreshViewport(_ size: CGSize) -> some View {
-        coordinateSpace(name: "shelf-refresh-viewport").environment(\.shelfViewportSize, size)
+        coordinateSpace(name: RefreshCoordinates.viewport).environment(\.shelfViewportSize, size)
+    }
+
+    /// A full-page transition changes the page's position in the window,
+    /// but not the final location of the refresh placeholders within it.
+    func shelfRefreshPage() -> some View {
+        coordinateSpace(name: RefreshCoordinates.page)
+    }
+
+    /// A flat grid shares its enclosing scroll clips. Resolve all the card
+    /// and caption anchors against a single reader as the grid scrolls.
+    func shelfRefreshGrid() -> some View {
+        environment(\.collectGridRegions, true)
+            .backgroundPreferenceValue(GridRegionsKey.self) { regions in
+                GridRefreshMeasurement(regions: regions)
+            }
     }
 
     func shelfRefreshRegionsVisible(_ visible: Bool) -> some View {
-        transformEnvironment(\.shelfVisible) { $0 = $0 && visible }
+        // Suppress the contribution of a covered route at its boundary.
+        // Switching tabs shouldn't dismantle and remount the measurement
+        // views for every poster and label on the retained page.
+        transformPreference(ShelfRefreshRegionsKey.self) { if !visible { $0 = [] } }
+            .transformPreference(GridRegionsKey.self) { if !visible { $0 = [] } }
     }
 
     func shelfRefreshRegion(cornerRadius: CGFloat = 6, isBackdrop: Bool = false) -> some View {
@@ -61,28 +96,70 @@ extension View {
     }
 }
 
+private struct GridRefreshMeasurement: View {
+    @Environment(\.shelfViewportSize) private var size
+    let regions: [GridRegion]
+
+    var body: some View {
+        if let size, !regions.isEmpty {
+            GeometryReader { grid in
+                let context = RefreshLayout(grid, size: size)
+                Color.clear.preference(key: ShelfRefreshRegionsKey.self, value: regions.compactMap { region in
+                    context.region(grid[region.bounds], radius: region.radius, backdrop: region.backdrop, tone: region.tone)
+                })
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+}
+
+private struct RefreshLayout {
+    let frame: CGRect
+    let viewport: CGRect
+    let clips: [CGRect]
+
+    init(_ geometry: GeometryProxy, size: CGSize) {
+        // Pages below an error banner still need the viewport's origin.
+        let page = geometry.bounds(of: .named(RefreshCoordinates.page))
+        let space: RefreshCoordinates = page?.size == size ? .page : .viewport
+        let frame = geometry.frame(in: .named(space))
+        self.frame = frame
+        viewport = CGRect(origin: .zero, size: size)
+        clips = [Axis.horizontal, .vertical].compactMap { axis in
+            geometry.bounds(of: .scrollView(axis: axis))?.offsetBy(dx: frame.minX, dy: frame.minY)
+        }
+    }
+
+    func region(_ bounds: CGRect? = nil, radius: CGFloat, backdrop: Bool, tone: DetailArtworkTone) -> ShelfRefreshRegion? {
+        ShelfRefreshRegion(frame: bounds?.offsetBy(dx: frame.minX, dy: frame.minY) ?? frame,
+                           viewport: viewport, scrollClips: clips, cornerRadius: radius,
+                           isBackdrop: backdrop, detailTone: tone)
+    }
+}
+
 private struct ShelfRegionMeasurement: ViewModifier {
     @Environment(\.detailArtworkAppearance) private var appearance
     @Environment(\.shelfViewportSize) private var size
-    @Environment(\.shelfVisible) private var visible
+    @Environment(\.collectGridRegions) private var collectsGrid
     let cornerRadius: CGFloat
     let isBackdrop: Bool
 
     func body(content: Content) -> some View {
-        content.background {
-            if visible, let size {
-                GeometryReader { geometry in
-                    let frame = geometry.frame(in: .named("shelf-refresh-viewport"))
-                    let clips = [Axis.horizontal, .vertical].compactMap { axis in
-                        geometry.bounds(of: .scrollView(axis: axis))?.offsetBy(dx: frame.minX, dy: frame.minY)
+        if collectsGrid {
+            content.anchorPreference(key: GridRegionsKey.self, value: .bounds) { bounds in
+                [GridRegion(bounds: bounds, radius: cornerRadius, backdrop: isBackdrop, tone: appearance.tone)]
+            }
+        } else {
+            content.background {
+                if let size {
+                    GeometryReader { geometry in
+                        if let region = RefreshLayout(geometry, size: size)
+                            .region(radius: cornerRadius, backdrop: isBackdrop, tone: appearance.tone) {
+                            Color.clear.preference(key: ShelfRefreshRegionsKey.self, value: [region])
+                        }
                     }
-                    if let region = ShelfRefreshRegion(frame: frame, viewport: CGRect(origin: .zero, size: size),
-                                                       scrollClips: clips, cornerRadius: cornerRadius,
-                                                       isBackdrop: isBackdrop, detailTone: appearance.tone) {
-                        Color.clear.preference(key: ShelfRefreshRegionsKey.self, value: [region])
-                    }
+                    .allowsHitTesting(false).accessibilityHidden(true)
                 }
-                .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
     }
@@ -128,10 +205,12 @@ struct ShelfRefreshSkeleton: View {
     static let fill = Color(red: 0.16, green: 0.18, blue: 0.21)
     let layout: Layout
     let posterSize: PosterSize
+    let mode: MediaDisplayMode
 
-    init(_ layout: Layout, posterSize: PosterSize = .standard) {
+    init(_ layout: Layout, posterSize: PosterSize = .standard, mode: MediaDisplayMode = .posters) {
         self.layout = layout
         self.posterSize = posterSize
+        self.mode = mode
     }
 
     var body: some View {
@@ -143,7 +222,6 @@ struct ShelfRefreshSkeleton: View {
                     .overlay(alignment: .bottomLeading) {
                         GeometryReader { geometry in
                             VStack(alignment: .leading, spacing: 12) {
-                                bar(width: 72, height: 10)
                                 bar(width: min(320, geometry.size.width * 0.54), height: 36)
                                 bar(width: 112, height: 12)
                                 bar(width: min(480, geometry.size.width * 0.66), height: 12)
@@ -171,12 +249,20 @@ struct ShelfRefreshSkeleton: View {
                     }
                 }
             case .grid(let continuing):
-                let columns = [GridItem(.adaptive(minimum: continuing ? 230 : posterSize.gridMinimum,
-                                                  maximum: continuing ? 340 : posterSize.gridMaximum),
-                                        spacing: 18, alignment: .top)]
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
+                LazyVGrid(columns: mode.columns(posterSize, continuing: continuing), alignment: .leading,
+                          spacing: mode.rowSpacing) {
                     ForEach(0..<18, id: \.self) { _ in
-                        card(continuing: continuing)
+                        if mode == .list {
+                            HStack(spacing: 15) {
+                                shape(9).frame(width: 74, height: 111)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    bar(width: 120, height: 14)
+                                    bar(width: 85, height: 10)
+                                }
+                            }
+                        } else {
+                            card(continuing: continuing)
+                        }
                     }
                 }
             }
@@ -192,6 +278,7 @@ struct ShelfRefreshSkeleton: View {
                     card(continuing: continuing).frame(width: continuing ? HomeHeroCarousel.continuingCardWidth : posterSize.homeWidth)
                 }
             }
+            .fixedSize(horizontal: false, vertical: continuing)
             .padding(.bottom, continuing ? 4 : 6)
         }
         .scrollIndicators(.hidden)
@@ -201,20 +288,21 @@ struct ShelfRefreshSkeleton: View {
     private func card(continuing: Bool) -> some View {
         if continuing {
             VStack(alignment: .leading, spacing: 0) {
-                shape(0).aspectRatio(16 / 9, contentMode: .fit)
-                Color.clear.frame(height: 2)
-                VStack(alignment: .leading, spacing: 6) {
-                    DetailPlaceholderLine(width: 100, font: .system(size: 13, weight: .medium))
+                shape(0).aspectRatio(ContinueCard.imageAspectRatio, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 4) {
+                    DetailPlaceholderLine(width: 100, font: .system(size: 13, weight: .semibold))
                     DetailPlaceholderLine(width: 68, font: .system(size: 11))
                 }
-                .padding(14)
+                .padding(.horizontal, 5)
+                .frame(minHeight: HomeHeroCarousel.continuingCaptionHeight)
             }
-            .background(SeatStyle.panel).clipShape(RoundedRectangle(cornerRadius: 14))
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                shape(9).aspectRatio(2 / 2.85, contentMode: .fit)
-                DetailPlaceholderLine(width: 92, font: .system(size: 12, weight: .medium))
-                DetailPlaceholderLine(width: 48, font: .system(size: 10))
+            VStack(alignment: .leading, spacing: 7) {
+                shape(9).aspectRatio(2 / 3, contentMode: .fit)
+                VStack(alignment: .leading, spacing: 3) {
+                    DetailPlaceholderLine(width: 92, font: .system(size: 12, weight: .semibold))
+                    DetailPlaceholderLine(width: 48, font: .system(size: 11))
+                }.padding(.horizontal, 4)
             }
         }
     }

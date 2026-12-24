@@ -15,10 +15,20 @@ enum BrowsePresentation {
         return episode.map { "播放 · \($0)" } ?? "播放影片"
     }
 
-    static func continueStatus(_ item: MediaItem, compatibilityMode: Bool) -> (subtitle: String, progress: Double) {
+    /// The visible caption, clock, bar and accessibility description must share one timeline.
+    struct ContinueStatus {
+        let subtitle: String
+        let progress: Double
+        let progressClock: String?
+    }
+
+    static func continueStatus(_ item: MediaItem, compatibilityMode: Bool = false) -> ContinueStatus {
         // A series summary is not an episode clock. Resolve it before showing a time.
-        guard item.isPlayable else { return ("确认分集后继续观看", 0) }
-        let position = max(0, item.userData.playbackPositionTicks)
+        guard item.isPlayable else {
+            return ContinueStatus(subtitle: item.type == "Series" ? "自动定位续播集" : "查看详情",
+                                  progress: 0, progressClock: nil)
+        }
+        let position = item.userData.resumePositionTicks
         let duration: Int64?
         if compatibilityMode {
             // A UGREEN catalog can change its runtime after a fractional progress
@@ -31,18 +41,68 @@ enum BrowsePresentation {
             duration = item.runTimeTicks
         }
 
-        let clock: String
+        let elapsed = durationText(Double(position) / 10_000_000)
+        let caption: String
         let progress: Double
-        if let duration, duration > position {
-            clock = "剩余 " + durationText(Double(duration - position) / 10_000_000)
+        let progressClock: String?
+        if position == 0 {
+            caption = item.userData.played ? "重新观看" : "播放"
+            progress = 0
+            progressClock = nil
+        } else if let duration, duration > position {
+            caption = "剩余 " + durationText(Double(duration - position) / 10_000_000)
             progress = Double(position) / Double(duration)
+            progressClock = elapsed + " / " + durationText(Double(duration) / 10_000_000)
         } else {
-            clock = "已观看 " + durationText(Double(position) / 10_000_000)
-            // Keep the catalog's approximate progress bar without claiming a precise countdown.
-            progress = EpisodeDisplay.progress(item)
+            caption = (compatibilityMode ? "已观看 " : "看到 ") + elapsed
+            // Keep the catalog's approximate bar without inventing a precise countdown.
+            progress = compatibilityMode ? EpisodeDisplay.progress(item) : 0
+            progressClock = nil
         }
-        let subtitle = item.type == "Episode" ? EpisodeDisplay.number(item) + " · " + clock : clock
-        return (subtitle, progress)
+        let showsNumber = item.type == "Episode" && posterTitle(item) != EpisodeDisplay.number(item)
+        let prefix = showsNumber ? EpisodeDisplay.number(item, following: item.seriesName) + " · " : ""
+        return ContinueStatus(subtitle: prefix + caption, progress: progress, progressClock: progressClock)
+    }
+
+    static func posterTitle(_ item: MediaItem) -> String {
+        guard item.type == "Episode" else { return item.name }
+        if let series = item.seriesName?.trimmingCharacters(in: .whitespacesAndNewlines), !series.isEmpty {
+            return series
+        }
+        let number = EpisodeDisplay.number(item)
+        return EpisodeDisplay.distinctTitle(item, number: number) ?? number
+    }
+
+    static func posterSubtitle(_ item: MediaItem) -> String {
+        if item.type == "Episode" {
+            let fullNumber = EpisodeDisplay.number(item)
+            let heading = posterTitle(item)
+            if heading == fullNumber { return "" }
+            let number = EpisodeDisplay.number(item, following: item.seriesName)
+            guard let title = EpisodeDisplay.distinctTitle(item, number: fullNumber), title != heading else { return number }
+            return number + " · " + title
+        }
+        if let year = item.productionYear, year > 0 { return String(year) }
+        switch item.type {
+        case "Series": return "剧集"
+        case "Movie": return "电影"
+        default: return "视频"
+        }
+    }
+
+    static func detailName(_ item: MediaItem) -> String {
+        guard item.type == "Episode" else { return item.name }
+        return [posterTitle(item), posterSubtitle(item)].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    static func accessibilityStatus(_ item: MediaItem) -> String {
+        var parts: [String] = []
+        if let rating = item.communityRating {
+            parts.append("评分 " + rating.formatted(.number.precision(.fractionLength(1))))
+        }
+        if item.userData.isFavorite { parts.append("已收藏") }
+        if item.userData.played { parts.append("已看") }
+        return parts.joined(separator: "，")
     }
 
     static func filterSummary(query: String, year: Int?, genre: String?, watched: LibraryWatchFilter,

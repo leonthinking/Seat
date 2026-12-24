@@ -65,7 +65,8 @@ struct SeatSidebarAppearancePolicy: Equatable {
         self.tone = isOpaque ? .neutral : tone
     }
 
-    var ink: Color { tone == .light ? .black : .white }
+    static let darkInk = Color(red: 0.02, green: 0.045, blue: 0.05)
+    var ink: Color { tone == .light ? Self.darkInk : .white }
     var secondaryInk: Color { tone == .neutral ? SeatChrome.secondaryText : ink.opacity(0.93) }
     var accent: Color {
         tone == .light ? Color(red: 0.035, green: 0.16, blue: 0.14) : SeatChrome.accent
@@ -282,11 +283,11 @@ struct SeatSidebar: View {
 
     var libraryDestinations: [SeatSidebarLibraryDestination] {
         let titles = model.libraryTitles
-        return model.libraries.map { SeatSidebarLibraryDestination($0, title: titles[$0.id] ?? $0.name) }
+        return model.libraryDisplayLibraries.map { SeatSidebarLibraryDestination($0, title: titles[$0.id] ?? $0.name) }
     }
 
     private var navigationAndSources: some View {
-        let pendingLibraryCount = model.libraries.isEmpty && model.libraryListPending
+        let pendingLibraryCount = model.libraryDisplayLibraries.isEmpty && model.libraryListPending
             ? Set(model.connection?.libraryIDs ?? []).count : 0
         return VStack(spacing: SeatSidebarMetrics.rowSpacing) {
             if let current = model.connection {
@@ -325,7 +326,7 @@ struct SeatSidebar: View {
                         groupHeading("我的片库", icon: "folder", id: "libraries-header", section: .libraries)
                         if disclosure.isExpanded(.libraries) {
                             ForEach(libraryDestinations) { library($0) }
-                            if model.libraries.isEmpty && pendingLibraryCount == 0 {
+                            if model.libraryDisplayLibraries.isEmpty && pendingLibraryCount == 0 {
                                 Button {
                                     model.reauthenticate = model.connection
                                     model.showLogin = true
@@ -411,7 +412,7 @@ struct SeatSidebar: View {
     }
 
     private func library(_ destination: SeatSidebarLibraryDestination) -> some View {
-        let selected = destination.isSelected(page: model.page, libraryID: model.selectedLibraryID)
+        let selected = destination.isSelected(page: model.page, libraryID: model.libraryDisplayID)
         return Button {
             model.navigate(to: "library", libraryID: destination.id)
         } label: {

@@ -1,5 +1,6 @@
 """Dependency-graph regressions independent of a particular Homebrew installation."""
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import plistlib
@@ -32,6 +33,44 @@ class MediaBundleTests(unittest.TestCase):
         plist.write_bytes(SCRIPT.with_name("Info.plist").read_bytes())
         self.file("app/Contents/Resources/Seat.icns").write_bytes(b"icns")
         return plist
+
+    def test_native_mpv_check_verifies_relocated_library_and_rejects_invalid_proof(self):
+        library = self.file("app/Contents/Frameworks/libmpv.2.dylib")
+        proof = dict(passed=True, clientAPIVersion=131072, videoOutput="null", audioOutput="null")
+        env = {"DYLD_LIBRARY_PATH": "/outside", "DYLD_INSERT_LIBRARIES": "/outside.dylib",
+               "CLANG_MODULE_CACHE_PATH": str(self.root / "Module Cache")}
+        with mock.patch.dict(bundle.os.environ, env), \
+             mock.patch.object(bundle.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps(proof)
+            self.assertEqual(bundle.test_bundled_mpv(library), proof)
+            self.assertEqual(run.call_args.args[0],
+                             ["/usr/bin/swift", "-module-cache-path", env["CLANG_MODULE_CACHE_PATH"],
+                              str(SCRIPT.with_name("verify-libmpv.swift")), str(library)])
+            self.assertFalse(any(key.startswith("DYLD_") for key in run.call_args.kwargs["env"]))
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertGreater(run.call_args.kwargs["timeout"], 0)
+            for invalid in [[], {"clientAPIVersion": 1}, dict(proof, passed=False), dict(proof, clientAPIVersion=True),
+                            dict(proof, clientAPIVersion=0), dict(proof, videoOutput="gpu"), dict(proof, audioOutput="auto")]:
+                run.return_value.stdout = json.dumps(invalid)
+                with self.subTest(invalid=invalid), self.assertRaises(bundle.BundleError):
+                    bundle.self_test(library)
+
+    def test_native_mpv_check_fails_on_missing_library_host_failure_or_unreadable_proof(self):
+        library = self.root / "missing.dylib"
+        with mock.patch.object(bundle.subprocess, "run") as run:
+            with self.assertRaises(FileNotFoundError):
+                bundle.test_bundled_mpv(library)
+            run.assert_not_called()
+            library.touch()
+            for output in ("", "not JSON"):
+                with self.subTest(output=output), self.assertRaises(bundle.BundleError):
+                    run.return_value.stdout = output
+                    bundle.test_bundled_mpv(library)
+            for error in (bundle.subprocess.CalledProcessError(1, "swift"),
+                          bundle.subprocess.TimeoutExpired("swift", 60)):
+                with self.subTest(error=error), self.assertRaises(type(error)):
+                    run.side_effect = error
+                    bundle.test_bundled_mpv(library)
 
     def test_parse_spaces_weak_links_and_universal_duplicates(self):
         output = """/some binary (architecture arm64):
@@ -70,6 +109,32 @@ Load command 4
 """
         self.assertEqual(bundle.parse_minimum_macos(output), "27.0")
         self.assertIsNone(bundle.parse_minimum_macos(""))
+
+    def test_linked_sdk_uses_the_app_build_command_not_minos_or_the_linker_version(self):
+        commands = """Load command 11
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 14.0
+      sdk 27.2
+   ntools 1
+     tool 3
+  version 27106.1
+Load command 12
+      cmd LC_VERSION_MIN_MACOSX
+  version 14.0
+      sdk 14.0
+"""
+        app = self.app.parents[2]
+        with mock.patch.object(bundle, "run", return_value=commands) as run:
+            bundle.verify_linked_sdk(app, "27.2.0")
+            run.assert_called_once_with("/usr/bin/otool", "-arch", "arm64", "-l", self.app)
+            with self.assertRaises(bundle.BundleError):
+                bundle.verify_linked_sdk(app, "14.0")
+        for stale in (commands.replace("sdk 27.2", "sdk 14.0"), commands.replace("sdk 27.2", ""), ""):
+            with self.subTest(stale=stale), mock.patch.object(bundle, "run", return_value=stale):
+                with self.assertRaises(bundle.BundleError):
+                    bundle.verify_linked_sdk(app, "27.2")
 
     def test_bundle_minimum_version_is_numeric_and_never_lowered(self):
         self.assertGreater(bundle.version_key("14.0"), bundle.version_key("10.15"))

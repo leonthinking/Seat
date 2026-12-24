@@ -46,4 +46,18 @@ int seat_mpv_render_update(seat_mpv *engine);
 int seat_mpv_render(seat_mpv *engine, int framebuffer, int width, int height, int flip);
 void seat_mpv_render_destroy(seat_mpv *engine);
 void seat_mpv_destroy(seat_mpv *engine);
+
+// Preview input belongs to the caller until seat_mpv_destroy returns. The
+// decoder receives only a fixed private URI, never the underlying capability.
+typedef struct {
+    void *context;
+    int64_t (*read)(void *, char *, uint64_t);
+    int64_t (*seek)(void *, int64_t);
+    int64_t (*size)(void *);
+    void (*cancel)(void *);
+} seat_mpv_preview_stream;
+#define SEAT_MPV_PREVIEW_WIDTH 288
+#define SEAT_MPV_PREVIEW_HEIGHT 162
+int seat_mpv_preview_create(seat_mpv *engine, seat_mpv_preview_stream stream);
+int seat_mpv_preview_render(seat_mpv *engine, void *rgb0, size_t bytes);
 #endif

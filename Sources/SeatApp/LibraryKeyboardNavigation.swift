@@ -12,7 +12,7 @@ struct LibraryKeyboardFocusRequest: Equatable, Identifiable {
 final class LibraryKeyboardNavigation: ObservableObject {
     @Published private(set) var selectedID: String?
     @Published private(set) var focusRequest: LibraryKeyboardFocusRequest?
-    private var currentScope: String?
+    private(set) var currentScope: String?
 
     /// Native focus may move through Tab, pointer input, or detail return.
     /// Adopt that explicit focus without creating a new focus/scroll request.
@@ -65,7 +65,9 @@ final class LibraryKeyboardNavigation: ObservableObject {
 
     /// Leaving the results or opening detail cancels an undelivered focus
     /// request, while the stable ID remains available for deliberate return.
-    func invalidatePendingFocus() { focusRequest = nil }
+    func invalidatePendingFocus() {
+        if focusRequest != nil { focusRequest = nil }
+    }
 
     func invalidate() {
         currentScope = nil

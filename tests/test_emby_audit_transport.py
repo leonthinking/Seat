@@ -362,7 +362,10 @@ class AuditTransportTests(unittest.TestCase):
         # Real local socket I/O and HTTPResponse parsing, no listener or network
         # server. Each byte arrives within the idle timeout, but the complete
         # response exceeds the separate wall-clock budget.
-        for phase in ("headers", "body"):
+        # A watchdog can still be finishing close() after the read unwinds.
+        # Give each connection its own receiver cell, even if the next phase
+        # starts while the previous watchdog is still running.
+        def check_phase(phase):
             with self.subTest(phase=phase):
                 receiver, sender = socket.socketpair()
                 stop = threading.Event()
@@ -425,6 +428,9 @@ class AuditTransportTests(unittest.TestCase):
                     producer.join(timeout=0.5)
                     receiver.close()
                     sender.close()
+
+        for phase in ("headers", "body"):
+            check_phase(phase)
 
     def test_late_connect_cannot_send_credentials_after_deadline(self):
         class DelayedConnection(FakeConnection):

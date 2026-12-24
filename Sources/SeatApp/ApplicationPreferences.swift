@@ -67,6 +67,7 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
     var sidebarWidth: Double = 192
     var sidebarCollapsed = false
     var autoPlayNextEpisode = true
+    var preloadNextEpisode = false
     var rememberVolume = true
     var resumeRewindSeconds: Double = 0
     var playbackWindowMode: PlaybackWindowMode = .windowed
@@ -75,6 +76,8 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
     var seekBackwardSeconds: Double = 10
     var seekForwardSeconds: Double = 10
     var autoHideControls = true
+    var showSeekPreviews = true
+    var controlLayout = PlaybackControlLayout()
     var controlsHideDelay: Double = 3
     var timeDisplay: PlaybackTimeDisplay = .total
     var subtitleMode: DefaultSubtitleMode = .mediaDefault
@@ -82,6 +85,7 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
     var preferredAudioLanguage: MediaLanguage?
     var subtitleFontSize: Double = 48
     var subtitleStyle: SubtitlePresentation.Style = .original
+    var aiSubtitles = AISubtitleOptions()
 
     var subtitlePresentation: SubtitlePresentation {
         SubtitlePresentation(fontSize: normalized.subtitleFontSize, style: subtitleStyle)
@@ -101,6 +105,7 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
     init() {}
     private enum CodingKeys: String, CodingKey {
         case defaultLibrarySort, posterSize, showRecentlyAdded, autoPlayNextEpisode
+        case preloadNextEpisode, showSeekPreviews, controlLayout
         case seekBackwardSeconds, seekForwardSeconds, autoHideControls, controlsHideDelay
         case timeDisplay, subtitleMode, subtitleFontSize, subtitleStyle
         case startupPage, rememberVolume, resumeRewindSeconds, playbackWindowMode
@@ -108,6 +113,7 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
         case hideUnwatchedEpisodeOverview, pauseWhenMinimized, keepPlaybackWindowOnTop
         case showHomeRecommendations, autoRotateHomeRecommendations
         case sidebarWidth, sidebarCollapsed
+        case aiSubtitles
     }
     init(from decoder: Decoder) throws {
         self.init()
@@ -118,6 +124,9 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
         showHomeRecommendations = (try? values.decode(Bool.self, forKey: .showHomeRecommendations)) ?? showHomeRecommendations
         autoRotateHomeRecommendations = (try? values.decode(Bool.self, forKey: .autoRotateHomeRecommendations)) ?? autoRotateHomeRecommendations
         autoPlayNextEpisode = (try? values.decode(Bool.self, forKey: .autoPlayNextEpisode)) ?? autoPlayNextEpisode
+        preloadNextEpisode = (try? values.decode(Bool.self, forKey: .preloadNextEpisode)) ?? preloadNextEpisode
+        showSeekPreviews = (try? values.decode(Bool.self, forKey: .showSeekPreviews)) ?? showSeekPreviews
+        controlLayout = (try? values.decode(PlaybackControlLayout.self, forKey: .controlLayout)) ?? controlLayout
         seekBackwardSeconds = (try? values.decode(Double.self, forKey: .seekBackwardSeconds)) ?? seekBackwardSeconds
         seekForwardSeconds = (try? values.decode(Double.self, forKey: .seekForwardSeconds)) ?? seekForwardSeconds
         autoHideControls = (try? values.decode(Bool.self, forKey: .autoHideControls)) ?? autoHideControls
@@ -126,6 +135,7 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
         subtitleMode = (try? values.decode(DefaultSubtitleMode.self, forKey: .subtitleMode)) ?? subtitleMode
         subtitleFontSize = (try? values.decode(Double.self, forKey: .subtitleFontSize)) ?? subtitleFontSize
         subtitleStyle = (try? values.decode(SubtitlePresentation.Style.self, forKey: .subtitleStyle)) ?? subtitleStyle
+        aiSubtitles = (try? values.decode(AISubtitleOptions.self, forKey: .aiSubtitles)) ?? aiSubtitles
         startupPage = (try? values.decode(StartupPage.self, forKey: .startupPage)) ?? startupPage
         sidebarWidth = (try? values.decode(Double.self, forKey: .sidebarWidth)) ?? sidebarWidth
         sidebarCollapsed = (try? values.decode(Bool.self, forKey: .sidebarCollapsed)) ?? sidebarCollapsed

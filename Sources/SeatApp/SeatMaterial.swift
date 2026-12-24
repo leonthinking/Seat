@@ -1,13 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// The playback dock follows the system's glass availability and readability preferences.
+/// Floating navigation and playback controls share the same readability policy.
 struct SeatMaterialPolicy: Equatable {
     enum Surface: Equatable { case liquidGlass, material, opaque }
 
     let surface: Surface
     let allowsAnimation: Bool
     let emphasizesBoundary: Bool
+    var allowsInteractiveGlass: Bool { surface == .liquidGlass && allowsAnimation }
 
     init(supportsLiquidGlass: Bool, reduceTransparency: Bool, increasedContrast: Bool, reduceMotion: Bool) {
         surface = reduceTransparency || increasedContrast ? .opaque : (supportsLiquidGlass ? .liquidGlass : .material)
@@ -16,20 +17,21 @@ struct SeatMaterialPolicy: Equatable {
     }
 }
 
+extension EnvironmentValues {
+    var seatMaterialPolicy: SeatMaterialPolicy {
+        let supported: Bool
+        if #available(macOS 26, *) { supported = true } else { supported = false }
+        return SeatMaterialPolicy(supportsLiquidGlass: supported, reduceTransparency: accessibilityReduceTransparency,
+                                  increasedContrast: colorSchemeContrast == .increased, reduceMotion: accessibilityReduceMotion)
+    }
+}
+
 private struct PlaybackControlGlass: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.seatMaterialPolicy) private var systemPolicy
     let cornerRadius: CGFloat
     let policyOverride: SeatMaterialPolicy?
 
-    private var policy: SeatMaterialPolicy {
-        if let policyOverride { return policyOverride }
-        let supported: Bool
-        if #available(macOS 26, *) { supported = true } else { supported = false }
-        return SeatMaterialPolicy(supportsLiquidGlass: supported, reduceTransparency: reduceTransparency,
-                                     increasedContrast: contrast == .increased, reduceMotion: reduceMotion)
-    }
+    private var policy: SeatMaterialPolicy { policyOverride ?? systemPolicy }
 
     func body(content: Content) -> some View {
         surface(content)

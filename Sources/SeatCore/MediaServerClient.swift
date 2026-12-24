@@ -398,7 +398,7 @@ public struct MediaServerClient: Sendable {
         }
         if let mediaSourceID { query["MediaSourceId"] = mediaSourceID }
         let info: PlaybackInfo = try await decode(path: ["Items", item.id, "PlaybackInfo"], method: "POST", query: query, body: connection.compatibilityMode ? [:] : ["DeviceProfile": local ? Self.localDecoderProfile : Self.deviceProfile])
-        let candidates = info.mediaSources.filter { Self.isPlaybackCandidate($0) && (mediaSourceID == nil || $0.id == mediaSourceID) }
+        let candidates = try info.playbackCandidates(for: mediaSourceID)
         guard !candidates.isEmpty, info.errorCode == nil, let playSessionID = info.playSessionID, Self.validPlaybackIdentifier(playSessionID) else { throw local ? MediaServerError.unsupportedLocalMedia : MediaServerError.unsupportedMedia }
         let playable: (MediaSource) -> Bool = local ? Self.canPlayLocally : Self.canPlayDirectly
         if connection.compatibilityMode {
@@ -409,14 +409,28 @@ public struct MediaServerClient: Sendable {
         }
         if mode == .automatic, let source = candidates.first(where: playable) {
             // Static returns original bytes; seek happens once in the selected local player.
-            let suffix = local ? Self.localContainerExtension(source.container)! : "mp4"
-            let stream = try url(path: ["Videos", item.id, "stream.\(suffix)"], query: ["Static": "true", "MediaSourceId": source.id, "PlaySessionId": playSessionID, "DeviceId": deviceID])
-            return PlaybackPlan(itemID: item.id, mediaSourceID: source.id, playSessionID: playSessionID, url: try authorizedStreamURL(stream.absoluteString), method: .directPlay, resumeTicks: max(0, startTicks), runtimeTicks: source.runTimeTicks ?? item.runTimeTicks, externalSubtitles: externalSubtitles(itemID: item.id, source: source))
+            let stream = try originalStreamURL(item: item, source: source, capability: capability, playSessionID: playSessionID)
+            var plan = PlaybackPlan(itemID: item.id, mediaSourceID: source.id, playSessionID: playSessionID, url: stream, method: .directPlay, resumeTicks: max(0, startTicks), runtimeTicks: source.runTimeTicks ?? item.runTimeTicks, externalSubtitles: externalSubtitles(itemID: item.id, source: source))
+            plan.sourceEntityTag = source.entityTag
+            return plan
         }
         if local { throw MediaServerError.unsupportedLocalMedia }
         guard let source = candidates.first(where: { $0.supportsTranscoding == true && $0.transcodingURL != nil }), let rawURL = source.transcodingURL else { throw MediaServerError.unsupportedMedia }
         let stream = try authorizedStreamURL(rawURL)
         return PlaybackPlan(itemID: item.id, mediaSourceID: source.id, playSessionID: playSessionID, url: stream, method: .transcode, resumeTicks: max(0, startTicks), runtimeTicks: source.runTimeTicks ?? item.runTimeTicks, externalSubtitles: externalSubtitles(itemID: item.id, source: source))
+    }
+
+    /// An original-file read need not create a playback session. Only real playback
+    /// supplies the ID negotiated with PlaybackInfo, and only it reports progress.
+    func originalStreamURL(item: MediaItem, source: MediaSource, capability: PlaybackCapability, playSessionID: String?) throws -> URL {
+        let local = capability == .localDecoder
+        guard connection.usesStandardMediaBrowserStream, Self.validPlaybackIdentifier(item.id), Self.isPlaybackCandidate(source),
+              local ? Self.canPlayLocally(source) : Self.canPlayDirectly(source),
+              let suffix = local ? Self.localContainerExtension(source.container) : "mp4" else { throw MediaServerError.unsupportedMedia }
+        var query = ["Static": "true", "MediaSourceId": source.id, "DeviceId": deviceID]
+        query["PlaySessionId"] = playSessionID
+        let stream = try url(path: ["Videos", item.id, "stream.\(suffix)"], query: query)
+        return try authorizedStreamURL(stream.absoluteString)
     }
 
     private static let subtitleExtensions = ["srt": "srt", "subrip": "srt", "ass": "ass", "ssa": "ssa", "webvtt": "vtt", "vtt": "vtt"]
@@ -646,11 +660,12 @@ public struct MediaServerClient: Sendable {
     }
 
     /// Only the relay may see server credentials. The media engine receives an opaque loopback URL.
-    public func playbackRelay(for plan: PlaybackPlan) throws -> PinnedPlaybackRelay {
+    public func playbackRelay(for plan: PlaybackPlan, preload: EpisodePreload? = nil) throws -> PinnedPlaybackRelay {
         let needsHeaders = connection.kind == .plex || connection.kind.usesStaticStream
         let headers = needsHeaders ? try authorizedRequest(url: plan.url, method: "GET").allHTTPHeaderFields ?? [:] : [:]
         return PinnedPlaybackRelay(sourceURL: plan.url, serverURL: connection.baseURL, certificatePin: connection.certificatePin,
-                                   headers: headers, allowsKinoFlowRedirect: connection.kind == .kinoflow && !plan.isTranscoding)
+                                   headers: headers, allowsKinoFlowRedirect: connection.kind == .kinoflow && !plan.isTranscoding,
+                                   preload: preload?.validated(for: plan, connection: connection))
     }
 
     func request(url: URL, method: String, body: [String: Any]?) async throws -> Data {
@@ -707,4 +722,17 @@ struct SeriesPage: Decodable {
 struct PlaybackInfo: Decodable {
     var mediaSources: [MediaSource]; var playSessionID: String?; var errorCode: String?
     enum CodingKeys: String, CodingKey { case mediaSources = "MediaSources", playSessionID = "PlaySessionId", errorCode = "ErrorCode" }
+
+    func playbackCandidates(for mediaSourceID: String?) throws -> [MediaSource] {
+        let matching: [MediaSource]
+        if let mediaSourceID {
+            // A chosen ID must still identify a single edition. Filtering out
+            // sources that require opening first could hide a duplicate ID.
+            matching = mediaSources.filter { $0.id == mediaSourceID }
+            guard matching.count <= 1 else { throw MediaServerError.invalidResponse }
+        } else {
+            matching = mediaSources
+        }
+        return matching.filter(MediaServerClient.isPlaybackCandidate)
+    }
 }

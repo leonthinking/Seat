@@ -79,6 +79,7 @@ struct PlaybackEpisodeSkipSettings: View {
                 Button("保存") {
                     if let draft { save(draft) }
                 }
+                .keyboardShortcut(.defaultAction)
                 .disabled(draft == nil)
                 .accessibilityLabel("保存片头片尾设置")
             }
@@ -94,6 +95,9 @@ struct PlaybackEpisodeSkipSettings: View {
                 Spacer()
                 TextField(title, text: text)
                     .textFieldStyle(.roundedBorder).monospacedDigit()
+                    .onSubmit {
+                        if let draft, controller.canConfigureSeriesSkip { save(draft) }
+                    }
                     .multilineTextAlignment(.trailing).frame(width: 90)
                     .accessibilityLabel(title)
                     .accessibilityHint(timing)

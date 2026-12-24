@@ -25,10 +25,16 @@ final class SeatApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
+#if !SEAT_OFFLINE_DEMO
 @main
+#endif
 struct SeatApp: App {
     @NSApplicationDelegateAdaptor(SeatApplicationDelegate.self) private var delegate
+    #if SEAT_OFFLINE_DEMO
+    @StateObject private var model = OfflineLibrary.makeModel()
+    #else
     @StateObject private var model = ApplicationModel()
+    #endif
 
     var body: some Scene {
         Window("Seat", id: "main") {
@@ -37,13 +43,14 @@ struct SeatApp: App {
                 .tint(SeatStyle.accent)
                 .modifier(MainWindowLayout())
                 .modifier(WindowToolbarAlignment())
-                .onAppear { delegate.model = model; model.refresh() }
+                .onAppear { delegate.model = model; model.refresh(automatic: true) }
         }
         .defaultSize(width: MainWindowGeometry.preferredSize.width, height: MainWindowGeometry.preferredSize.height)
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             SeatNavigationCommands()
+            PlaybackCommands()
             CommandGroup(after: .newItem) {
                 Button("添加媒体服务器…") { model.reauthenticate = nil; model.showLogin = true }
                     .keyboardShortcut("n", modifiers: [.command, .shift])

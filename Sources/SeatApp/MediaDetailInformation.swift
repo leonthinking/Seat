@@ -8,6 +8,26 @@ enum MediaDetailInformation {
         var id: String { label }
     }
 
+    private static let genreLabels = [
+        "action": "动作", "adventure": "冒险", "animation": "动画", "comedy": "喜剧",
+        "crime": "犯罪", "documentary": "纪录片", "drama": "剧情", "family": "家庭",
+        "fantasy": "奇幻", "history": "历史", "horror": "恐怖", "music": "音乐",
+        "mystery": "悬疑", "romance": "爱情", "science fiction": "科幻", "sci-fi": "科幻",
+        "thriller": "惊悚", "war": "战争", "western": "西部", "tv movie": "电视电影",
+        "action & adventure": "动作冒险", "sci-fi & fantasy": "科幻奇幻", "other": "其他"
+    ]
+
+    private static func genres(_ genres: [String]) -> String {
+        var labels: [String] = []
+        for genre in genres {
+            let name = genre.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = genreLabels[name.lowercased()] ?? name
+            if !label.isEmpty, !labels.contains(label) { labels.append(label) }
+        }
+        if labels.count > 1 { labels.removeAll { $0 == "其他" } }
+        return labels.joined(separator: " · ")
+    }
+
     static func headline(_ item: MediaItem) -> [String] {
         let year = item.productionYear.flatMap { $0 > 0 ? String($0) : nil } ?? item.premiereDate?.formatted(.iso8601.year())
         let length = item.durationSeconds >= 60 ? "\(Int(item.durationSeconds / 60)) 分钟" : durationText(item.durationSeconds)
@@ -15,7 +35,7 @@ enum MediaDetailInformation {
             year,
             item.communityRating.map { "★ " + $0.formatted(.number.precision(.fractionLength(1))) },
             item.durationSeconds > 0 ? length : nil,
-            item.genres.joined(separator: " · "),
+            genres(item.genres),
             item.officialRating
         ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
@@ -33,21 +53,129 @@ enum MediaDetailInformation {
         return index
     }
 
-    static func versionTitle(_ source: MediaSource) -> String {
-        let name = [source.name, source.container?.uppercased()].compactMap {
-            $0?.trimmingCharacters(in: .whitespacesAndNewlines)
-        }.first { !$0.isEmpty } ?? "媒体资源"
-        let video = source.mediaStreams?.first { $0.type == "Video" }
-        let format = video.flatMap(resolution) ?? video?.displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let format, !format.isEmpty, !name.contains(format) else { return name }
-        return "\(name) · \(format)"
+    private static func versionLabel(_ source: MediaSource) -> String {
+        let name = source.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let container = source.container?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        let words = name.uppercased().split { !$0.isLetter && !$0.isNumber }
+        let label: String
+        if name.isEmpty { label = container.isEmpty ? "媒体资源" : container }
+        else if container.isEmpty || name.uppercased() == container || words.contains(Substring(container)) ||
+                    name.uppercased().hasSuffix("." + container) {
+            label = name
+        } else { label = "\(name) · \(container)" }
+        return label
     }
 
-    static func versionOption(_ source: MediaSource, index: Int) -> String {
-        var parts = ["版本 \(index + 1)", versionTitle(source)]
-        if let ticks = source.runTimeTicks, ticks > 0 { parts.append(durationText(Double(ticks) / 10_000_000)) }
-        if let size = source.size, size > 0 { parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
-        return parts.joined(separator: " · ")
+    static func versionTitle(_ source: MediaSource) -> String {
+        let label = versionLabel(source)
+        let video = source.mediaStreams?.first { $0.type == "Video" }
+        if let video, let format = resolution(video) {
+            let pattern = #"(?<![0-9])"# + format.replacingOccurrences(of: " × ", with: #"\s*[×xX]\s*"#) + #"(?![0-9])"#
+            return label.range(of: pattern, options: .regularExpression) == nil ? "\(label) · \(format)" : label
+        }
+        let display = video?.displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return display.isEmpty || label.localizedCaseInsensitiveContains(display) ? label : "\(label) · \(display)"
+    }
+
+    /// Use the encoded frame, not a filename guess. Scope releases often omit
+    /// letterboxing (for example, a 1920 × 816 encode of a 1080p master).
+    private static func pictureClass(_ video: MediaStream) -> String? {
+        guard let width = video.width, let height = video.height, width > 0, height > 0 else { return nil }
+        switch (width, height) {
+        case (3840, 1440...2160), (4096, 1440...2160): return "4K"
+        case (1920, 720...1080): return "1080p"
+        case (1280, 480...720): return "720p"
+        default: return resolution(video)
+        }
+    }
+
+    static func codecName(_ stream: MediaStream?) -> String? {
+        guard let name = stream?.codec?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              !name.isEmpty else { return nil }
+        switch name {
+        case "H264", "AVC": return "H.264"
+        case "H265", "H.265": return "HEVC"
+        default: return name
+        }
+    }
+
+    /// Facts come exclusively from this source, even if the parent item has
+    /// more complete technical metadata or the name contains a different codec.
+    private static func comparison(_ source: MediaSource) -> String {
+        let video = source.mediaStreams?.first { $0.type == "Video" }
+        let display = video?.displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let picture = video.flatMap(pictureClass) ?? display
+        var facts = picture.isEmpty ? [] : [picture]
+        if let codec = codecName(video) {
+            // A display title can be the only resolution hint and already
+            // contain the codec, sometimes under its alternate spelling.
+            let normalized = picture.uppercased().replacingOccurrences(of: ".", with: "")
+            let aliases: [String]
+            switch codec {
+            case "H.264": aliases = ["H264", "AVC"]
+            case "HEVC": aliases = ["H265", "HEVC"]
+            default: aliases = [codec.replacingOccurrences(of: ".", with: "")]
+            }
+            if !aliases.contains(where: { normalized.contains($0) }) { facts.append(codec) }
+        }
+        if let size = source.size, size > 0 {
+            facts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+        } else if let ticks = source.runTimeTicks, ticks > 0 {
+            facts.append(durationText(Double(ticks) / 10_000_000))
+        }
+        return facts.joined(separator: " · ")
+    }
+
+    struct VersionChoice {
+        let title: String
+        let summary: String
+        let selectionID: String?
+        let caption: String
+
+        /// A quality tier can describe several different encoded frame sizes.
+        /// Index dimensions and ambiguous source IDs once per set of choices.
+        static func all(_ sources: [MediaSource]) -> [VersionChoice] {
+            var sizes: [String: Set<String>] = [:]
+            var counts: [String: Int] = [:]
+            let frames = sources.map { source -> (tier: String, size: String)? in
+                counts[source.id, default: 0] += 1
+                guard let video = source.mediaStreams?.first(where: { $0.type == "Video" }),
+                      let tier = MediaDetailInformation.pictureClass(video),
+                      let size = MediaDetailInformation.resolution(video), tier != size else { return nil }
+                sizes[tier, default: []].insert(size)
+                return (tier, size)
+            }
+            return sources.indices.map { index in
+                let source = sources[index]
+                let size = frames[index].flatMap { (sizes[$0.tier]?.count ?? 0) > 1 ? $0.size : nil }
+                let available = counts[source.id] == 1 && MediaServerClient.isPlaybackCandidate(source)
+                return VersionChoice(source: source, index: index, available: available, size: size)
+            }
+        }
+
+        private init(source: MediaSource, index: Int, available: Bool, size: String?) {
+            let label = MediaDetailInformation.versionLabel(source)
+            selectionID = available ? source.id : nil
+            guard available else {
+                title = label
+                summary = "不可用"
+                caption = "版本 \(index + 1) · \(label) · 不可用"
+                return
+            }
+            let facts = MediaDetailInformation.comparison(source)
+            let audio = source.mediaStreams?.filter { $0.type == "Audio" } ?? []
+            let preferred = audio.count == 1 ? audio : audio.filter { $0.isDefault == true }
+            let codec = MediaDetailInformation.codecName(preferred.count == 1 ? preferred.first : nil).flatMap {
+                label.localizedCaseInsensitiveContains($0) ? nil : $0
+            }
+            title = facts.isEmpty ? label : facts
+            summary = [size, facts.isEmpty ? nil : label, codec].compactMap { $0 }.joined(separator: " · ")
+            var parts = ["版本 \(index + 1)", title, summary]
+            if (source.size ?? 0) > 0, let ticks = source.runTimeTicks, ticks > 0 {
+                parts.append(durationText(Double(ticks) / 10_000_000))
+            }
+            caption = parts.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
     }
 
     static func details(item: MediaItem, source: MediaSource?) -> [Field] {
@@ -71,14 +199,69 @@ enum MediaDetailInformation {
         return fields
     }
 
+    private static let creditLabels = [
+        "actor": "演员", "director": "导演", "writer": "编剧", "screenplay": "编剧",
+        "producer": "制片人", "executive producer": "执行制片人", "composer": "作曲",
+        "original music composer": "原创音乐", "editor": "剪辑", "gueststar": "客串",
+        "guest star": "客串", "director of photography": "摄影指导", "cinematographer": "摄影",
+        "art director": "艺术指导", "production design": "美术设计", "costume design": "服装设计",
+        "creator": "主创", "narrator": "旁白", "voice": "配音"
+    ]
+
     static func creditRole(_ credit: MediaCredit) -> String? {
-        if let role = credit.role, !role.isEmpty { return role }
-        let roles = ["Actor": "演员", "Director": "导演", "Writer": "编剧", "Producer": "制片人", "Composer": "作曲"]
-        return credit.type.flatMap { roles[$0] ?? $0 }
+        let role = credit.role?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let type = credit.type?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let label = role.isEmpty ? type : role
+        if !role.isEmpty && type.lowercased() == "actor" {
+            return role.hasPrefix("饰") ? role : "饰 " + role
+        }
+        if let localized = creditLabels[label.lowercased()] { return localized }
+        return label.isEmpty ? nil : label
+    }
+
+    struct Credit {
+        var person: MediaCredit
+        let name: String
+        var roles: [String]
+
+        var initials: String {
+            let parts = name.split(whereSeparator: { $0.isWhitespace || $0 == "·" })
+            if let first = parts.first?.first, let last = parts.last?.first, parts.count > 1 {
+                return "\(first)\(last)".uppercased()
+            }
+            return String(name.prefix(2))
+        }
+    }
+
+    static func credits(_ people: [MediaCredit]) -> [Credit] {
+        struct Identity: Hashable { let id, name: String }
+        var index: [Identity: Int] = [:]
+        var result: [Credit] = []
+        for person in people {
+            guard let name = person.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
+            let identity = person.personID.map { Identity(id: $0, name: name) }
+            let role = creditRole(person)
+            if let identity, let i = index[identity] {
+                if let role, !result[i].roles.contains(role) { result[i].roles.append(role) }
+                if result[i].person.portraitSource == nil, person.portraitSource != nil { result[i].person = person }
+            } else {
+                if let identity { index[identity] = result.count }
+                result.append(Credit(person: person, name: name, roles: [role].compactMap { $0 }))
+            }
+        }
+        return result
     }
 
     static func kind(_ stream: MediaStream) -> String? {
         ["Video": "视频", "Audio": "音频", "Subtitle": "字幕"][stream.type ?? ""]
+    }
+
+    /// Count only tracks resolved for the displayed version.
+    static func streamSummary(_ streams: [MediaStream]) -> String {
+        let counts = Dictionary(grouping: streams.compactMap(kind), by: { $0 })
+        return ["视频", "音频", "字幕"].compactMap { name in
+            counts[name].map { "\(name) \($0.count)" }
+        }.joined(separator: " · ")
     }
 
     static func fields(_ stream: MediaStream) -> [Field] {
@@ -124,9 +307,77 @@ enum MediaDetailInformation {
     }
 }
 
+/// Keep every choice in reach without a second menu or a horizontal scroll.
+/// Only an explicit selection can enable playback, even for mixed lists.
+struct PlaybackVersionStrip: View {
+    let sources: [MediaSource]
+    let selectedIndex: Int?
+    let select: (String) -> Void
+    @Environment(\.detailArtworkAppearance) private var appearance
+
+    var body: some View {
+        let choices = MediaDetailInformation.VersionChoice.all(sources)
+        Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+            ForEach(0..<((choices.count + 1) / 2), id: \.self) { row in
+                GridRow {
+                    option(choices[row * 2], at: row * 2)
+                    if row * 2 + 1 < choices.count { option(choices[row * 2 + 1], at: row * 2 + 1) }
+                }
+            }
+        }
+        .frame(maxWidth: DetailHeroColumns.Controls.versions.rawValue, alignment: .leading)
+        .background(SeatSidebarGeometry(id: "detail-version-strip"))
+    }
+
+    private func option(_ choice: MediaDetailInformation.VersionChoice, at index: Int) -> some View {
+        let selected = selectedIndex == index && choice.selectionID != nil
+        let edge = selected ? appearance.accentText : appearance.secondaryText.opacity(0.24)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let ordinal = "版本 \(index + 1)"
+        return Button {
+            if let id = choice.selectionID { select(id) }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(choice.title).font(.callout.weight(.semibold).monospacedDigit())
+                        .allowsTightening(true).minimumScaleFactor(0.82).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Image(systemName: selected ? "checkmark.circle.fill" : "\(index + 1).circle")
+                        .foregroundStyle(selected ? appearance.accentText : appearance.secondaryText)
+                        .fixedSize().accessibilityHidden(true)
+                }
+                Text(choice.summary.isEmpty ? ordinal : choice.summary).font(.caption.monospacedDigit())
+                    .foregroundStyle(appearance.secondaryText).truncationMode(.middle)
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .background(appearance.panelFill, in: shape)
+            .background(appearance.accentText.opacity(selected ? 0.12 : 0), in: shape)
+            .overlay(shape.strokeBorder(edge, lineWidth: selected ? 1.5 : 1))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .disabled(choice.selectionID == nil)
+        .accessibilityIdentifier("detail-version-option-\(index)")
+        .accessibilityLabel(choice.caption)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(choice.caption)
+        .shelfRefreshRegion(cornerRadius: 10)
+    }
+}
+
+private enum CreditLayout {
+    static let side: CGFloat = 80
+    static let columnWidth: CGFloat = 106
+    static let radius: CGFloat = 14
+    static var shape: RoundedRectangle { RoundedRectangle(cornerRadius: radius, style: .continuous) }
+}
+
 private struct CreditPortrait: View {
+    @Environment(\.detailArtworkAppearance) private var appearance
     @ObservedObject var model: ApplicationModel
-    let person: MediaCredit
+    let credit: MediaDetailInformation.Credit
     let cache: PosterCache
     @State private var image: NSImage?
     @State private var loadedKey: String?
@@ -134,7 +385,7 @@ private struct CreditPortrait: View {
     private var key: String {
         String(reflecting: [model.connection?.id.uuidString, model.connection?.baseURL.absoluteString,
                             model.connection?.serverID, model.connection?.userID, model.posterRevision.uuidString]
-               + (person.portraitSource?.cacheComponents ?? []))
+               + (credit.person.portraitSource?.cacheComponents ?? []))
     }
 
     var body: some View {
@@ -142,21 +393,22 @@ private struct CreditPortrait: View {
             if loadedKey == key, let image {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
-                Text(String((person.name ?? "").prefix(2))).font(.headline)
+                Text(credit.initials).font(.system(size: 24, weight: .medium))
+                    .foregroundStyle(appearance.secondaryText)
             }
         }
-        .frame(width: 58, height: 58)
-        .background(.quaternary)
-        .clipShape(Circle())
+        .frame(width: CreditLayout.side, height: CreditLayout.side)
+        .background(appearance.secondaryText.opacity(0.12))
+        .clipShape(CreditLayout.shape)
         .accessibilityHidden(true)
         .task(id: key) {
             image = nil
             loadedKey = nil
-            guard let source = person.portraitSource, let connection = model.connection,
+            guard let source = credit.person.portraitSource, let connection = model.connection,
                   let client = try? model.client(for: connection) else { return }
             let requestKey = key
             let result = await cache.load(key: requestKey, sources: [source], client: client,
-                                          role: .poster, requestWidth: 132)
+                                          role: .poster, requestWidth: Int(CreditLayout.side * 2))
             guard !Task.isCancelled, key == requestKey else { return }
             image = result
             loadedKey = requestKey
@@ -182,32 +434,40 @@ struct MediaDetailInformationView: View {
                 Text("演职人员").font(.title3.bold()).accessibilityAddTraits(.isHeader)
                     .background(SeatSidebarGeometry(id: "detail-credits")).shelfRefreshRegion()
                 ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 14) {
-                        ForEach(Array(people.enumerated()), id: \.offset) { _, person in
+                    HStack(alignment: .top, spacing: 12) {
+                        ForEach(Array(MediaDetailInformation.credits(people).enumerated()), id: \.offset) { _, credit in
+                            let role = credit.roles.joined(separator: " · ")
+                            let label = ([credit.name] + credit.roles).joined(separator: " · ")
                             VStack(spacing: 5) {
-                                CreditPortrait(model: model, person: person, cache: portraitCache)
-                                    .shelfRefreshRegion(cornerRadius: 29)
-                                Text(person.name ?? "").lineLimit(2).shelfRefreshRegion()
-                                if let role = MediaDetailInformation.creditRole(person) {
-                                    Text(role).font(.caption).foregroundStyle(appearance.secondaryText).lineLimit(2).shelfRefreshRegion()
+                                CreditPortrait(model: model, credit: credit, cache: portraitCache)
+                                    .shelfRefreshRegion(cornerRadius: CreditLayout.radius)
+                                Text(credit.name).font(.callout.weight(.medium)).shelfRefreshRegion()
+                                if !role.isEmpty {
+                                    Text(role).font(.caption).foregroundStyle(appearance.secondaryText).shelfRefreshRegion()
                                 }
-                            }.frame(width: 94).accessibilityElement(children: .combine)
+                            }
+                            .multilineTextAlignment(.center).lineLimit(2)
+                            .frame(width: CreditLayout.columnWidth)
+                            .accessibilityElement(children: .ignore).accessibilityLabel(label)
+                            .help(label)
                         }
                     }
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
         } else if awaitsCredits {
             VStack(alignment: .leading, spacing: 12) {
                 DetailPlaceholderLine(width: 80, font: .title3.bold())
                 ScrollView(.horizontal) {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 12) {
                         ForEach(0..<8, id: \.self) { _ in
                             VStack(spacing: 5) {
-                                Circle().fill(appearance.placeholderFill).frame(width: 58, height: 58)
-                                    .shelfRefreshRegion(cornerRadius: 29)
-                                DetailPlaceholderLine(width: 66, font: .body)
+                                CreditLayout.shape.fill(appearance.placeholderFill)
+                                    .frame(width: CreditLayout.side, height: CreditLayout.side)
+                                    .shelfRefreshRegion(cornerRadius: CreditLayout.radius)
+                                DetailPlaceholderLine(width: 66, font: .callout.weight(.medium))
                                 DetailPlaceholderLine(width: 40, font: .caption)
-                            }.frame(width: 94)
+                            }.frame(width: CreditLayout.columnWidth)
                         }
                     }
                 }.scrollIndicators(.hidden)
@@ -222,8 +482,7 @@ struct MediaDetailInformationView: View {
                         if !details.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 ForEach(details) { field in
-                                    LabeledContent(field.label, value: field.value)
-                                        .foregroundStyle(appearance.secondaryText).textSelection(.enabled)
+                                    informationRow(field)
                                 }
                             }
                             .frame(maxWidth: 540, alignment: .leading)
@@ -234,28 +493,43 @@ struct MediaDetailInformationView: View {
                     .background(SeatSidebarGeometry(id: "detail-technical-information"))
                 }
             } label: {
-                Label(detailsTitle, systemImage: "info.circle").font(.headline)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 12) {
+                    Label(detailsTitle, systemImage: "info.circle").font(.headline)
+                    let summary = MediaDetailInformation.streamSummary(streams)
+                    if !summary.isEmpty {
+                        Text(summary).font(.callout.monospacedDigit()).foregroundStyle(appearance.secondaryText)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .contentShape(Rectangle())
+                .shelfRefreshRegion()
             }
-            .padding(18)
-            .background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 14))
-            .shelfRefreshRegion(cornerRadius: 14, isBackdrop: true)
+            .padding(.vertical, 6)
             .accessibilityIdentifier("detail-technical-disclosure")
+        }
+    }
+
+    private func informationRow(_ field: MediaDetailInformation.Field) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(field.label).foregroundStyle(appearance.secondaryText).fixedSize()
+            Spacer(minLength: 0)
+            Text(field.value).multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         }
     }
 
     @ViewBuilder private var streamInformation: some View {
         if !streams.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
-                Text("音视频字幕信息").font(.title3.bold()).shelfRefreshRegion()
+                Text("音视频字幕信息").font(.title3.bold()).accessibilityAddTraits(.isHeader).shelfRefreshRegion()
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: 14) {
                         ForEach(Array(streams.enumerated()), id: \.offset) { _, stream in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(MediaDetailInformation.kind(stream) ?? "").font(.headline)
+                                Divider()
                                 ForEach(MediaDetailInformation.fields(stream)) { field in
-                                    LabeledContent(field.label, value: field.value)
-                                        .font(.caption).foregroundStyle(appearance.secondaryText).textSelection(.enabled)
+                                    informationRow(field).font(.callout.monospacedDigit())
                                 }
                             }.padding(14).frame(width: 250, alignment: .leading)
                                 .background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 10))

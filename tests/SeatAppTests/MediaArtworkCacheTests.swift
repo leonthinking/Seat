@@ -6,6 +6,189 @@ import SeatCore
 
 @MainActor
 final class MediaArtworkCacheTests: XCTestCase {
+    func testHeroPreparationIsBoundToTheDecodedEntryAndItsAccessGrant() throws {
+        let source = MediaArtworkSource(itemID: "movie", type: .backdrop, tag: "same")
+        let scope = HomeArtworkScope(connectionID: UUID(), serverID: "server", userID: "user",
+                                     baseURL: "https://example.invalid", libraryID: "library", posterRevision: UUID())
+        let grant = UUID()
+        func makeEntry(_ color: NSColor) -> PosterCache.Entry {
+            let image = NSImage(size: NSSize(width: 320, height: 180), flipped: false) { rect in
+                color.setFill()
+                rect.fill()
+                return true
+            }
+            return PosterCache.Entry(image: image, source: source)
+        }
+        func prepare(_ entry: PosterCache.Entry, scope request: HomeArtworkScope,
+                     key: String = "key", revision: UUID) throws -> HomeArtworkSnapshot {
+            try XCTUnwrap(entry.heroSnapshot(scope: request, itemID: source.itemID,
+                                             requestKey: key, accessRevision: revision))
+        }
+        weak var original: PosterCache.Entry?
+        var remembered: HomeArtworkSnapshot?
+        do {
+            let entry = makeEntry(.blue)
+            original = entry
+            let first = try prepare(entry, scope: scope, revision: grant)
+            remembered = first
+            remembered?.selectionID = UUID()
+            let warm = try prepare(entry, scope: scope, revision: grant)
+            XCTAssertTrue(warm.image === first.image)
+            XCTAssertTrue(warm.blurredBackground === first.blurredBackground)
+            XCTAssertTrue(warm.original === entry)
+            XCTAssertNil(warm.selectionID)
+            let replacement = makeEntry(.red)
+            let upgraded = try prepare(replacement, scope: scope, revision: grant)
+            XCTAssertNotEqual(upgraded.imageID, first.imageID)
+            XCTAssertTrue(upgraded.original === replacement)
+
+            let refreshed = try prepare(entry, scope: scope, key: "new", revision: grant)
+            XCTAssertEqual(refreshed.requestKey, "new")
+            XCTAssertFalse(refreshed.image === first.image)
+            let newGrant = UUID()
+            let renewed = try prepare(entry, scope: scope, key: "new", revision: newGrant)
+            XCTAssertEqual(renewed.accessRevision, newGrant)
+            XCTAssertFalse(renewed.image === refreshed.image)
+            let otherUser = HomeArtworkScope(connectionID: scope.connectionID, serverID: scope.serverID, userID: "other",
+                baseURL: scope.baseURL, libraryID: scope.libraryID, posterRevision: scope.posterRevision)
+            let other = try prepare(entry, scope: otherUser, key: "new", revision: newGrant)
+            XCTAssertEqual(other.scope, otherUser)
+            XCTAssertFalse(other.image === renewed.image)
+            XCTAssertNil(entry.heroSnapshot(scope: nil, itemID: source.itemID, requestKey: "new", accessRevision: newGrant))
+        }
+        XCTAssertNil(original)
+        XCTAssertNotNil(remembered?.blurredBackground)
+        XCTAssertNil(remembered?.original, "A window tint must not pin a full-size poster in memory")
+    }
+
+    func testMountedMovieCardRetainsImageAcrossRoutesAndWithdrawsItOnAccountChange() async throws {
+        // MovieCard need not observe the whole model. Its mounted MediaPoster
+        // still has to retire a previously loaded image when the account changes.
+        let first = makeClient(userID: "first")
+        let second = makeClient(userID: "second", connectionID: first.client.connection.id)
+        let requests = CacheRequests()
+        let red = try XCTUnwrap(NSImage(size: NSSize(width: 40, height: 60), flipped: false) { rect in
+            NSColor.red.setFill()
+            rect.fill()
+            return true
+        }.tiffRepresentation)
+        let secondReply = DispatchSemaphore(value: 0)
+        ArtworkCacheURLProtocol.handler = { request in
+            requests.append(request)
+            if requests.values.count == 1 { return (200, red) }
+            _ = secondReply.wait(timeout: .now() + 5)
+            return (403, Data())
+        }
+        defer {
+            secondReply.signal()
+            first.session.invalidateAndCancel()
+            second.session.invalidateAndCancel()
+            ArtworkCacheURLProtocol.handler = nil
+        }
+        let model = ApplicationModel(storage: CreditFixtureStorage(first.client.connection),
+            credentials: CredentialAccess(read: { _ in "fixture" }, save: { _, _ in }, remove: { _ in }),
+            clientFactory: { connection, _, _ in connection.userID == "first" ? first.client : second.client })
+        let poster = MovieCard(model: model, item: try media(["ImageTags": ["Primary": "same"]]), caption: .white)
+        let size = NSSize(width: 120, height: 240)
+        let host = NSHostingController(rootView: poster.frame(width: size.width, height: size.height))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        host.view.frame.size = size
+        defer { window.contentViewController = nil; window.close() }
+        func showsRed() throws -> Bool {
+            host.view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
+            host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
+            let center = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+            return center.redComponent > 0.9 && center.blueComponent < 0.2
+        }
+        let loaded = ContinuousClock.now + .seconds(3)
+        while try !showsRed(), ContinuousClock.now < loaded { try await Task.sleep(for: .milliseconds(15)) }
+        XCTAssertTrue(try showsRed())
+        let revision = model.cardArtworkRevision
+        model.page = "favorites"
+        XCTAssertEqual(model.cardArtworkRevision, revision)
+        XCTAssertTrue(try showsRed())
+        XCTAssertEqual(requests.values.count, 1)
+
+        model.saved.connections = [second.client.connection]
+        XCTAssertNotEqual(model.cardArtworkRevision, revision)
+        let changed = ContinuousClock.now + .seconds(3)
+        while requests.values.count < 2, ContinuousClock.now < changed { try await Task.sleep(for: .milliseconds(15)) }
+        XCTAssertFalse(try showsRed(), "The old poster must disappear before the new account receives its reply")
+        XCTAssertEqual(requests.values.count, 2)
+        secondReply.signal()
+        await model.shutdown()
+    }
+
+    func testMountedCardPostersRetryFailedBrowseArtworkWithoutObservingTheWholeWindow() async throws {
+        let fixture = makeClient()
+        let model = ApplicationModel(storage: CreditFixtureStorage(fixture.client.connection),
+            credentials: CredentialAccess(read: { _ in "fixture" }, save: { _, _ in }, remove: { _ in }),
+            clientFactory: { _, _, _ in fixture.client })
+        model.libraries = [MediaLibrary(id: "library", name: "Fixture")]
+        model.selectedLibraryID = "library"
+        let requests = CacheRequests(), views = CacheRequests()
+        let image = try XCTUnwrap(NSImage(size: NSSize(width: 160, height: 90), flipped: false) { rect in
+            NSColor.red.setFill()
+            rect.fill()
+            return true
+        }.tiffRepresentation)
+        ArtworkCacheURLProtocol.handler = { request in
+            let path = request.url!.path
+            if path.hasSuffix("/Views") { views.append(request) }
+            guard path.contains("/Images/") else { throw ArtworkCacheURLProtocol.Delay.untilCancelled }
+            requests.append(request)
+            if !path.contains("/loaded/"), requests.values.filter({ $0.url?.path == path }).count == 1 {
+                return (503, Data())
+            }
+            return (200, image)
+        }
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let poster = try media(["Id": "poster", "ImageTags": ["Primary": "a"]])
+        let resume = try media(["Id": "resume", "BackdropImageTags": ["b"]])
+        let episode = try media(["Id": "episode", "Type": "Episode", "BackdropImageTags": ["c"]])
+        let neighbor = try media(["Id": "neighbor", "ImageTags": ["Primary": "d"]])
+        let loaded = try media(["Id": "loaded", "ImageTags": ["Primary": "e"]])
+        // A fixed root prevents any parent subscription from hiding a missed invalidation.
+        let host = NSHostingController(rootView: HStack(spacing: 0) {
+            MediaPoster(model: model, item: poster, previewKind: .poster)
+            MediaPoster(model: model, item: resume, role: .landscape, previewKind: .continuing)
+            MediaPoster(model: model, item: episode, role: .landscape)
+            MediaPoster(model: model, item: neighbor, previewKind: .poster, allowsManualRefresh: false)
+            MediaPoster(model: model, item: loaded, previewKind: .poster)
+        }.frame(width: 400, height: 80))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 80), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        host.view.frame.size = NSSize(width: 400, height: 80)
+        defer { window.contentViewController = nil; window.close() }
+        func redSlots() throws -> [Int] {
+            host.view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
+            host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
+            return (0..<5).filter { index in
+                let pixel = bitmap.colorAt(x: (2 * index + 1) * bitmap.pixelsWide / 10, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB)
+                return (pixel?.redComponent ?? 0) > 0.9 && (pixel?.blueComponent ?? 1) < 0.2
+            }
+        }
+        for round in 0...2 {
+            if round > 0 { model.refreshFromToolbar() }
+            let expected = round == 0 ? [4] : [0, 1, 4]
+            let limit = ContinuousClock.now + .seconds(3)
+            while try (redSlots() != expected || views.values.count < round || requests.values.count < 5), ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertEqual(try redSlots(), expected)
+            XCTAssertEqual(views.values.count, round)
+            XCTAssertEqual(requests.values.count, round == 0 ? 5 : 7)
+        }
+        await model.shutdown()
+    }
+
     func testPosterKeepsItsSlotAndOnlyShowsMissingArtworkAfterTheRequestFinishes() async throws {
         let fixture = makeClient(), connection = fixture.client.connection
         let model = ApplicationModel(storage: CreditFixtureStorage(connection),
@@ -215,6 +398,157 @@ final class MediaArtworkCacheTests: XCTestCase {
             let item = try media(["ImageTags": ["Logo": tag]])
             let result = await cache.load(key: "wordmark", item: item, client: fixture.client, role: .logo)
             XCTAssertEqual(result != nil, ["title", "green", "dark", "red", "gray", "charcoal"].contains(tag), tag)
+        }
+    }
+
+    func testMulticolorLogoKeepsSourcePixelsAndUsesTheSharedCopyGradient() async throws {
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let image = NSImage(size: NSSize(width: 300, height: 127), flipped: false) { _ in
+            for x in stride(from: 20, to: 280, by: 40) {
+                NSColor(srgbRed: 0.81, green: 0.95, blue: 0.24, alpha: 1).setFill()
+                NSRect(x: x, y: 12, width: 24, height: 103).fill()
+                NSColor(srgbRed: 0.97, green: 0.47, blue: 0.58, alpha: 1).setFill()
+                NSRect(x: x + 2, y: 14, width: 20, height: 99).fill()
+            }
+            return true
+        }
+        let data = try XCTUnwrap(image.tiffRepresentation)
+        ArtworkCacheURLProtocol.handler = { _ in (200, data) }
+        let sources = try media(["ImageTags": ["Logo": "pink"]]).artworkSources(for: .logo)
+        let loaded = await PosterCache().loadLogo(key: "pink", sources: sources, client: fixture.client)
+        let entry = try XCTUnwrap(loaded)
+        let ink = try XCTUnwrap(entry.logoInk)
+        XCTAssertTrue(ink.isLight)
+        XCTAssertLessThan(ink.fieldLimit, DetailArtworkAppearance.maximumDarkLuminance)
+
+        func pixels(_ view: some View) throws -> Data {
+            let renderer = ImageRenderer(content: view.frame(width: 280, height: 62, alignment: .bottomLeading))
+            renderer.scale = 2
+            return try XCTUnwrap(renderer.cgImage?.dataProvider?.data) as Data
+        }
+        let source = try pixels(Image(nsImage: entry.image).resizable().interpolation(.high).scaledToFit())
+        XCTAssertTrue(source.contains { $0 != 0 })
+        for light in [false, true] {
+            let contrast = FilmHeroContrast(isLight: light, ink: ink)
+            XCTAssertFalse(contrast.isLight)
+            XCTAssertLessThan(contrast.limit, DetailArtworkAppearance.maximumDarkLuminance)
+            let color = contrast.color(SeatChromeRGB(red: 0.98, green: 0.75, blue: 0.56))
+            XCTAssertLessThanOrEqual(color.relativeLuminance, ink.fieldLimit + 0.0001)
+            XCTAssertGreaterThan(color.red, color.green)
+            XCTAssertGreaterThan(color.green, color.blue)
+            for detail in [true, false] {
+                let title = FilmHeroTitle(name: "影片", width: 900, logo: entry, isLight: light,
+                                          isDetail: detail, reportsFrame: false)
+                XCTAssertEqual(try pixels(title), source,
+                               "The transparent bitmap must match a plain image without a halo, stroke, fill or tint")
+            }
+        }
+    }
+
+    func testReplacedLogoReusesOriginalBackdropWhileDetailUpgradeIsPending() throws {
+        let sky = NSImage(size: NSSize(width: 48, height: 24), flipped: false) { rect in
+            NSColor(srgbRed: 0.67, green: 0.90, blue: 0.98, alpha: 1).setFill()
+            rect.fill()
+            return true
+        }
+        let original = DetailArtworkAppearance.heroField(from: sky)
+        XCTAssertTrue(original.isLight)
+        let pink = PosterCache.LogoInk(isLight: true, fieldLimit: 0.03)
+        let black = PosterCache.LogoInk(isLight: false, fieldLimit: 0.19)
+        let gray = PosterCache.LogoInk(isLight: false, fieldLimit: 0.79)
+        let preview = original.reading(ink: pink)
+        XCTAssertFalse(preview.isLight)
+        XCTAssertTrue(preview.toolbarAppearance.isLight, "Home without a Favorites segment still has text on the bright sky")
+        XCTAssertTrue(preview.toolbarAppearance.colorField === original.colorField)
+        XCTAssertTrue(preview.reading(ink: nil).colorField === original.colorField,
+                      "A missing or withdrawn wordmark must restore the original field for plain text")
+        let detail = preview.reading(ink: black)
+        XCTAssertTrue(detail.isLight)
+        XCTAssertTrue(detail.colorField === original.colorField, "A replacement must use the source colours")
+        let brighter = preview.reading(ink: gray)
+        let image = try XCTUnwrap(brighter.colorField)
+        let field = try XCTUnwrap(ArtworkColorSamples(image: image, maximumDimension: 12))
+        XCTAssertGreaterThan(field.headingColor.relativeLuminance, 0.77)
+        XCTAssertTrue(original.reading(ink: pink).colorField === preview.colorField)
+        XCTAssertTrue(preview.reading(ink: gray).colorField === image)
+    }
+
+    func testBlackAndWhiteLogoProtectsBothSetsOfLettersAcrossBackdrops() async throws {
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        for portion in [0.3, 0.5, 0.7] {
+            let mark = NSImage(size: NSSize(width: 320, height: 160), flipped: false) { rect in
+                let content = rect.insetBy(dx: 40, dy: 18)
+                NSColor.white.setFill()
+                content.fill()
+                NSColor.black.setFill()
+                content.divided(atDistance: content.width * portion, from: .minXEdge).slice.fill()
+                return true
+            }
+            let image = try XCTUnwrap(mark.tiffRepresentation)
+            ArtworkCacheURLProtocol.handler = { _ in (200, image) }
+            let sources = try media(["ImageTags": ["Logo": "two-tone"]]).artworkSources(for: .logo)
+            let entry = await PosterCache().loadLogo(key: "two-tone", sources: sources, client: fixture.client)
+            let ink = try XCTUnwrap(entry?.logoInk)
+            let fields = try [NSColor.black, .white, .red, .green, .blue, .magenta].map { color in
+                let backdrop = NSImage(size: NSSize(width: 48, height: 24), flipped: false) { rect in
+                    color.setFill()
+                    rect.fill()
+                    return true
+                }
+                let reading = DetailArtworkAppearance.heroField(from: backdrop).reading(ink: ink)
+                let field = try XCTUnwrap(reading.colorField)
+                return try XCTUnwrap(ArtworkColorSamples(image: field, maximumDimension: 12)).headingColor
+            }
+            for left in fields {
+                for right in fields {
+                    let mixed = SeatChromeRGB(red: (left.red + right.red) / 2, green: (left.green + right.green) / 2,
+                                              blue: (left.blue + right.blue) / 2)
+                    let background = mixed.relativeLuminance + 0.05
+                    XCTAssertGreaterThanOrEqual(min(background / 0.05, 1.05 / background), 4.5)
+                }
+            }
+        }
+    }
+
+    func testHeroGradientProtectsMidtoneInkDuringOppositeToneUpgrades() throws {
+        let images = [NSColor.white, NSColor.black].map { color in
+            NSImage(size: NSSize(width: 40, height: 20), flipped: false) { rect in
+                color.setFill()
+                rect.fill()
+                return true
+            }
+        }
+        let appearances = images.map(DetailArtworkAppearance.heroField)
+        XCTAssertEqual(appearances.map(\.isLight), [true, false])
+        for lightInk in [false, true] {
+            let luminance = lightInk ? 0.38 : 0.07
+            let limit = lightInk ? (luminance + 0.05) / 4.7 - 0.05 : (luminance + 0.05) * 4.7 - 0.05
+            let ink = PosterCache.LogoInk(isLight: lightInk, fieldLimit: limit)
+            let detail = DetailArtwork(poster: nil, posterPending: false, landscape: images[1],
+                appearance: appearances[1].reading(ink: ink),
+                upgrade: .init(image: images[0], previous: appearances[0].reading(ink: ink), progress: 0.25))
+            XCTAssertFalse(detail.changesCopyTone, "The same logo keeps its text colour")
+            let toolbar = detail.toolbarStyle(itemID: "film", overPicture: true)
+            XCTAssertFalse(toolbar.isLight)
+            XCTAssertEqual(toolbar.titleBand, .full, "The top title crosses the bright preview independently of the logo")
+            XCTAssertEqual(detail.toolbarStyle(itemID: "film", overPicture: false).titleBand, detail.appearance.titleBand)
+            let fields = try appearances.map { appearance -> SeatChromeRGB in
+                let reading = appearance.reading(ink: ink)
+                XCTAssertEqual(reading.isLight, !lightInk)
+                let field = try XCTUnwrap(reading.colorField)
+                XCTAssertTrue(appearance.reading(ink: ink).colorField === field, "Reuse the prepared wash across layout passes")
+                return try XCTUnwrap(ArtworkColorSamples(image: field, maximumDimension: 8)).headingColor
+            }
+            for progress in [0.0, 0.25, 0.5, 0.75, 1] {
+                func mix(_ a: Double, _ b: Double) -> Double { a * (1 - progress) + b * progress }
+                let backing = SeatChromeRGB(red: mix(fields[0].red, fields[1].red),
+                                            green: mix(fields[0].green, fields[1].green),
+                                            blue: mix(fields[0].blue, fields[1].blue)).relativeLuminance
+                let ratio = (max(luminance, backing) + 0.05) / (min(luminance, backing) + 0.05)
+                XCTAssertGreaterThanOrEqual(ratio, 4.5, "Readability during a tone change at \(progress)")
+            }
         }
     }
 
@@ -490,6 +824,564 @@ final class MediaArtworkCacheTests: XCTestCase {
         XCTAssertEqual(recorder.values.count, 1)
     }
 
+    func testBrowseArtworkRestoresPosterAndHeroBeforeNetworkAndWithdrawsDeniedPreview() async throws {
+        let directory = try thumbnailDirectory()
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let item = try media(["ImageTags": ["Primary": "card", "Thumb": "scene"], "BackdropImageTags": ["missing"]])
+        for kind in [ContinuingCache.ArtworkKind.poster, .hero] {
+            let sources = item.artworkSources(for: kind.role)
+            let width = kind.maximumDimension
+            let first = ContinuingCache(directory: directory)
+            let data = try png(width: kind == .poster ? 120 : 960, height: kind == .poster ? 180 : 540)
+            ArtworkCacheURLProtocol.handler = { $0.url!.path.contains("Backdrop") ? (404, Data()) : (200, data) }
+            let live = await PosterCache().loadBrowseEntry(key: "fresh", sources: sources, client: fixture.client,
+                kind: kind, requestWidth: width, store: first) { _ in XCTFail("Unexpected first-launch preview") }
+            XCTAssertEqual(live?.source, sources.last)
+            XCTAssertEqual(live?.isPreview, false)
+            await first.flush()
+
+            let store = ContinuingCache(directory: directory)
+            let gate = PosterRequestGate(limit: 1), cache = PosterCache(gate: gate)
+            ArtworkCacheURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+            await gate.acquire()
+            var visible: PosterCache.Entry?
+            let task = Task {
+                await cache.loadBrowseEntry(key: "restart", sources: sources, client: fixture.client,
+                    kind: kind, requestWidth: width, store: store) { visible = $0 }
+            }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while await gate.waitingCount == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(visible?.source, sources.last)
+            XCTAssertEqual(visible?.isPreview, true)
+            XCTAssertEqual(visible?.image.size, live?.image.size)
+            await gate.release()
+            let offline = await task.value
+            XCTAssertTrue(offline === visible)
+
+            ArtworkCacheURLProtocol.handler = { _ in (403, Data()) }
+            let denied = await cache.loadBrowseEntry(key: "restart", sources: sources, client: fixture.client,
+                kind: kind, requestWidth: width, store: store) { _ in }
+            XCTAssertNil(denied, "The offline preview must not satisfy a later request")
+            let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: fixture.client.connection,
+                sources: sources, width: width, kind: kind))
+            let removed = await store.loadArtwork(key)
+            XCTAssertNil(removed)
+        }
+    }
+
+    func testBrowseArtworkHomePreviewHandsOffToDetailAndRetiresOnTrustFailure() async throws {
+        try await assertColdPreviewRetired { throw URLError(.serverCertificateUntrusted) }
+    }
+
+    func testBrowseArtworkColdHomePreviewRetiresOnGoneOrCorruptDetailImage() async throws {
+        try await assertColdPreviewRetired { (410, Data()) }
+        try await assertColdPreviewRetired { (200, Data("invalid".utf8)) }
+    }
+
+    private func assertColdPreviewRetired(_ response: @escaping () throws -> (Int, Data)) async throws {
+        let fixture = makeClient(), connection = fixture.client.connection
+        let directory = try thumbnailDirectory()
+        let seed = ContinuingCache(directory: directory)
+        let movie = try media(["BackdropImageTags": ["scene"]])
+        seed.saveBrowse(.init(libraryIDs: ["library"], items: [movie], homeLibraryID: "library",
+                              homeLibraries: [MediaLibrary(id: "library", name: "Fixture")], recommendations: [movie]),
+                        scope: .home, for: connection)
+        let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: connection, sources: movie.landscapeArtworkSources,
+                                                           width: 1600, kind: .hero))
+        let data = try XCTUnwrap(NSImage(size: NSSize(width: 320, height: 180), flipped: false) { rect in
+            NSColor.blue.setFill(); rect.fill(); return true
+        }.tiffRepresentation)
+        seed.saveArtwork(try XCTUnwrap(NSBitmapImageRep(data: data)?.cgImage), sourceIndex: 0, key: key)
+        await seed.flush()
+        let store = ContinuingCache(directory: directory)
+        let model = ApplicationModel(storage: CreditFixtureStorage(connection),
+            credentials: CredentialAccess(read: { _ in "fixture" }, save: { _, _ in }, remove: { _ in }),
+            clientFactory: { _, _, _ in fixture.client }, continuingCache: store)
+        let gate = DispatchSemaphore(value: 0), requests = CacheRequests(), views = CacheRequests()
+        ArtworkCacheURLProtocol.handler = { request in
+            if request.url?.path.hasSuffix("/Views") == true { views.append(request) }
+            guard request.url?.path.contains("/Images/") == true else { throw ArtworkCacheURLProtocol.Delay.untilCancelled }
+            requests.append(request)
+            if request.url?.query?.contains("MaxWidth=1600") == true { throw URLError(.notConnectedToInternet) }
+            _ = gate.wait(timeout: .now() + 5)
+            return try response()
+        }
+        let size = NSSize(width: 320, height: 180)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer {
+            gate.signal()
+            window.contentViewController = nil
+            window.close()
+            fixture.session.invalidateAndCancel()
+            ArtworkCacheURLProtocol.handler = nil
+        }
+        model.refresh()
+        let restored = ContinuousClock.now + .seconds(3)
+        while views.values.isEmpty, ContinuousClock.now < restored { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(views.values.count, 1)
+        XCTAssertEqual(model.selectedLibraryID, "")
+        XCTAssertEqual(model.homeDisplayLibraryID, "library")
+        let item = try XCTUnwrap(model.homeRecommendations.first)
+        var artwork: HomeArtworkSnapshot?
+        let home = NSHostingController(rootView: MediaPoster(model: model, item: item, role: .landscape,
+            requestWidth: 1600, showsPlaceholder: false, reportsHomeArtwork: true)
+            .onPreferenceChange(HomeArtworkPreferenceKey.self) { artwork = $0 })
+        window.contentViewController = home
+        home.view.frame.size = size
+        let homeDeadline = ContinuousClock.now + .seconds(3)
+        while artwork == nil || requests.values.isEmpty, ContinuousClock.now < homeDeadline {
+            home.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let snapshot = try XCTUnwrap(artwork)
+        let original = try XCTUnwrap(snapshot.original)
+        XCTAssertTrue(original.isPreview)
+        XCTAssertTrue(snapshot.homeAppearance.hasArtwork)
+
+        model.showDetail(item, fromHero: true)
+        XCTAssertEqual(model.selectedLibraryID, "")
+        XCTAssertEqual(model.homeDisplayLibraryID, "library")
+        XCTAssertEqual(model.detail?.id, item.id)
+        var states: [Bool] = []
+        let detail = NSHostingController(rootView: DetailArtworkHost(model: model, item: item, preview: snapshot,
+            policyOverride: HomeAtmospherePolicy(reduceTransparency: false, increasedContrast: false, reduceMotion: true)) { art in
+            Color.clear.onChange(of: art.landscape === original.image, initial: true) { _, visible in states.append(visible) }
+        })
+        window.contentViewController = detail
+        detail.view.frame.size = size
+        let mounted = ContinuousClock.now + .seconds(3)
+        while states.isEmpty || requests.values.count < 2, ContinuousClock.now < mounted {
+            detail.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(states, [true], "The first detail frame must keep the exact preview, with no empty flash")
+        gate.signal()
+        let resolved = ContinuousClock.now + .seconds(3)
+        while states.last != false, ContinuousClock.now < resolved { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(states, [true, false])
+        let disk = await store.loadArtwork(key)
+        XCTAssertNil(disk)
+        await model.shutdown()
+    }
+
+    func testBrowseArtworkManualRefreshRetriesOnlyUnverifiedVisibleImages() async throws {
+        let fixture = makeClient(), connection = fixture.client.connection
+        let store = ContinuingCache(directory: try thumbnailDirectory())
+        let model = ApplicationModel(storage: CreditFixtureStorage(connection),
+            credentials: CredentialAccess(read: { _ in "fixture" }, save: { _, _ in }, remove: { _ in }),
+            clientFactory: { _, _, _ in fixture.client }, continuingCache: store)
+        model.libraries = [MediaLibrary(id: "library", name: "Fixture")]
+        model.selectedLibraryID = "library"
+        let movie = try media(["BackdropImageTags": ["scene"], "ImageTags": ["Logo": "title"]])
+        let neighbor = try media(["Id": "hidden", "BackdropImageTags": ["scene"], "ImageTags": ["Logo": "title"]])
+        let scene = try XCTUnwrap(NSImage(size: NSSize(width: 320, height: 180), flipped: false) { rect in
+            NSColor.blue.setFill(); rect.fill(); return true
+        }.tiffRepresentation)
+        let logo = try XCTUnwrap(NSImage(size: NSSize(width: 120, height: 40), flipped: false) { rect in
+            NSColor.white.setFill(); rect.insetBy(dx: 12, dy: 6).fill(); return true
+        }.tiffRepresentation)
+        let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: connection,
+            sources: movie.landscapeArtworkSources, width: 1600, kind: .hero))
+        store.saveArtwork(try XCTUnwrap(NSBitmapImageRep(data: scene)?.cgImage), sourceIndex: 0, key: key)
+        let requests = CacheRequests(), views = CacheRequests()
+        ArtworkCacheURLProtocol.handler = { request in
+            let path = request.url!.path
+            if path.hasSuffix("/Views") { views.append(request) }
+            guard path.contains("/Images/") else { throw ArtworkCacheURLProtocol.Delay.untilCancelled }
+            requests.append(request)
+            if requests.values.filter({ $0.url?.path == path }).count == 1 { return (503, Data()) }
+            return (200, path.hasSuffix("/Logo") ? logo : scene)
+        }
+        var banner: HomeArtworkSnapshot?, hasLogo = false
+        let host = NSHostingController(rootView: VStack {
+            MediaPoster(model: model, item: movie, role: .landscape, requestWidth: 1600, reportsHomeArtwork: true)
+                .onPreferenceChange(HomeArtworkPreferenceKey.self) { banner = $0 }
+            FilmLogoHost(model: model, item: movie, hasBackdrop: true) { entry in
+                Color.clear.onChange(of: entry != nil, initial: true) { _, shown in hasLogo = shown }
+            }
+            MediaPoster(model: model, item: neighbor, role: .landscape, requestWidth: 1600,
+                        reportsHomeArtwork: true, contributesHomeArtwork: false, allowsManualRefresh: false)
+            FilmLogoHost(model: model, item: neighbor, hasBackdrop: true, active: false) { _ in Color.clear }
+        }.frame(width: 320, height: 360))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 360), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        defer {
+            window.contentViewController = nil
+            window.close()
+            fixture.session.invalidateAndCancel()
+            ArtworkCacheURLProtocol.handler = nil
+        }
+        let initial = ContinuousClock.now + .seconds(3)
+        while banner == nil || requests.values.count < 3, ContinuousClock.now < initial {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let first = try XCTUnwrap(banner)
+        XCTAssertEqual(first.original?.isPreview, true)
+        XCTAssertFalse(hasLogo)
+        model.refreshFromToolbar()
+        let retry = ContinuousClock.now + .seconds(3)
+        while !hasLogo || banner?.original?.isPreview != false || views.values.isEmpty, ContinuousClock.now < retry {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(banner?.requestKey, first.requestKey)
+        XCTAssertEqual(banner?.original?.isPreview, false)
+        XCTAssertTrue(hasLogo)
+        model.refreshFromToolbar()
+        let verified = ContinuousClock.now + .seconds(3)
+        while views.values.count < 2, ContinuousClock.now < verified { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(views.values.count, 2)
+        let paths = requests.values.compactMap { $0.url?.path }
+        XCTAssertEqual(paths.filter { $0.contains("/hidden/") }.count, 1, "Only the initial neighboring backdrop may preload")
+        XCTAssertEqual(paths.filter { $0.contains("/movie/") && $0.hasSuffix("/Logo") }.count, 2)
+        XCTAssertEqual(paths.filter { $0.contains("/movie/") && $0.contains("/Backdrop/") }.count, 2)
+        await model.shutdown()
+    }
+
+    func testBrowseArtworkLogoPreservesAlphaAndCoalescesWithoutPromotingPreview() async throws {
+        let directory = try thumbnailDirectory()
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let connection = fixture.client.connection
+        let sources = try media(["ImageTags": ["Logo": "mark"]]).artworkSources(for: .logo)
+        let first = ContinuingCache(directory: directory)
+        let data = try XCTUnwrap(NSImage(size: NSSize(width: 120, height: 40), flipped: false) { rect in
+            NSColor.white.setFill()
+            rect.insetBy(dx: 12, dy: 6).fill()
+            return true
+        }.tiffRepresentation)
+        ArtworkCacheURLProtocol.handler = { _ in (200, data) }
+        let live = await PosterCache().loadBrowseEntry(key: "first", sources: sources, client: fixture.client,
+            kind: .logo, requestWidth: 600, store: first) { _ in XCTFail("Unexpected first-launch preview") }
+        XCTAssertEqual(live?.logoInk?.isLight, true)
+        await first.flush()
+        let store = ContinuingCache(directory: directory)
+        let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: connection, sources: sources, width: 600, kind: .logo))
+        let record = await store.loadArtwork(key)
+        XCTAssertEqual(record?.data.starts(with: [0x89, 0x50, 0x4e, 0x47]), true)
+
+        let gate = PosterRequestGate(limit: 1), cache = PosterCache(gate: gate)
+        let requests = CacheRequests()
+        ArtworkCacheURLProtocol.handler = { request in requests.append(request); return (200, data) }
+        await gate.acquire()
+        var previews: [PosterCache.Entry] = []
+        func request() -> Task<PosterCache.Entry?, Never> {
+            Task {
+                await cache.loadBrowseEntry(key: "restart", sources: sources, client: fixture.client,
+                    kind: .logo, requestWidth: 600, store: store) { preview in
+                        cache.rememberVisibleLogo(preview, key: "restart", connection: connection)
+                        previews.append(preview)
+                    }
+            }
+        }
+        let firstRequest = request()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while previews.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let bridge = cache.displayedLogoPreview(key: "restart", connection: connection, sources: sources)
+        XCTAssertTrue(bridge === previews.first)
+        XCTAssertNil(cache.displayedLogoPreview(key: "different-grant", connection: connection, sources: sources))
+        let secondRequest = request()
+        while previews.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(previews.count, 2)
+        for preview in previews {
+            XCTAssertTrue(preview.isPreview)
+            XCTAssertEqual(preview.logoInk?.isLight, true, "Transparent ink detection must survive the disk round trip")
+            XCTAssertTrue(bridge === preview)
+        }
+        XCTAssertNil(cache.cachedLogo(key: "restart", connection: connection, sources: sources))
+        await gate.release()
+        let home = await firstRequest.value, detail = await secondRequest.value
+        XCTAssertEqual(requests.values.count, 1)
+        XCTAssertTrue(home === detail)
+        XCTAssertEqual(home?.isPreview, false)
+        await store.flush()
+
+        ArtworkCacheURLProtocol.handler = { _ in throw URLError(.serverCertificateUntrusted) }
+        let later = PosterCache()
+        var stale: PosterCache.Entry?
+        let untrusted = await later.loadBrowseEntry(key: "later", sources: sources, client: fixture.client,
+            kind: .logo, requestWidth: 600, store: store) { preview in
+                stale = preview
+                later.rememberVisibleLogo(preview, key: "later", connection: connection)
+            }
+        XCTAssertNil(untrusted)
+        XCTAssertNil(later.displayedLogoPreview(key: "later", connection: connection, sources: sources))
+        XCTAssertEqual(stale?.isPreview, true)
+        let removed = await store.loadArtwork(key)
+        XCTAssertNil(removed)
+    }
+
+    func testBrowseArtworkHeroBudgetTracksInterleavedStores() async throws {
+        let directory = try thumbnailDirectory()
+        let stores = [ContinuingCache(directory: directory), ContinuingCache(directory: directory)]
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel() }
+        let image = try XCTUnwrap(NSBitmapImageRep(data: png(width: 64, height: 36))?.cgImage)
+        for index in 0..<11 {
+            let source = MediaArtworkSource(itemID: "movie", type: .thumb, tag: "scene-\(index)")
+            let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: fixture.client.connection,
+                sources: [source], width: 1600, kind: .hero))
+            let store = stores[index % 2]
+            store.saveArtwork(image, sourceIndex: 0, key: key)
+            let written = await store.loadArtwork(key)
+            XCTAssertNotNil(written)
+        }
+        let folder = directory.appendingPathComponent("ContinuingCache")
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(files.filter { $0.hasSuffix(".hero") }.count, 10)
+    }
+
+    func testBrowseArtworkBudgetsAreIndependentAndPurgeLeavesPageDataIntact() async throws {
+        let directory = try thumbnailDirectory()
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel() }
+        let store = ContinuingCache(directory: directory)
+        let connection = fixture.client.connection
+        let image = try XCTUnwrap(NSBitmapImageRep(data: png(width: 64, height: 36))?.cgImage)
+        let item = try media(["ImageTags": ["Thumb": "tag"]])
+        store.save(.init(libraryIDs: ["library"], homeLibraryID: nil, items: [item]), scope: .all, for: connection)
+        let kinds: [ContinuingCache.ArtworkKind] = [.continuing, .poster, .hero, .logo]
+        for kind in kinds {
+            for index in 0...kind.limit {
+                let source = MediaArtworkSource(itemID: "movie", type: .thumb, tag: "private-tag-\(index)")
+                let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: connection, sources: [source], width: 600, kind: kind))
+                store.saveArtwork(image, sourceIndex: 0, key: key)
+            }
+        }
+        await store.flush()
+        let folder = directory.appendingPathComponent("ContinuingCache")
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        for kind in kinds {
+            let matches = files.filter { $0.pathExtension == kind.rawValue }
+            XCTAssertEqual(matches.count, kind.limit)
+            let sample = try XCTUnwrap(matches.first)
+            XCTAssertFalse(sample.lastPathComponent.contains("private-tag"))
+            let attrs = try FileManager.default.attributesOfItem(atPath: sample.path)
+            XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        }
+        let restarted = ContinuingCache(directory: directory)
+        restarted.removeAllArtwork(connectionID: connection.id)
+        await restarted.flush()
+        let page = await restarted.load(.all, for: connection)
+        XCTAssertEqual(page?.items.map(\.id), [item.id])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 1)
+    }
+
+    func testContinuingPreviewPaintsBeforeTheNetworkGateAndPreservesFallbackOnlyWhileAllowed() async throws {
+        let directory = try thumbnailDirectory()
+        let fixture = makeClient()
+        let sources = try media(["BackdropImageTags": ["absent"], "ImageTags": ["Thumb": "version-1"]])
+            .artworkSources(for: .landscape)
+        let first = ContinuingCache(directory: directory)
+        let wide = try png(width: 400, height: 225)
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        ArtworkCacheURLProtocol.handler = { $0.url!.path.hasSuffix("Thumb") ? (200, wide) : (404, Data()) }
+        let live = await PosterCache().loadContinuingEntry(key: "session-1", sources: sources, client: fixture.client,
+            requestWidth: 600, store: first) { _ in XCTFail("Unexpected first-launch preview") }
+        XCTAssertEqual(live?.source, sources.last)
+        await first.flush()
+
+        let store = ContinuingCache(directory: directory)
+        let gate = PosterRequestGate(limit: 1)
+        let restarted = PosterCache(gate: gate)
+        var visible: PosterCache.Entry?
+        ArtworkCacheURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        await gate.acquire()
+        let load = Task {
+            await restarted.loadContinuingEntry(key: "session-2", sources: sources, client: fixture.client,
+                requestWidth: 600, store: store) { visible = $0 }
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await gate.waitingCount == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let queued = await gate.waitingCount
+        XCTAssertEqual(queued, 1)
+        XCTAssertEqual(visible?.source, sources.last)
+        XCTAssertEqual(visible?.image.size, NSSize(width: 400, height: 225))
+        await gate.release()
+        let offline = await load.value
+        XCTAssertNotNil(offline)
+        XCTAssertTrue(offline === visible)
+
+        ArtworkCacheURLProtocol.handler = { _ in (403, Data()) }
+        let denied = await restarted.loadContinuingEntry(key: "session-2", sources: sources, client: fixture.client,
+            requestWidth: 600, store: store) { _ in }
+        XCTAssertNil(denied)
+        let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: fixture.client.connection, sources: sources, width: 600))
+        let removed = await store.loadArtwork(key)
+        XCTAssertNil(removed)
+
+        store.saveArtwork(try XCTUnwrap(NSBitmapImageRep(data: wide)?.cgImage), sourceIndex: 1, key: key)
+        ArtworkCacheURLProtocol.handler = { _ in throw URLError(.serverCertificateUntrusted) }
+        var initiallyVisible = false
+        let untrusted = await restarted.loadContinuingEntry(key: "session-2", sources: sources, client: fixture.client,
+            requestWidth: 600, store: store) { _ in initiallyVisible = true }
+        XCTAssertTrue(initiallyVisible)
+        XCTAssertNil(untrusted)
+        let untrustedBytes = await store.loadArtwork(key)
+        XCTAssertNil(untrustedBytes)
+    }
+
+    func testContinuingArtworkFirstLoadedInSeriesDetailAlsoGetsAnOfflinePreview() async throws {
+        let directory = try thumbnailDirectory()
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let sources = try media(["Type": "Episode", "ImageTags": ["Thumb": "scene"]]).artworkSources(for: .landscape)
+        let cache = PosterCache(), store = ContinuingCache(directory: directory)
+        let data = try png(width: 320, height: 180)
+        let requests = CacheRequests()
+        ArtworkCacheURLProtocol.handler = { request in requests.append(request); return (200, data) }
+        let detail = await cache.loadEntry(key: "episode", sources: sources, client: fixture.client, role: .landscape, requestWidth: 600)
+        let card = await cache.loadContinuingEntry(key: "episode", sources: sources, client: fixture.client,
+            requestWidth: 600, store: store) { _ in XCTFail("Expected a memory hit") }
+        XCTAssertNotNil(card)
+        XCTAssertTrue(detail === card)
+        XCTAssertEqual(requests.values.count, 1)
+        await store.flush()
+
+        ArtworkCacheURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        var previewed = false
+        let restored = await PosterCache().loadContinuingEntry(key: "restarted", sources: sources, client: fixture.client,
+            requestWidth: 600, store: ContinuingCache(directory: directory)) { _ in previewed = true }
+        XCTAssertTrue(previewed)
+        XCTAssertEqual(restored?.source, sources.first)
+    }
+
+    func testContinuingArtworkSurvivesProgressInvalidationButNotAColdReducedGrantWithoutRows() async throws {
+        let directory = try thumbnailDirectory()
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let connection = fixture.client.connection
+        let movie = try media(["ImageTags": ["Thumb": "scene"]])
+        let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: connection, sources: movie.landscapeArtworkSources, width: 600))
+        let store = ContinuingCache(directory: directory)
+        let preview = try XCTUnwrap(NSBitmapImageRep(data: png(width: 320, height: 180))?.cgImage)
+        store.saveArtwork(preview, sourceIndex: 0, key: key)
+        for scope in [ContinuingCache.Scope.home, .all] {
+            store.save(.init(libraryIDs: ["library"], homeLibraryID: nil, items: [movie]), scope: scope, for: connection)
+        }
+        func model(_ cache: ContinuingCache) -> ApplicationModel {
+            ApplicationModel(storage: CreditFixtureStorage(connection),
+                credentials: CredentialAccess(read: { _ in "fixture" }, save: { _, _ in }, remove: { _ in }),
+                clientFactory: { _, _, _ in fixture.client }, continuingCache: cache)
+        }
+        let first = model(store)
+        first.player = NativePlaybackController(item: movie, connection: connection, client: fixture.client) { _, _ in true }
+        first.player = nil
+        await first.shutdown()
+        let next = ContinuingCache(directory: directory)
+        let held = await next.loadArtwork(key)
+        XCTAssertNotNil(held)
+        for scope in [ContinuingCache.Scope.home, .all] {
+            let rows = await next.load(scope, for: connection)
+            XCTAssertEqual(rows?.items.map(\.id), [movie.id], "Opening a player cannot invalidate a confirmed snapshot")
+        }
+        ArtworkCacheURLProtocol.handler = { _ in (200, Data(#"{"Items":[]}"#.utf8)) }
+        let restarted = model(next)
+        restarted.refresh()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !restarted.homeContentReady, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(restarted.homeContentReady && restarted.libraries.isEmpty && !restarted.catalogFailed)
+        await restarted.shutdown()
+        let withdrawn = await next.loadArtwork(key)
+        XCTAssertNil(withdrawn)
+        for scope in [ContinuingCache.Scope.home, .all] {
+            let rows = await next.load(scope, for: connection)
+            XCTAssertNil(rows, "Losing access still retires cached media and artwork")
+        }
+    }
+
+    func testContinuingArtworkBindsAccountTagSizeAndContentsAndOnlyEvictsItsOwnFiles() async throws {
+        let directory = try thumbnailDirectory()
+        let store = ContinuingCache(directory: directory)
+        let fixture = makeClient()
+        let other = makeClient(userID: "other", connectionID: fixture.client.connection.id)
+        defer { fixture.session.invalidateAndCancel(); other.session.invalidateAndCancel() }
+        let connection = fixture.client.connection
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png(width: 64, height: 36))?.cgImage)
+        func key(_ id: String, _ server: ServerConnection, _ width: Int = 600) throws -> ContinuingCache.ArtworkKey {
+            let source = MediaArtworkSource(itemID: "item", type: .thumb, tag: id)
+            return try XCTUnwrap(ContinuingCache.ArtworkKey(connection: server, sources: [source], width: width))
+        }
+        let newest = try key("private-tag", connection)
+        store.saveArtwork(bitmap, sourceIndex: 0, key: newest)
+        let hit = await store.loadArtwork(newest)
+        XCTAssertEqual(hit?.index, 0)
+        XCTAssertTrue(hit?.data.starts(with: [0xff, 0xd8]) == true, "Only the re-encoded JPEG belongs on disk")
+        for mismatch in try [key("changed", connection), key("private-tag", other.client.connection), key("private-tag", connection, 300)] {
+            let miss = await store.loadArtwork(mismatch)
+            XCTAssertNil(miss)
+        }
+        let folder = directory.appendingPathComponent("ContinuingCache")
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        var bytes = try Data(contentsOf: file)
+        for value in ["fixture.test", "fixture-token", "private-tag"] {
+            XCTAssertFalse(file.lastPathComponent.contains(value))
+            XCTAssertNil(bytes.range(of: Data(value.utf8)))
+        }
+        bytes[bytes.count - 1] ^= 0x42
+        try bytes.write(to: file)
+        let broken = await store.loadArtwork(newest)
+        XCTAssertNil(broken)
+
+        var separate = connection
+        separate.id = UUID()
+        let retained = try key("another", separate)
+        store.saveArtwork(bitmap, sourceIndex: 0, key: retained)
+        for i in 0...ContinuingCache.thumbnailLimit {
+            store.saveArtwork(bitmap, sourceIndex: 0, key: try key("v\(i)", connection))
+        }
+        await store.flush()
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(files.count, ContinuingCache.thumbnailLimit + 1)
+        store.remove(connectionID: connection.id)
+        let kept = await store.loadArtwork(retained)
+        XCTAssertNotNil(kept)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 1)
+    }
+
+    func testRemovingConnectionDuringQueuedThumbnailRefreshCannotRecreateDiskPreview() async throws {
+        let directory = try thumbnailDirectory()
+        let fixture = makeClient()
+        defer { fixture.session.invalidateAndCancel(); ArtworkCacheURLProtocol.handler = nil }
+        let server = fixture.client.connection
+        let sources = try media(["ImageTags": ["Thumb": "old"]]).artworkSources(for: .landscape)
+        let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: server, sources: sources, width: 600))
+        let store = ContinuingCache(directory: directory)
+        let wide = try png(width: 128, height: 72)
+        store.saveArtwork(try XCTUnwrap(NSBitmapImageRep(data: wide)?.cgImage), sourceIndex: 0, key: key)
+        ArtworkCacheURLProtocol.handler = { _ in (200, wide) }
+        let gate = PosterRequestGate(limit: 1), cache = PosterCache(gate: gate)
+        await gate.acquire()
+        var previewed = false
+        let load = Task {
+            await cache.loadContinuingEntry(key: "session", sources: sources, client: fixture.client,
+                                            requestWidth: 600, store: store) { _ in previewed = true }
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await gate.waitingCount == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(previewed)
+        cache.remove(connectionID: server.id)
+        store.remove(connectionID: server.id)
+        await gate.release()
+        let result = await load.value
+        let disk = await store.loadArtwork(key)
+        XCTAssertNil(result)
+        XCTAssertNil(disk)
+    }
+
+    private func thumbnailDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
     private func png(width: Int, height: Int) throws -> Data {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: width * 4, bitsPerPixel: 32))
@@ -521,6 +1413,7 @@ private final class CacheRequests: @unchecked Sendable {
 }
 
 private final class ArtworkCacheURLProtocol: URLProtocol {
+    enum Delay: Error { case untilCancelled }
     static var handler: ((URLRequest) throws -> (Int, Data))?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -530,6 +1423,8 @@ private final class ArtworkCacheURLProtocol: URLProtocol {
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
+        } catch Delay.untilCancelled {
+            // Leave Views unresolved without blocking the session's image requests.
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
     override func stopLoading() {}

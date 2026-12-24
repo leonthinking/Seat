@@ -50,6 +50,7 @@ final class ServerLoginState: ObservableObject {
     private var generation = UUID()
     private var task: Task<Void, Never>?
     private let deviceID: String
+    private let diagnostics: SeatErrorRecorder
     private let services: ServerLoginServices
     private let plexServices: PlexLoginServices
     private let existing: ServerConnection?
@@ -121,7 +122,8 @@ final class ServerLoginState: ObservableObject {
 
     init(deviceID: String, existing: ServerConnection? = nil, initialSource: ServerLoginSource = .emby,
          services: ServerLoginServices = .live,
-         plexServices: PlexLoginServices = .live) {
+         plexServices: PlexLoginServices = .live, diagnostics: SeatErrorRecorder? = nil) {
+        self.diagnostics = diagnostics ?? SeatErrorRecorder()
         self.deviceID = deviceID; self.services = services; self.plexServices = plexServices; self.existing = existing
         if let existing {
             kind = existing.kind; addressForm = ServerAddressForm(url: existing.baseURL)
@@ -201,6 +203,7 @@ final class ServerLoginState: ObservableObject {
                 applyPlexServer(previous ?? first)
             } catch {
                 guard !Task.isCancelled, generation == requestID else { return }
+                diagnostics.record(.login, error: error)
                 self.error = (error as? PlexAccountError)?.localizedDescription ?? "Plex 授权失败，请稍后重试。"
             }
         }
@@ -264,6 +267,7 @@ final class ServerLoginState: ObservableObject {
             catch {
                 guard !Task.isCancelled, generation == requestID, attempt == submitted else { return }
                 guard submitted.kind != .kinoflow, Self.isCertificateFailure(error) else {
+                    diagnostics.record(.login, error: error)
                     self.error = error.localizedDescription; return
                 }
                 do {
@@ -277,6 +281,7 @@ final class ServerLoginState: ObservableObject {
                 } catch is CancellationError { }
                 catch {
                     guard !Task.isCancelled, generation == requestID else { return }
+                    diagnostics.record(.login, error: error)
                     self.error = error.localizedDescription
                 }
             }

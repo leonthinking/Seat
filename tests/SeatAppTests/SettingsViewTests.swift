@@ -145,19 +145,329 @@ final class SettingsViewTests: XCTestCase {
         app.accessibilitySetValue(true, forAttribute: attribute)
         defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
         let model = makeModel(storage: SettingsFixtureStorage())
-        // Lay out all sections in one viewport to include every control in the native accessibility tree.
         let host = makeHost(SettingsPageView(model: model, page: .general)
-            .background(Color(nsColor: .windowBackgroundColor)), size: NSSize(width: 620, height: 900))
+            .background(Color(nsColor: .windowBackgroundColor)), size: NSSize(width: 604, height: 500))
         defer { host.window.contentViewController = nil; host.window.close() }
         host.window.orderFront(nil)
         try await settle(host.controller.view)
         let expected = [
+            "settings-startup-page",
             "settings-home-content", "settings-show-home-recommendations", "settings-auto-rotate-home-recommendations",
-            "settings-show-recent", "settings-library", "settings-library-sort", "settings-poster-size"
+            "settings-show-recent", "settings-library", "settings-library-sort", "settings-poster-size",
+            "settings-hide-episode-overview"
         ]
-        let identifiers = accessibilityIdentifiers(in: host.controller.view)
-        XCTAssertEqual(identifiers.filter(expected.contains), expected)
+        try assertVisibleInOrder(expected, in: host.controller.view)
+        let checkboxes = accessibilityIdentifiers(in: host.controller.view, role: .checkBox)
+        XCTAssertEqual(checkboxes.filter(expected.contains), [
+            "settings-show-home-recommendations", "settings-auto-rotate-home-recommendations",
+            "settings-show-recent", "settings-hide-episode-overview"
+        ], "General options must expose their native checkbox roles")
         try savePreviewIfRequested(host.controller.view, name: "settings-general-sections")
+    }
+
+    func testAboutSettingsExposeProjectFeedbackAndLocalLogWithoutPreferenceReset() async throws {
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        let model = makeModel(storage: SettingsFixtureStorage())
+        let host = makeHost(SettingsPageView(model: model, page: .about)
+            .background(Color(nsColor: .windowBackgroundColor)), size: NSSize(width: 604, height: 560))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        try await settle(view)
+        let expected = ["about-version", "about-build", "about-check-update", "about-license",
+                        "about-source", "about-star", "about-error-log", "about-feature", "about-bug"]
+        try assertVisibleInOrder(expected, in: view)
+        let ids = accessibilityIdentifiers(in: view)
+        XCTAssertTrue(ids.contains("about-error-count"))
+        XCTAssertFalse(ids.contains("settings-reset-about"))
+        XCTAssertFalse(ids.contains("about-release"))
+        XCTAssertFalse(ids.contains("error-log-content"))
+        try savePreviewIfRequested(view, name: "settings-about-page")
+    }
+
+    #if !SEAT_OFFLINE_DEMO
+    func testAboutUpdateButtonShowsCurrentFailureAndReleaseWithoutAutomaticRequests() async throws {
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        var checks = 0
+        let update = SeatSoftwareUpdate { request in
+            checks += 1
+            if checks == 2 { throw URLError(.notConnectedToInternet) }
+            let tag = checks == 1 ? "v\(SeatVersion.current)" : "v999.0.0"
+            let data = Data(#"{"tag_name":"\#(tag)","draft":false,"prerelease":false}"#.utf8)
+            let response = HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (data, response)
+        }
+        let host = makeHost(Form { AboutSettings(update: update) }
+            .formStyle(.grouped).background(Color(nsColor: .windowBackgroundColor)),
+                            size: NSSize(width: 604, height: 480))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        try await settle(view)
+        XCTAssertEqual(checks, 0)
+        let states = ["about-update-current", "about-update-failed", "about-release"]
+        for (index, expected) in states.enumerated() {
+            var button: NSObject?
+            _ = accessibilityIdentifiers(in: view) { id, element in
+                if id == "about-check-update" { button = element }
+            }
+            let target = try XCTUnwrap(button)
+            XCTAssertTrue((target as AnyObject).accessibilityPerformPress?() == true)
+            try await settle(view)
+            XCTAssertEqual(checks, index + 1)
+            let ids = accessibilityIdentifiers(in: view)
+            XCTAssertEqual(ids.filter(states.contains), [expected])
+            XCTAssertEqual(ids.filter { $0 == "about-check-update" }.count, 1,
+                           "The check button must remain a separate control after each response")
+            try savePreviewIfRequested(view, name: "settings-\(expected)")
+        }
+    }
+    #endif
+
+    func testErrorLogSheetShowsEmptyAndReadableStatesWithoutRealStorage() async throws {
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        var rows: [SeatErrorLog.Row] = []
+        let viewer = ErrorLogViewer(read: { rows }, remove: { rows.removeAll() })
+        let host = makeHost(ErrorLogView(viewer: viewer)
+            .background(Color(nsColor: .windowBackgroundColor)), size: NSSize(width: 550, height: 385))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        await viewer.refresh()
+        try await settle(view)
+        let actions = ["error-log-clear", "error-log-copy", "error-log-export"]
+        func assertActions(enabled: Bool) {
+            var actual = [String: Bool]()
+            _ = accessibilityIdentifiers(in: view) { id, element in
+                if actions.contains(id), element.responds(to: NSSelectorFromString("isAccessibilityEnabled")) {
+                    actual[id] = element.value(forKey: "accessibilityEnabled") as? Bool
+                }
+            }
+            XCTAssertEqual(actual, Dictionary(uniqueKeysWithValues: actions.map { ($0, enabled) }))
+        }
+        XCTAssertTrue(accessibilityIdentifiers(in: view).contains("error-log-empty"))
+        assertActions(enabled: false)
+        try savePreviewIfRequested(view, name: "settings-error-log-empty")
+        rows = [.init(context: "2026-01-02 19:06:00  Seat 0.1.3", issue: "结束同步进度 · mpv  HTTP 503 · 服务器请求失败"),
+                .init(context: "2026-01-02 19:05:00  Seat 0.1.3", issue: "加载字幕 · AVPlayer  URL -1001 · 网络请求超时")]
+        NotificationCenter.default.post(name: .seatErrorLogDidChange, object: nil)
+        try await settle(view)
+        XCTAssertEqual(viewer.state, .loaded(rows))
+        XCTAssertEqual(accessibilityIdentifiers(in: view).filter { $0 == "error-log-content" || $0.hasPrefix("error-log-row-") },
+                       ["error-log-content", "error-log-row-0", "error-log-row-1"])
+        XCTAssertEqual(viewer.report, rows.map(\.line).joined(separator: "\n"))
+        assertActions(enabled: true)
+        try savePreviewIfRequested(view, name: "settings-error-log")
+    }
+
+    func testPreloadHelpNamesSupportedServersOnlyWhenAvailable() async throws {
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        let model = makeModel(storage: SettingsFixtureStorage())
+        let host = makeHost(SettingsPageView(model: model, page: .playback), size: NSSize(width: 604, height: 500))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.orderFront(nil)
+        try await settle(host.controller.view)
+        var help: String?
+        let ids = accessibilityIdentifiers(in: host.controller.view) { id, element in
+            if id == "settings-preload-help" {
+                help = ["accessibilityValue", "accessibilityLabel", "accessibilityTitle"].compactMap { key in
+                    element.responds(to: NSSelectorFromString(key)) ? element.value(forKey: key) as? String : nil
+                }.joined()
+            }
+        }
+        XCTAssertEqual(ids.contains("settings-preload-next"), LocalPlaybackEngine.isAvailable)
+        XCTAssertEqual(ids.contains("settings-preload-help"), LocalPlaybackEngine.isAvailable)
+        if LocalPlaybackEngine.isAvailable {
+            let copy = try XCTUnwrap(help)
+            XCTAssertTrue(copy.contains("仅标准 Emby 和 Jellyfin"))
+            XCTAssertTrue(copy.contains("取消"))
+        }
+    }
+
+    func testControlLayoutAndPreviewAreVisibleWithoutScrollingOnlyWithLocalPlayback() async throws {
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        let model = makeModel(storage: SettingsFixtureStorage())
+        let host = makeHost(SettingsPageView(model: model, page: .controls)
+            .background(Color(nsColor: .windowBackgroundColor)), size: NSSize(width: 604, height: 500))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.orderFront(nil)
+        let view = host.controller.view
+        try await settle(view)
+        let localControls = ["settings-auto-hide-controls", "settings-controls-delay", "settings-control-layout",
+                             "settings-seek-previews", "settings-time-display", "settings-controls-pointer-help"]
+        let windowControls = ["settings-playback-window-mode", "settings-window-on-top", "settings-reset-player-window"]
+        if LocalPlaybackEngine.isAvailable {
+            try assertVisibleInOrder(localControls + windowControls, in: view)
+        } else {
+            XCTAssertTrue(accessibilityIdentifiers(in: view).filter(localControls.contains).isEmpty)
+            try assertVisibleInOrder(windowControls, in: view)
+        }
+        try savePreviewIfRequested(view, name: "settings-player-interface")
+    }
+
+    private func assertVisibleInOrder(_ expected: [String], in view: NSView) throws {
+        var frames: [String: NSRect] = [:]
+        let ids = accessibilityIdentifiers(in: view) { id, element in
+            if expected.contains(id), element.responds(to: NSSelectorFromString("accessibilityFrame")) {
+                frames[id] = (element.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+            }
+        }
+        XCTAssertEqual(ids.filter(expected.contains), expected)
+        let viewport = try XCTUnwrap(scrollViews(in: view).first?.contentView)
+        let visible = try XCTUnwrap(view.window).convertToScreen(viewport.convert(viewport.bounds, to: nil))
+        for id in expected {
+            let frame = try XCTUnwrap(frames[id], id)
+            XCTAssertFalse(frame.isEmpty)
+            XCTAssertTrue(visible.contains(frame), "\(id) at \(frame) outside \(visible)")
+        }
+    }
+
+    func testControlVisibilityHelpFollowsSavedPreferenceAndRetainsIdleDelay() async throws {
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        let storage = SettingsFixtureStorage()
+        let model = makeModel(storage: storage)
+        let host = makeHost(SettingsPageView(model: model, page: .controls), size: NSSize(width: 604, height: 500))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.orderFront(nil)
+        let view = host.controller.view
+        try await settle(view)
+        guard LocalPlaybackEngine.isAvailable else {
+            XCTAssertFalse(accessibilityIdentifiers(in: view).contains("settings-controls-pointer-help"))
+            return
+        }
+        func checkControls(enabled: Bool) throws {
+            var help: String?
+            var delayEnabled: Bool?
+            _ = accessibilityIdentifiers(in: view) { id, element in
+                if id == "settings-controls-pointer-help" {
+                    help = ["accessibilityValue", "accessibilityLabel", "accessibilityTitle"].compactMap { key in
+                        element.responds(to: NSSelectorFromString(key)) ? element.value(forKey: key) as? String : nil
+                    }.joined()
+                }
+                if id == "settings-controls-delay", element.responds(to: NSSelectorFromString("isAccessibilityEnabled")) {
+                    delayEnabled = element.value(forKey: "accessibilityEnabled") as? Bool
+                }
+            }
+            XCTAssertEqual(delayEnabled, enabled)
+            let copy = try XCTUnwrap(help)
+            XCTAssertTrue(copy.contains("移出播放窗口"))
+            XCTAssertEqual(copy.contains("立即隐藏"), enabled)
+            XCTAssertEqual(copy.contains("暂停"), enabled)
+            XCTAssertEqual(copy.contains("始终显示"), !enabled)
+        }
+        let autoHide = ApplicationPreferenceBinding.value(\.autoHideControls, model: model)
+        let delay = ApplicationPreferenceBinding.value(\.controlsHideDelay, model: model)
+        try checkControls(enabled: true)
+        delay.wrappedValue = 8
+        autoHide.wrappedValue = false
+        try await settle(view)
+        try checkControls(enabled: false)
+        storage.failSaving = true
+        autoHide.wrappedValue = true
+        try await settle(view)
+        XCTAssertNotNil(model.preferencesError)
+        try checkControls(enabled: false)
+        storage.failSaving = false
+        autoHide.wrappedValue = true
+        try await settle(view)
+        try checkControls(enabled: true)
+        XCTAssertEqual(makeModel(storage: storage).applicationPreferences.controlsHideDelay, 8)
+    }
+
+    func testAISubtitleControlsFollowOSFeaturesAndDecoderAvailability() async throws {
+        XCTAssertTrue(SubtitleLanguageResources.offersDownloads, "The offline demo policy must not disable normal language installation")
+        let basics: [SettingsPage] = [.general, .playback, .controls]
+        XCTAssertFalse(AISubtitleSupport.none.frameExportHelp.contains("AI"))
+        XCTAssertTrue(AISubtitleSupport.translation.frameExportHelp.contains("AI 字幕"))
+        XCTAssertEqual(SettingsPage.pages(localDecoder: false, ai: .translationAndSpeech), basics + [.about])
+        XCTAssertEqual(SettingsPage.pages(localDecoder: true, ai: .none), basics + [.subtitles, .about])
+        XCTAssertEqual(SettingsPage.pages(localDecoder: true, ai: .translation), basics + [.subtitles, .aiSubtitles, .about])
+        XCTAssertEqual(SettingsPage.pages(localDecoder: true, ai: .translationAndSpeech), SettingsPage.allCases)
+        for bitmap in [false, true] {
+            XCTAssertFalse(AISubtitleSupport.translation.missingTextHint(bitmap: bitmap).contains("语音"))
+            XCTAssertTrue(AISubtitleSupport.translationAndSpeech.missingTextHint(bitmap: bitmap).contains("语音转字幕"))
+        }
+        guard #available(macOS 15, *), LocalPlaybackEngine.isAvailable else {
+            XCTAssertFalse(SettingsPage.availablePages.contains(.aiSubtitles))
+            return
+        }
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        let model = makeModel(storage: SettingsFixtureStorage())
+        let host = makeHost(SettingsPageView(model: model, page: .aiSubtitles), size: NSSize(width: 620, height: 780))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.orderFront(nil)
+        try await settle(host.controller.view)
+        let ids = accessibilityIdentifiers(in: host.controller.view)
+        let expected = ["settings-ai-translate", "settings-ai-source", "settings-ai-target",
+                        "ai-browse-languages", "ai-refresh-languages"]
+        XCTAssertEqual(ids.filter(expected.contains), expected)
+        XCTAssertEqual(ids.contains("ai-translation-quality"), SubtitleLanguagePair.canPreferQuality)
+        XCTAssertFalse(ids.contains("player-ai-transcribe"))
+        XCTAssertEqual(model.applicationPreferences.aiSubtitles, AISubtitleOptions())
+        try savePreviewIfRequested(host.controller.view, name: "settings-ai-subtitles")
+    }
+
+    func testAISubtitlePanelRetainsIndividualAccessibleControlsInsideDock() async throws {
+        guard #available(macOS 15, *) else {
+            XCTAssertEqual(AISubtitleSupport.current, .none)
+            return
+        }
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        let connection = fixtureConnection()
+        let item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"m","Name":"Film","Type":"Movie"}"#.utf8))
+        var defaults = ApplicationPreferences()
+        defaults.aiSubtitles.translateByDefault = true
+        let controller = NativePlaybackController(item: item, connection: connection,
+            client: MediaServerClient(connection: connection, token: "", deviceID: "fixture"),
+            applicationPreferences: defaults) { _, _ in true }
+        let panel = AISubtitlePanel(controller: controller, session: controller.aiSubtitles)
+            .buttonStyle(.plain).menuStyle(.button).menuIndicator(.hidden)
+            .background(Color(nsColor: .windowBackgroundColor))
+        let host = makeHost(panel, size: NSSize(width: 358, height: 410))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.orderFront(nil)
+        try await settle(host.controller.view)
+        let ids = accessibilityIdentifiers(in: host.controller.view)
+        let expected = ["player-ai-translate", "player-ai-source", "player-ai-target"]
+        XCTAssertEqual(ids.filter(expected.contains), expected)
+        XCTAssertEqual(ids.contains("ai-translation-quality"), SubtitleLanguagePair.canPreferQuality)
+        XCTAssertEqual(ids.contains("player-ai-transcribe"), AISubtitleSupport.current == .translationAndSpeech)
+        // This host disables automatic sizing, so NSView.fittingSize may be
+        // zero even when a child is wider than the playback popover.
+        let fitting = host.controller.sizeThatFits(in: NSSize(width: 720, height: 900))
+        XCTAssertEqual(fitting.width, 358, accuracy: 1)
+        XCTAssertGreaterThan(fitting.height, 100)
+        XCTAssertLessThanOrEqual(fitting.height, 410)
+        try savePreviewIfRequested(host.controller.view, name: "player-ai-subtitles")
     }
 
     func testPageResetPreservesOtherPagesAndSavedPersonalData() throws {
@@ -185,6 +495,9 @@ final class SettingsViewTests: XCTestCase {
         custom.autoRotateHomeRecommendations = false
         custom.hideUnwatchedEpisodeOverview = true
         custom.autoPlayNextEpisode = false
+        custom.preloadNextEpisode = true
+        custom.showSeekPreviews = false
+        custom.controlLayout = .init(order: [.audio, .volume], hidden: [.rate], showSeeking: false)
         custom.rememberVolume = false
         custom.resumeRewindSeconds = 10
         custom.pauseWhenMinimized = true
@@ -200,14 +513,22 @@ final class SettingsViewTests: XCTestCase {
         custom.preferredAudioLanguage = .english
         custom.subtitleFontSize = 72
         custom.subtitleStyle = .yellow
+        custom.aiSubtitles.translateByDefault = true
+        custom.aiSubtitles.target = .german
+        custom.aiSubtitles.fallbackLanguage = .traditional
+        custom.aiSubtitles.preferQuality = true
         let defaults = ApplicationPreferences()
 
         #if SEATSIX_SYSTEM_PLAYER
         let hasDecoderSettings = false
-        XCTAssertEqual(SettingsPage.availablePages, [.general, .playback, .controls])
+        XCTAssertEqual(SettingsPage.availablePages, [.general, .playback, .controls, .about])
         #else
         let hasDecoderSettings = true
-        XCTAssertEqual(SettingsPage.availablePages, [.general, .playback, .controls, .subtitles])
+        if #available(macOS 15, *) {
+            XCTAssertEqual(SettingsPage.availablePages, [.general, .playback, .controls, .subtitles, .aiSubtitles, .about])
+        } else {
+            XCTAssertEqual(SettingsPage.availablePages, [.general, .playback, .controls, .subtitles, .about])
+        }
         #endif
 
         for page in SettingsPage.availablePages {
@@ -231,6 +552,9 @@ final class SettingsViewTests: XCTestCase {
             XCTAssertEqual(actual.autoRotateHomeRecommendations, page == .general ? defaults.autoRotateHomeRecommendations : custom.autoRotateHomeRecommendations)
             XCTAssertEqual(actual.hideUnwatchedEpisodeOverview, page == .general ? defaults.hideUnwatchedEpisodeOverview : custom.hideUnwatchedEpisodeOverview)
             XCTAssertEqual(actual.autoPlayNextEpisode, page == .playback ? defaults.autoPlayNextEpisode : custom.autoPlayNextEpisode)
+            XCTAssertEqual(actual.preloadNextEpisode, resetDecoderPlayback ? defaults.preloadNextEpisode : custom.preloadNextEpisode)
+            XCTAssertEqual(actual.showSeekPreviews, resetDecoderControls ? defaults.showSeekPreviews : custom.showSeekPreviews)
+            XCTAssertEqual(actual.controlLayout, resetDecoderControls ? defaults.controlLayout : custom.controlLayout)
             XCTAssertEqual(actual.rememberVolume, page == .playback ? defaults.rememberVolume : custom.rememberVolume)
             XCTAssertEqual(actual.resumeRewindSeconds, page == .playback ? defaults.resumeRewindSeconds : custom.resumeRewindSeconds)
             XCTAssertEqual(actual.pauseWhenMinimized, page == .playback ? defaults.pauseWhenMinimized : custom.pauseWhenMinimized)
@@ -246,12 +570,55 @@ final class SettingsViewTests: XCTestCase {
             XCTAssertEqual(actual.preferredAudioLanguage, page == .subtitles ? defaults.preferredAudioLanguage : custom.preferredAudioLanguage)
             XCTAssertEqual(actual.subtitleFontSize, page == .subtitles ? defaults.subtitleFontSize : custom.subtitleFontSize)
             XCTAssertEqual(actual.subtitleStyle, page == .subtitles ? defaults.subtitleStyle : custom.subtitleStyle)
+            XCTAssertEqual(actual.aiSubtitles, page == .aiSubtitles ? defaults.aiSubtitles : custom.aiSubtitles)
             XCTAssertEqual(storage.value.connections.map(\.id), [connection.id])
             XCTAssertEqual(storage.value.selectedID, connection.id)
             XCTAssertEqual(storage.value.deviceID, "settings-fixture-device")
             XCTAssertEqual(storage.value.playbackPreferences, [film])
             XCTAssertEqual(storage.value.seriesPlaybackPreferences, [series])
         }
+    }
+
+    func testPlayerSettingsUpgradeKeepsExistingPreferencesAndPreloadOptIn() throws {
+        for json in [#"{"autoPlayNextEpisode":false,"controlsHideDelay":8}"#,
+                     #"{"autoPlayNextEpisode":false,"controlsHideDelay":8,"controlLayout":true,"preloadNextEpisode":"yes","showSeekPreviews":2}"#] {
+            let options = try JSONDecoder().decode(ApplicationPreferences.self, from: Data(json.utf8))
+            XCTAssertEqual(options.controlsHideDelay, 8)
+            XCTAssertFalse(options.autoPlayNextEpisode)
+            XCTAssertFalse(options.preloadNextEpisode)
+            XCTAssertTrue(options.showSeekPreviews)
+            XCTAssertEqual(options.controlLayout, PlaybackControlLayout())
+        }
+    }
+
+    func testPlayerLayoutRejectsStaleWindowsAndMergesOnlyOnSuccessfulSave() async throws {
+        let storage = SettingsFixtureStorage()
+        let model = makeModel(storage: storage)
+        let connection = fixtureConnection()
+        let item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"m","Name":"Film","Type":"Movie"}"#.utf8))
+        let controller = NativePlaybackController(item: item, connection: connection,
+            client: MediaServerClient(connection: connection, token: "", deviceID: "fixture")) { _, _ in true }
+        model.bindControlLayout(to: controller)
+        let changed = PlaybackControlLayout(order: [.audio], hidden: [.volume], showEpisodeNavigation: false)
+        XCTAssertFalse(controller.setControlLayout(changed))
+        model.player = controller
+        var options = model.applicationPreferences
+        options.preloadNextEpisode = true
+        options.showSeekPreviews = false
+        options.keepPlaybackWindowOnTop = true
+        XCTAssertTrue(model.updateApplicationPreferences(options))
+        storage.failSaving = true
+        XCTAssertFalse(controller.setControlLayout(changed))
+        XCTAssertEqual(controller.interfacePreferences, options)
+        storage.failSaving = false
+        XCTAssertTrue(controller.setControlLayout(changed))
+        options.controlLayout = changed
+        XCTAssertEqual(controller.interfacePreferences, options)
+        XCTAssertEqual(storage.value.applicationPreferences, options)
+        model.player = nil
+        XCTAssertFalse(controller.setControlLayout(.init()))
+        XCTAssertEqual(storage.value.applicationPreferences, options)
+        await controller.stop()
     }
 
     func testLanguageBindingsKeepModeAndTrackChoicesIndependent() {
@@ -273,6 +640,149 @@ final class SettingsViewTests: XCTestCase {
         XCTAssertEqual(storage.value.applicationPreferences.subtitleMode, .off)
     }
 
+    func testSettingsDisplayFollowsTitleBarAcrossStackedAndAdjacentDisplays() {
+        let upper = NSRect(x: -434, y: 1169, width: 2560, height: 1440)
+        let lower = NSRect(x: 0, y: 0, width: 1800, height: 1169)
+        let left = NSRect(x: -1280, y: 0, width: 1280, height: 720)
+        let screens = [(upper, upper.insetBy(dx: 0, dy: 30)), (lower, lower.insetBy(dx: 0, dy: 39)), (left, left)]
+        // Native Settings keeps its top edge at 1682 while the new tab grows.
+        // At that point AppKit reports the display below the title bar.
+        for height: CGFloat in [512, 744] {
+            let window = NSRect(x: 447, y: 1682 - height, width: 620, height: height)
+            XCTAssertEqual(SeatSettingsView.displayFrame(for: window, screens: screens, fallback: lower), screens[0].1)
+        }
+        let moved = NSRect(x: -310, y: 100, width: 620, height: 512)
+        XCTAssertEqual(SeatSettingsView.displayFrame(for: moved.offsetBy(dx: -1, dy: 0), screens: screens, fallback: lower), left)
+        XCTAssertEqual(SeatSettingsView.displayFrame(for: moved.offsetBy(dx: 1, dy: 0), screens: screens, fallback: left), screens[1].1)
+        // A gap between displays or a disconnected display has no title-bar owner.
+        let gap = NSRect(x: -800, y: 500, width: 620, height: 512)
+        XCTAssertEqual(SeatSettingsView.displayFrame(for: gap, screens: screens, fallback: left), left)
+        XCTAssertNil(SeatSettingsView.displayFrame(for: gap, screens: [], fallback: nil))
+    }
+
+    func testSettingsWindowFitsSelectedForm() async throws {
+        _ = NSApplication.shared
+        let storage = SettingsFixtureStorage()
+        let model = makeModel(storage: storage)
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 1100)
+        var heights = Set<CGFloat>()
+        for page in SettingsPage.availablePages {
+            let window = NSWindow(contentRect: NSRect(x: 100, y: 200, width: 620, height: 500),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let host = NSHostingController(rootView: SeatSettingsView(model: model, initialPage: page,
+                                                                      visibleFrame: { _ in screen }))
+            window.contentViewController = host
+            defer { window.contentViewController = nil; window.close() }
+            try await settle(host.view)
+            window.setFrameTopLeftPoint(NSPoint(x: 80, y: 900))
+            let original = window.frame
+            heights.insert(original.height)
+            for failed in [false, true, false] {
+                storage.failSaving = failed
+                var changed = model.applicationPreferences
+                changed.showRecentlyAdded.toggle()
+                _ = model.updateApplicationPreferences(changed)
+                try await settle(host.view)
+                let scroll = try XCTUnwrap(scrollViews(in: host.view).first { !$0.isHiddenOrHasHiddenAncestor })
+                let document = try XCTUnwrap(scroll.documentView)
+                XCTAssertEqual(document.frame.height, scroll.contentView.bounds.height, accuracy: 1,
+                               "\(page) should fit its content without scrolling or excess empty space")
+                XCTAssertEqual(window.frame.minX, original.minX)
+                XCTAssertEqual(window.frame.maxY, original.maxY)
+                if failed && page != .about {
+                    XCTAssertGreaterThan(window.frame.height, original.height, "The save error needs its own space")
+                } else {
+                    XCTAssertEqual(window.frame.height, original.height, accuracy: 1)
+                }
+            }
+        }
+        XCTAssertGreaterThan(heights.count, 1)
+    }
+
+    func testSettingsWindowStaysOnScreenAndScrollsWhenNeeded() async throws {
+        _ = NSApplication.shared
+        let model = makeModel(storage: SettingsFixtureStorage())
+        var screen = NSRect(x: 0, y: 140, width: 1200, height: 320)
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 200, width: 620, height: 500),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingController(rootView: SeatSettingsView(model: model, initialPage: .playback,
+                                                                  visibleFrame: { _ in screen }))
+        window.contentViewController = host
+        defer { window.contentViewController = nil; window.close() }
+        try await settle(host.view)
+        let scroll = try XCTUnwrap(scrollViews(in: host.view).first { !$0.isHiddenOrHasHiddenAncestor })
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertTrue(screen.contains(window.frame))
+        XCTAssertGreaterThan(document.frame.height, scroll.contentView.bounds.height)
+        let last = NSRect(x: 0, y: document.bounds.maxY - 1, width: 1, height: 1)
+        document.scrollToVisible(last)
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 0)
+        screen.size.height = 1000
+        NotificationCenter.default.post(name: NSWindow.didChangeScreenNotification, object: window)
+        try await settle(host.view)
+        XCTAssertTrue(screen.contains(window.frame))
+        XCTAssertEqual(document.frame.height, scroll.contentView.bounds.height, accuracy: 1)
+        screen.size.height = 320
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        try await settle(host.view)
+        XCTAssertTrue(screen.contains(window.frame))
+        XCTAssertGreaterThan(document.frame.height, scroll.contentView.bounds.height)
+    }
+
+    func testSettingsWindowToolbarTabsResize() async throws {
+        _ = NSApplication.shared
+        let model = makeModel(storage: SettingsFixtureStorage())
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 200, width: 620, height: 500),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let screen = NSRect(x: 0, y: 120, width: 1440, height: 1100)
+        let below = screen.offsetBy(dx: 0, dy: -screen.height)
+        let host = NSHostingController(rootView: SeatSettingsView(model: model, visibleFrame: { window in
+            let reported = window.frame.minY < screen.minY ? below : screen
+            return SeatSettingsView.displayFrame(for: window.frame, screens: [(screen, screen), (below, below)],
+                                                  fallback: reported)
+        }))
+        window.contentViewController = host
+        defer { window.contentViewController = nil; window.close() }
+        try await settle(host.view)
+        func find(_ view: NSView) -> NSSegmentedControl? {
+            if let control = view as? NSSegmentedControl { return control }
+            return view.subviews.compactMap(find).first
+        }
+        let tabs = try XCTUnwrap(window.toolbar?.items.compactMap(\.view).compactMap(find).first)
+        window.setFrameTopLeftPoint(NSPoint(x: 100, y: 950))
+        let original = window.frame
+        var heights: [Int: CGFloat] = [:]
+        XCTAssertEqual(tabs.segmentCount, SettingsPage.availablePages.count)
+        func select(_ i: Int) async throws {
+            tabs.selectedSegment = i
+            XCTAssertTrue(tabs.sendAction(tabs.action, to: tabs.target))
+            try await settle(host.view)
+        }
+        for i in Array(SettingsPage.availablePages.indices) + [0] {
+            try await select(i)
+            let scroll = try XCTUnwrap(scrollViews(in: host.view).first { !$0.isHiddenOrHasHiddenAncestor })
+            let document = try XCTUnwrap(scroll.documentView)
+            heights[i] = window.frame.height
+            XCTAssertEqual(window.frame.maxY, original.maxY)
+            XCTAssertEqual(window.title, "设置")
+            XCTAssertEqual(document.frame.height, scroll.contentView.bounds.height, accuracy: 1)
+        }
+        XCTAssertGreaterThan(Set(heights.values).count, 1)
+        XCTAssertEqual(window.frame.height, original.height, accuracy: 1)
+
+        let shortest = try XCTUnwrap(heights.min { $0.value < $1.value })
+        let tallest = try XCTUnwrap(heights.max { $0.value < $1.value })
+        try await select(shortest.key)
+        window.setFrameOrigin(NSPoint(x: 100, y: screen.minY + 1))
+        try await select(tallest.key)
+        XCTAssertEqual(window.frame.height, tallest.value, accuracy: 1)
+        XCTAssertEqual(window.frame.minY, screen.minY, accuracy: 1, "Grow upward just enough to stay on the title-bar display")
+        XCTAssertEqual(window.frame.minX, 100, accuracy: 1)
+    }
+
     func testEverySettingsPageFitsItsWindowIncludingSaveError() async throws {
         _ = NSApplication.shared
         let storage = SettingsFixtureStorage()
@@ -283,7 +793,8 @@ final class SettingsViewTests: XCTestCase {
         XCTAssertTrue(model.updateApplicationPreferences(languagePreferences))
         let size = NSSize(width: 620, height: 500)
         for page in SettingsPage.availablePages {
-            let host = makeHost(SeatSettingsView(model: model, initialPage: page), size: size)
+            let host = makeHost(SeatSettingsView(model: model, initialPage: page,
+                                                 visibleFrame: { _ in NSRect(origin: .zero, size: size) }), size: size)
             defer { host.window.contentViewController = nil; host.window.close() }
             for failed in [false, true] {
                 storage.failSaving = failed
@@ -397,7 +908,8 @@ final class SettingsViewTests: XCTestCase {
         (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrollViews(in: $0) }
     }
 
-    private func accessibilityIdentifiers(in view: NSView) -> [String] {
+    private func accessibilityIdentifiers(in view: NSView, role: NSAccessibility.Role? = nil,
+                                          inspect: (String, NSObject) -> Void = { _, _ in }) -> [String] {
         var visited: Set<ObjectIdentifier> = []
         var identifiers: [String] = []
         func walk(_ element: NSObject) {
@@ -406,7 +918,10 @@ final class SettingsViewTests: XCTestCase {
             // Some of those nodes do not declare NSAccessibilityProtocol conformance.
             if element.responds(to: NSSelectorFromString("accessibilityIdentifier")),
                let identifier = element.value(forKey: "accessibilityIdentifier") as? String {
-                if !identifiers.contains(identifier) { identifiers.append(identifier) }
+                if !identifiers.contains(identifier), role == nil || (element as AnyObject).accessibilityRole?() == role {
+                    identifiers.append(identifier)
+                    inspect(identifier, element)
+                }
             }
             if element.responds(to: NSSelectorFromString("accessibilityChildren")),
                let children = element.value(forKey: "accessibilityChildren") as? [NSObject] {

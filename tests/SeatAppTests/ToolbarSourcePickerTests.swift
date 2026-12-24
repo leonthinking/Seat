@@ -76,10 +76,15 @@ final class ToolbarSourcePickerTests: XCTestCase {
             let popup = try XCTUnwrap(controls.first)
             XCTAssertEqual(popup.selectedItem?.representedObject as? UUID, selected)
             if #available(macOS 26, *) {
-                XCTAssertFalse(popup.isBordered, "Only the shared toolbar glass should draw the capsule")
+                XCTAssertTrue(popup.isBordered)
+                XCTAssertEqual(popup.bezelStyle, .glass, "The native pop-up owns the complete glass surface")
+                XCTAssertEqual(popup.borderShape, .capsule)
+                XCTAssertEqual(popup.controlSize, .extraLarge)
                 XCTAssertEqual(popup.alignment, .center, "Center the native name in the space beside its arrow")
             } else {
                 XCTAssertTrue(popup.isBordered, "Older systems use the native rounded pop-up bezel")
+                XCTAssertEqual(popup.bezelStyle, .rounded)
+                XCTAssertEqual(popup.controlSize, .large)
             }
             return host.fittingSize
         }

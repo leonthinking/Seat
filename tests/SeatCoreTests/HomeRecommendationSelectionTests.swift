@@ -59,6 +59,18 @@ final class HomeRecommendationSelectionTests: XCTestCase {
         XCTAssertFalse(selection.contains { ["deleted", "lost-art", "wrong-type"].contains($0.id) })
     }
 
+    func testFullRetainedListUsesCurrentArtworkWithoutShufflingTheRemainingCatalog() throws {
+        let items = try (1...50).map { try item("m\($0)", artwork: ["BackdropImageTags": ["fresh-\($0)"]]) }
+        let input = try [item("m8"), item("m3", type: "Episode", artwork: ["BackdropImageTags": ["episode"]])]
+            + items + [item("m8", artwork: ["BackdropImageTags": ["duplicate"]])]
+        var random = SeededGenerator(seed: 123)
+        let result = HomeRecommendationSelection.select(from: input, retainingIDs: ["m8", "m3", "m8", "m23"],
+                                                        limit: 3, using: &random)
+        XCTAssertEqual(result.map(\.id), ["m8", "m3", "m23"])
+        XCTAssertEqual(result.map(\.backdropImageTags), [["fresh-8"], ["fresh-3"], ["fresh-23"]])
+        XCTAssertEqual(random.seed, 123)
+    }
+
     func testRetainedRecommendationsDropMissingItemsAndHonorSmallOrEmptyPools() throws {
         let surviving = try item("one", artwork: ["BackdropImageTags": ["wide"]])
         XCTAssertEqual(HomeRecommendationSelection.select(from: [surviving], retainingIDs: ["missing", "one"]).map(\.id), ["one"])

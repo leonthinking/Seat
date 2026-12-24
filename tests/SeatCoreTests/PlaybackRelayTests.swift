@@ -26,6 +26,34 @@ final class PlaybackRelayTests: XCTestCase {
         for invalid in ["bytes=-0", "bytes=20-10", "bytes=", "bytes=1.2-5", "bytes=999999999999999999999-", "bytes=0-1,2-3"] { XCTAssertFalse(PlaybackRelayRequest.validRange(invalid)) }
     }
 
+    func testPreviewMarkerRequiresABoundedReadAndUpstreamIntervalBelongsToClient() throws {
+        func parse(_ range: String?, marker: String? = "1", method: String = "GET") throws -> PlaybackRelayRequest {
+            var text = "\(method) /cap/example.bin HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n"
+            if let range { text += "Range: \(range)\r\n" }
+            if let marker { text += "X-Seat-Preview: \(marker)\r\n" }
+            return try PlaybackRelayRequest.parse(Data((text + "\r\n").utf8), host: "127.0.0.1:1234")
+        }
+        let preview = try parse("bytes=10-262153")
+        XCTAssertTrue(preview.isPreview)
+        XCTAssertEqual(preview.responseLength("bytes 10-49/50", unsatisfied: false), 40)
+        for value in ["bytes 11-49/50", "bytes 10-262154/300000", "bytes 10-49/*", "bytes +10-49/50"] {
+            XCTAssertNil(preview.responseLength(value, unsatisfied: false), value)
+        }
+        for range in [nil, "bytes=0-", "bytes=-128", "bytes=0-262144"] { XCTAssertThrowsError(try parse(range)) }
+        XCTAssertThrowsError(try parse("bytes=0-9", marker: "true"))
+        XCTAssertThrowsError(try parse("bytes=0-9", method: "HEAD"))
+        let suffix = try parse("bytes=-20", marker: nil)
+        XCTAssertFalse(suffix.isPreview)
+        XCTAssertEqual(suffix.responseLength("bytes 80-99/100", unsatisfied: false), 20)
+        XCTAssertNil(suffix.responseLength("bytes 79-99/100", unsatisfied: false))
+        XCTAssertNil(suffix.responseLength("bytes 80-99/*", unsatisfied: false))
+        let seek = try parse("bytes=30-", marker: nil)
+        XCTAssertEqual(seek.responseLength("bytes */30", unsatisfied: true), 0)
+        XCTAssertNil(seek.responseLength("bytes */31", unsatisfied: true))
+        XCTAssertNil(try parse(nil, marker: nil).responseLength("bytes 0-99/100", unsatisfied: false))
+        XCTAssertNil(try parse("bytes=0-", marker: nil).responseLength("bytes 0-9223372036854775807/*", unsatisfied: false))
+    }
+
     func testManifestRewritesVariantsKeysMapsAndMediaWhileKeepingAuthenticationUpstream() throws {
         let upstream = authenticatedURL("https://media.test:9443/emby/videos/master.m3u8", value: "private-fixture")
         let source = """

@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import SeatApp
 
@@ -142,7 +143,7 @@ final class HomeCarouselPositionTests: XCTestCase {
             XCTAssertNil(motion.pendingID, "A full queued lap returns to the already arriving page")
 
             advance(-direction, ids: ids, position: &position, motion: &motion)
-            XCTAssertTrue(motion.finish(generation: first))
+            XCTAssertFalse(motion.finish(generation: first), "The reverse input already retargeted the pair")
             XCTAssertEqual(motion.outgoingID, arriving)
             XCTAssertEqual(motion.currentID, returned)
             XCTAssertEqual(motion.direction, -direction,
@@ -265,6 +266,62 @@ final class HomeCarouselPositionTests: XCTestCase {
         XCTAssertEqual(position.selectedID, "two", "Enabling the setting must still respect hidden/hover/focus gates")
         position.advanceAutomatically(in: ids, isAllowed: true, rotationEnabled: true)
         XCTAssertEqual(position.selectedID, "three", "Explicitly enabling automatic rotation resumes it")
+    }
+
+    @MainActor
+    func testNestedMenusHoldRotationUntilTheLastTrackedMenuClosesWithoutChangingManualPause() {
+        _ = NSApplication.shared
+        let tracking = HomeCarouselMenuTracking()
+        let center = NotificationCenter.default
+        let outer = NSMenu(title: "片库")
+        let inner = NSMenu(title: "片库")
+        let ids = ["one", "two", "three"]
+        var position = HomeCarouselPosition()
+        position.reconcile(with: ids)
+        func tick() {
+            position.advanceAutomatically(in: ids, isAllowed: true, controlsEngaged: tracking.isTracking)
+        }
+
+        center.post(name: NSMenu.didBeginTrackingNotification, object: outer)
+        center.post(name: NSMenu.didBeginTrackingNotification, object: outer)
+        center.post(name: NSMenu.didBeginTrackingNotification, object: inner)
+        tick()
+        XCTAssertEqual(position.selectedID, "one")
+        center.post(name: NSMenu.didEndTrackingNotification, object: inner)
+        center.post(name: NSMenu.didEndTrackingNotification, object: NSMenu())
+        tick()
+        XCTAssertEqual(position.selectedID, "one")
+        XCTAssertFalse(position.isPaused)
+        center.post(name: NSMenu.didEndTrackingNotification, object: outer)
+        tick()
+        XCTAssertEqual(position.selectedID, "two")
+
+        position.advance(by: 1, in: ids)
+        center.post(name: NSMenu.didBeginTrackingNotification, object: outer)
+        center.post(name: NSMenu.didEndTrackingNotification, object: outer)
+        tick()
+        XCTAssertEqual(position.selectedID, "three")
+        XCTAssertTrue(position.isPaused)
+    }
+
+    @MainActor
+    func testCarouselTrackingDoesNotRetainAnAbandonedMenuOrObserver() {
+        _ = NSApplication.shared
+        weak var observer: HomeCarouselMenuTracking?
+        weak var abandoned: NSMenu?
+        autoreleasepool {
+            let tracking = HomeCarouselMenuTracking()
+            observer = tracking
+            autoreleasepool {
+                let menu = NSMenu()
+                abandoned = menu
+                NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+                XCTAssertTrue(tracking.isTracking)
+            }
+            XCTAssertNil(abandoned)
+            XCTAssertFalse(tracking.isTracking)
+        }
+        XCTAssertNil(observer)
     }
 
     func testToolbarInteractionTemporarilyHoldsRotationAndRespectsManualPause() {

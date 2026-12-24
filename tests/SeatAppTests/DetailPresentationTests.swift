@@ -1,4 +1,6 @@
 import Combine
+import AppKit
+import SeatCore
 import SwiftUI
 import XCTest
 @testable import SeatApp
@@ -8,6 +10,201 @@ final class DetailPresentationTests: XCTestCase {
     private let bounds = CGRect(x: 192, y: 0, width: 1415, height: 978)
     private let card = CGRect(x: 232, y: 300, width: 160, height: 240)
     private let context = "library|movies|query=|sort=name"
+
+    func testPageTravelKeepsRefreshRegionsStableAndMovesClicksWithTheCard() async throws {
+        let size = CGSize(width: 240, height: 96)
+        var measured = [ShelfRefreshRegion]()
+        var source = CGRect.null
+        var clicks = 0
+        func page(_ displacement: CGFloat) -> some View {
+            ZStack {
+                Color.black
+                Color.red.frame(width: 80, height: size.height)
+                    .contentShape(Rectangle())
+                    .onTapGesture { clicks += 1 }
+                    .shelfRefreshRegion(cornerRadius: 9)
+                    .detailSource(id: "card")
+            }
+            .frame(width: size.width, height: size.height)
+            .shelfRefreshPage()
+            .geometryGroup()
+            .offset(x: 80 * displacement)
+            .shelfRefreshViewport(size)
+            .onPreferenceChange(ShelfRefreshRegionsKey.self) { measured = $0 }
+            .resolveDetailSourceFrames()
+            .onPreferenceChange(DetailSourceFrameKey.self) { source = $0["card"] ?? .null }
+        }
+        let controller = NSHostingController(rootView: page(0))
+        controller.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.setContentSize(size)
+        window.setFrameOrigin(NSPoint(x: -100_000, y: -100_000))
+        window.alphaValue = 0
+        window.orderFront(nil)
+        defer { window.contentViewController = nil; window.close() }
+        let view = controller.view
+        view.frame.size = size
+        func click(_ x: CGFloat) throws {
+            let point = view.convert(NSPoint(x: x, y: 48), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)))
+            }
+        }
+        var origin: CGRect?
+        for step: CGFloat in [0, 0.5, 1, 0, -0.5, -1, 0] {
+            controller.rootView = page(step)
+            view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(25))
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let region = try XCTUnwrap(measured.first)
+            XCTAssertEqual(region.frame.minX, 80, accuracy: 1)
+            XCTAssertFalse(source.isNull)
+            if let origin { XCTAssertEqual(source.minX, origin.minX + 80 * step, accuracy: 1) }
+            else { origin = source }
+            for x in stride(from: 10, to: 240, by: 20) {
+                let pixel = Int(CGFloat(x * bitmap.pixelsWide) / size.width)
+                let color = try XCTUnwrap(bitmap.colorAt(x: pixel, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+                XCTAssertEqual(color.redComponent > 0.6, abs(CGFloat(x) - (120 + step * 80)) < 40,
+                               "The rendered page must actually travel at step \(step), x=\(x)")
+            }
+            let before = clicks
+            let direction: CGFloat = step >= 0 ? 1 : -1
+            try click(120 + step * 80 + direction * 20)
+            try await Task.sleep(for: .milliseconds(15))
+            XCTAssertEqual(clicks, before + 1, "A click on visible content at \(step) must still reach its target")
+            if step != 0 {
+                try click(120 - direction * 20)
+                try await Task.sleep(for: .milliseconds(15))
+                XCTAssertEqual(clicks, before + 1, "The resting layout is not another active target")
+            }
+        }
+    }
+
+    func testMountedCardsKeepCommandIdentityButUseCurrentRouteAndFocusRequest() throws {
+        final class Input: ObservableObject {
+            @Published var route = "home"
+            @Published var request: DetailReturnFocusRequest?
+        }
+        final class Probe {
+            var renders = 0
+            var events = [String]()
+            var actions = DetailInteractionActions()
+            var focus = DetailFocusContext()
+        }
+        struct Card: View {
+            let probe: Probe
+            @Environment(\.detailInteractionActions) var actions
+            @Environment(\.detailFocusContext) var focus
+            var body: some View {
+                probe.renders += 1
+                probe.actions = actions
+                probe.focus = focus
+                return Color.clear
+            }
+        }
+        // Only update the parent commands. Keep the same card instance so
+        // its own input changes cannot be mistaken for environment updates.
+        struct Routes: ViewModifier {
+            @ObservedObject var input: Input
+            let probe: Probe
+            func body(content: Content) -> some View {
+                let route = input.route
+                content.modifier(DetailCommandsModifier(
+                    actions: DetailInteractionActions(goBack: { probe.events.append("back \(route)") }),
+                    focus: DetailFocusContext(request: input.request, consume: { id in
+                        probe.events.append("\(route) \(id)")
+                        return route == "favorites"
+                    })))
+            }
+        }
+        let input = Input(), probe = Probe()
+        _ = NSApplication.shared
+        let host = NSHostingView(rootView: Card(probe: probe).modifier(Routes(input: input, probe: probe)))
+        host.frame.size = CGSize(width: 100, height: 100)
+        host.layoutSubtreeIfNeeded()
+        let firstRenders = probe.renders
+        let back = try XCTUnwrap(probe.actions.goBack)
+        XCTAssertNil(probe.actions.open)
+        XCTAssertNil(probe.actions.showSeries)
+        let consume = probe.focus.consume
+        back()
+        for route in ["favorites", "home", "favorites"] {
+            input.route = route
+            host.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(probe.renders, firstRenders, "A new handler should not invalidate every card")
+        back()
+        XCTAssertTrue(consume("card"))
+        XCTAssertEqual(probe.events, ["back home", "back favorites", "favorites card"])
+        let request = DetailReturnFocusRequest(id: UUID(), sourceID: "card", scope: identity(),
+            context: context, detailID: nil, expiresAt: .greatestFiniteMagnitude)
+        input.request = request
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(probe.focus.request, request)
+        input.request = nil
+        input.route = "home"
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(probe.focus.request)
+        XCTAssertFalse(consume("other"))
+        XCTAssertEqual(probe.events.last, "home other")
+    }
+
+    func testDetailHeroColumnsProtectPlaybackAndVersionChoicesAcrossWidths() {
+        func frames(_ width: CGFloat, controls: DetailHeroColumns.Controls, longTitle: Bool = false,
+                    expanded: Bool = false) -> DetailHeroColumns.Frames {
+            DetailHeroColumns.Frames(width: width, controls: controls, expandedOverview: expanded) { index, column in
+                switch index {
+                case 0: return longTitle && column < 410 ? 200 : 62
+                case 1: return controls == .versions ? 190 : 78
+                default: return expanded ? 610 : 112
+                }
+            }
+        }
+        for controls in DetailHeroColumns.Controls.allCases {
+            let wide = frames(1120, controls: controls)
+            XCTAssertGreaterThanOrEqual(wide.summary.minX - wide.actions.maxX, 24)
+            XCTAssertEqual(wide.summary.maxY, wide.actions.maxY)
+            XCTAssertEqual(wide.title.minX, wide.actions.minX)
+            XCTAssertGreaterThan(wide.actions.minY, wide.title.maxY)
+            XCTAssertGreaterThanOrEqual(wide.actions.width, controls == .versions ? 396 : controls == .episodic ? 356 : 280)
+            let expanded = frames(1120, controls: controls, expanded: true)
+            XCTAssertEqual(expanded.actions.minY, wide.actions.minY, "Long copy must not push playback below the fold")
+            XCTAssertEqual(expanded.height, expanded.summary.height)
+            for column in [frames(660, controls: controls), frames(1120, controls: controls, longTitle: true)] {
+                XCTAssertGreaterThan(column.summary.minY, column.actions.maxY)
+                XCTAssertEqual(column.summary.minX, column.title.minX)
+                XCTAssertGreaterThanOrEqual(column.actions.width, 396)
+                XCTAssertEqual(column.height, column.summary.maxY)
+            }
+        }
+    }
+
+    func testDetailHeaderOnlyDisplaysTechnicalFactsForTheConfirmedVersion() throws {
+        var item = try JSONDecoder().decode(MediaItem.self, from: Data(#"""
+        {"Id":"movie","Name":"日出","Type":"Movie","ProductionYear":2002,
+         "MediaStreams":[{"Type":"Video","Codec":"wrong"}],
+         "MediaSources":[{"Id":"one","Container":"mkv","RunTimeTicks":54000000000,
+                          "MediaStreams":[{"Type":"Video","Width":1920,"Height":1080,"Codec":"hevc"}]},
+                         {"Id":"two","Container":"mp4","RunTimeTicks":30000000000}]}
+        """#.utf8))
+        XCTAssertEqual(DetailHeroFacts(item: item, selectedID: "").format, [])
+        let first = DetailHeroFacts(item: item, selectedID: "one")
+        XCTAssertEqual(first.format, ["MKV", "1920 × 1080", "HEVC"])
+        XCTAssertEqual(first.headline, ["2002", "90 分钟"])
+        item.mediaSources.reverse()
+        let second = DetailHeroFacts(item: item, selectedID: "two")
+        XCTAssertEqual(second.format, ["MP4"])
+        XCTAssertEqual(second.headline, ["2002", "50 分钟"])
+        item.mediaSources.append(item.mediaSources[0])
+        XCTAssertTrue(DetailHeroFacts(item: item, selectedID: "two").format.isEmpty)
+        XCTAssertTrue(DetailHeroFacts(item: item, selectedID: "expired").format.isEmpty)
+    }
 
     func testDuplicateMediaControlsHaveDistinctStableSourceKeys() {
         let hero = DetailSourceKey(kind: "hero-detail", itemID: "movie")
@@ -73,16 +270,139 @@ final class DetailPresentationTests: XCTestCase {
         XCTAssertEqual(presentation.returnFocusRequest?.sourceID, "hero")
     }
 
+    func testHeroPhaseAndReturnFocusPublishInsideTheNavigationTransaction() {
+        let presentation = DetailPresentation(), scope = identity()
+        let source = DetailSourceKey(kind: "hero-detail", itemID: "movie").id
+        presentation.synchronize(scope: scope, context: context, detailID: nil, bounds: bounds, reduceMotion: false)
+        var publications = 0
+        let observer = presentation.objectWillChange.sink { _ in publications += 1 }
+        defer { observer.cancel() }
+
+        let opening = presentation.prepareOpen(itemID: "movie", from: nil, sourceID: source, scope: scope,
+            context: context, sourceFrame: card, bounds: bounds, reduceMotion: false) { token, motion, publish in
+            XCTAssertTrue(presentation.openedFromHero)
+            XCTAssertTrue(motion.stationary)
+            XCTAssertEqual(publications, 0)
+            withAnimation(motion.animation) { publish() }
+            XCTAssertEqual(presentation.generation, token)
+            XCTAssertTrue(presentation.isTransitioning)
+            XCTAssertEqual(publications, 1)
+        }
+        let refreshed = presentation.prepareOpen(itemID: "movie", from: "movie", sourceID: "refresh", scope: scope,
+            context: context, sourceFrame: card, bounds: bounds, reduceMotion: false) { token, motion, publish in
+            XCTAssertEqual(token, opening)
+            XCTAssertEqual(motion, .idle)
+            publish()
+        }
+        XCTAssertEqual(refreshed, opening)
+        XCTAssertEqual(publications, 1)
+        XCTAssertTrue(presentation.motion.stationary && presentation.isTransitioning)
+        XCTAssertTrue(presentation.finish(generation: opening))
+        let beforeBack = publications
+        let closing = presentation.prepareBack(from: "movie", to: nil, scope: scope, context: context,
+            sourceFrames: [source: card], bounds: bounds, reduceMotion: false,
+            returningToRecommendation: true, now: 10) { token, motion, publish in
+            XCTAssertTrue(motion.stationary)
+            XCTAssertNil(presentation.returnFocusRequest)
+            XCTAssertEqual(publications, beforeBack)
+            withAnimation(motion.animation) { publish() }
+            XCTAssertEqual(presentation.generation, token)
+            XCTAssertTrue(presentation.isTransitioning)
+            XCTAssertEqual(presentation.returnFocusRequest?.sourceID, source)
+        }
+        XCTAssertFalse(presentation.finish(generation: opening))
+        XCTAssertTrue(presentation.finish(generation: closing))
+        XCTAssertTrue(consume(presentation, source: source, scope: scope))
+        XCTAssertFalse(consume(presentation, source: source, scope: scope))
+    }
+
+    func testAllEpisodesBackPreservesTheOriginalHeroAndKeyboardReturn() {
+        let presentation = DetailPresentation(), scope = identity()
+        let source = DetailSourceKey(kind: "hero-detail", itemID: "series").id
+        let opening = open(presentation, item: "series", source: source, scope: scope)
+        back(presentation, from: "series", to: "series", scope: scope, frames: [:])
+        XCTAssertFalse(presentation.finish(generation: opening))
+        XCTAssertFalse(presentation.isTransitioning, "Changing the grid inside the same detail has no new entrance")
+        XCTAssertNil(presentation.returnFocusRequest)
+        XCTAssertTrue(presentation.openedFromHero)
+        presentation.prepareBack(from: "series", to: nil, scope: scope, context: context,
+            sourceFrames: [source: card], bounds: bounds, reduceMotion: false, returningToRecommendation: true, now: 10)
+        XCTAssertTrue(presentation.motion.stationary)
+        XCTAssertTrue(consume(presentation, source: source, scope: scope))
+    }
+
+    func testHistoryOnlyDissolvesToTheSameVisibleRecommendationWithoutRestoringFocus() {
+        let scope = identity()
+        let source = DetailSourceKey(kind: "hero-detail", itemID: "movie").id
+        let other = DetailSourceKey(kind: "hero-detail", itemID: "next").id
+        func returnsInPlace(_ frames: [String: CGRect], fromHero: Bool = true, target: String? = nil,
+                            changeAccount: Bool = false, reduceMotion: Bool = false) -> Bool {
+            let presentation = DetailPresentation()
+            presentation.synchronize(scope: scope, context: "home", detailID: "movie",
+                                     bounds: bounds, reduceMotion: reduceMotion)
+            presentation.prepareBack(from: "movie", to: target, scope: changeAccount ? identity(user: "new") : scope,
+                context: "home", sourceFrames: frames, bounds: bounds, reduceMotion: reduceMotion,
+                returningToRecommendation: fromHero)
+            XCTAssertNil(presentation.returnFocusRequest)
+            return presentation.motion.stationary
+        }
+        XCTAssertTrue(returnsInPlace([source: card]))
+        XCTAssertFalse(returnsInPlace([source: card], fromHero: false))
+        XCTAssertFalse(returnsInPlace([source: card], target: "series"))
+        XCTAssertFalse(returnsInPlace([source: card], changeAccount: true))
+        XCTAssertFalse(returnsInPlace([source: card], reduceMotion: true))
+        XCTAssertFalse(returnsInPlace([source: card.offsetBy(dx: 0, dy: -bounds.height)]))
+        XCTAssertFalse(returnsInPlace([other: card]))
+        XCTAssertFalse(returnsInPlace([:]))
+    }
+
+    func testRemovingARecommendationDuringDetailDiscardsTheFirstReturnAnimationAndFocus() {
+        let scope = identity()
+        let source = DetailSourceKey(kind: "hero-detail", itemID: "movie").id
+        for enabled in [true, false] {
+            let presentation = DetailPresentation()
+            open(presentation, item: "movie", source: source, scope: scope)
+            // A preference update may precede layout, or a reload may replace the slide.
+            presentation.prepareBack(from: "movie", to: nil, scope: scope, context: context,
+                sourceFrames: enabled ? [:] : [source: card], bounds: bounds, reduceMotion: false,
+                returningToRecommendation: enabled)
+            XCTAssertEqual(presentation.motion, DetailTransitionMotion(sourceFrame: nil, bounds: bounds, reduceMotion: false))
+            XCTAssertNil(presentation.returnFocusRequest)
+        }
+    }
+
+    func testEpisodeMenuAfterForwardDoesNotLoseTheSeriesRecommendationOnReturn() {
+        let presentation = DetailPresentation(), scope = identity()
+        let hero = DetailSourceKey(kind: "hero-detail", itemID: "show").id
+        let menu = DetailSourceKey(kind: "episode-menu", itemID: "episode").id
+        let menuFrame = CGRect(x: 780, y: 560, width: 29, height: 24)
+        // History restored the parent without another press on its poster.
+        presentation.synchronize(scope: scope, context: "home", detailID: "show", bounds: bounds, reduceMotion: false)
+        presentation.prepareOpen(itemID: "episode", from: "show", sourceID: menu, scope: scope,
+            context: "home", sourceFrame: menuFrame, bounds: bounds, reduceMotion: false, restoreFocus: false)
+        presentation.prepareBack(from: "episode", to: "show", scope: scope, context: "home",
+            sourceFrames: [menu: menuFrame], bounds: bounds, reduceMotion: false)
+        XCTAssertEqual(presentation.motion, DetailTransitionMotion(sourceFrame: menuFrame, bounds: bounds, reduceMotion: false))
+        XCTAssertNil(presentation.returnFocusRequest)
+        presentation.prepareBack(from: "show", to: nil, scope: scope, context: "home",
+            sourceFrames: [hero: card], bounds: bounds, reduceMotion: false, returningToRecommendation: true)
+        XCTAssertTrue(presentation.motion.stationary)
+        XCTAssertNil(presentation.returnFocusRequest)
+    }
+
     func testRapidNestedBackUsesModelTargetAndRejectsOldCompletions() {
         let presentation = DetailPresentation(), scope = identity()
         let first = open(presentation, item: "series", source: "library-card", scope: scope)
+        XCTAssertTrue(presentation.keepsBrowseSourceVisible)
         let episode = open(presentation, item: "episode", from: "series", source: "episode-row", scope: scope)
+        XCTAssertFalse(presentation.keepsBrowseSourceVisible)
         XCTAssertNotEqual(first, episode)
         XCTAssertFalse(presentation.finish(generation: first))
         XCTAssertTrue(presentation.isTransitioning)
 
         let returned = back(presentation, from: "episode", to: "series", scope: scope,
                             frames: ["episode-row": card])
+        XCTAssertFalse(presentation.keepsBrowseSourceVisible)
         XCTAssertFalse(presentation.finish(generation: episode))
         XCTAssertEqual(presentation.returnFocusRequest?.sourceID, "episode-row")
         XCTAssertEqual(presentation.returnFocusRequest?.detailID, "series")
@@ -92,6 +412,9 @@ final class DetailPresentationTests: XCTestCase {
         XCTAssertTrue(presentation.finish(generation: returned))
 
         back(presentation, from: "series", to: nil, scope: scope, frames: ["library-card": card])
+        XCTAssertTrue(presentation.keepsBrowseSourceVisible)
+        XCTAssertTrue(presentation.finish(generation: presentation.generation))
+        XCTAssertFalse(presentation.keepsBrowseSourceVisible)
         XCTAssertEqual(presentation.returnFocusRequest?.sourceID, "library-card")
         XCTAssertNil(presentation.returnFocusRequest?.detailID)
     }
@@ -144,6 +467,91 @@ final class DetailPresentationTests: XCTestCase {
         XCTAssertEqual(presentation.returnFocusRequest?.sourceID, "card")
         XCTAssertTrue(presentation.consumeReturnFocus(sourceID: "card", scope: scope, context: context, detailID: nil,
             isVisible: true, frame: card.offsetBy(dx: 58, dy: 0), viewport: resized, now: 10.2))
+    }
+
+    func testSwitchingTabsAfterHeroReturnDoesNotRepublishTheSettledTransition() {
+        let scope = identity()
+        let source = DetailSourceKey(kind: "hero-detail", itemID: "movie").id
+        for completed in [true, false] {
+            let presentation = DetailPresentation()
+            let entering = presentation.prepareOpen(itemID: "movie", from: nil, sourceID: source,
+                scope: scope, context: "home", sourceFrame: card, bounds: bounds, reduceMotion: false)
+            let entrance = presentation.motion
+            XCTAssertTrue(entrance.stationary)
+            XCTAssertTrue(presentation.finish(generation: entering))
+            XCTAssertEqual(presentation.motion, entrance, "The mounted detail still needs its transition")
+
+            let returning = presentation.prepareBack(from: "movie", to: nil, scope: scope, context: "home",
+                sourceFrames: [source: card], bounds: bounds, reduceMotion: false, returningToRecommendation: true, now: 10)
+            XCTAssertTrue(presentation.motion.stationary && presentation.isTransitioning)
+            XCTAssertEqual(presentation.returnFocusRequest?.sourceID, source)
+            var publications = 0
+            let observer = presentation.objectWillChange.sink { _ in publications += 1 }
+            defer { observer.cancel() }
+            if completed {
+                XCTAssertTrue(presentation.finish(generation: returning))
+                XCTAssertFalse(presentation.isTransitioning)
+                XCTAssertEqual(publications, 1, "Settle the return in one update")
+                XCTAssertTrue(presentation.consumeReturnFocus(sourceID: source, scope: scope, context: "home",
+                    detailID: nil, isVisible: true, frame: card, viewport: bounds, now: 10.5))
+                XCTAssertNil(presentation.returnFocusRequest)
+            }
+
+            publications = 0
+            presentation.synchronize(scope: scope, context: "favorites", detailID: nil, bounds: bounds, reduceMotion: false)
+            if completed {
+                XCTAssertEqual(publications, 0, "The first tab switch after Back should have no transition left to clear")
+            } else {
+                XCTAssertGreaterThan(publications, 0, "An interrupted return must notify its observers")
+            }
+            XCTAssertFalse(presentation.isTransitioning)
+            XCTAssertEqual(presentation.motion, .idle)
+            XCTAssertNil(presentation.returnFocusRequest)
+            XCTAssertFalse(presentation.finish(generation: returning))
+        }
+    }
+
+    func testReopeningAfterSettledReturnRetiresUnconsumedHeroFocusAndLateCompletion() {
+        let original = identity()
+        let source = DetailSourceKey(kind: "hero-detail", itemID: "movie").id
+        for nextScope in [original, identity(user: "other-user")] {
+            let presentation = DetailPresentation()
+            let entering = open(presentation, item: "movie", source: source, scope: original)
+            XCTAssertTrue(presentation.finish(generation: entering))
+            let returning = presentation.prepareBack(from: "movie", to: nil, scope: original, context: context,
+                sourceFrames: [source: card], bounds: bounds, reduceMotion: false, returningToRecommendation: true, now: 10)
+            XCTAssertTrue(presentation.finish(generation: returning))
+            XCTAssertEqual(presentation.motion, .idle)
+            XCTAssertEqual(presentation.returnFocusRequest?.sourceID, source)
+
+            let next = open(presentation, item: "movie", source: source, scope: nextScope)
+            XCTAssertNil(presentation.returnFocusRequest)
+            XCTAssertFalse(consume(presentation, source: source, scope: original))
+            XCTAssertFalse(presentation.finish(generation: returning))
+            XCTAssertTrue(presentation.isTransitioning && presentation.motion.stationary)
+            XCTAssertTrue(presentation.finish(generation: next))
+        }
+    }
+
+    func testIdleTabAndSearchChangesRetireStaleCompletionsWithoutRepublishingTheWindow() {
+        let presentation = DetailPresentation(), scope = identity()
+        var count = 0
+        let subscription = presentation.objectWillChange.sink { _ in count += 1 }
+        defer { subscription.cancel() }
+        for route in ["home", "favorites", "home", "search", context] {
+            let previous = presentation.generation
+            presentation.synchronize(scope: scope, context: route, detailID: nil, bounds: bounds, reduceMotion: false)
+            XCTAssertFalse(presentation.finish(generation: previous))
+            XCTAssertEqual(count, 0)
+        }
+        let entering = open(presentation, item: "movie", source: "card", scope: scope)
+        XCTAssertTrue(presentation.isTransitioning)
+        XCTAssertEqual(count, 1)
+        presentation.synchronize(scope: scope, context: "favorites", detailID: nil, bounds: bounds, reduceMotion: false)
+        XCTAssertFalse(presentation.finish(generation: entering))
+        XCTAssertFalse(presentation.isTransitioning)
+        XCTAssertEqual(presentation.motion, .idle)
+        XCTAssertEqual(count, 2)
     }
 
     func testSidebarResizingDoesNotPublishOnIdleBrowseOrSettledDetail() {

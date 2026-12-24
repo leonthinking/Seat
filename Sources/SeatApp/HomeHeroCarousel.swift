@@ -1,17 +1,7 @@
+import AppKit
 import Combine
 import SwiftUI
 import SeatCore
-
-/// A banner can be visible before its artwork finishes loading.
-struct HomeBannerSelection: Equatable {
-    let scope: HomeArtworkScope
-    let itemID: String
-    let selectionID: UUID?
-
-    func matches(scope: HomeArtworkScope, itemID: String, selectionID: UUID?) -> Bool {
-        self.scope == scope && self.itemID == itemID && (selectionID == nil || self.selectionID == selectionID)
-    }
-}
 
 /// Keeps the selected work stable across detail visits and harmless metadata updates.
 struct HomeCarouselPosition {
@@ -68,22 +58,48 @@ struct HomeCarouselPosition {
     }
 }
 
+/// A menu opened from the keyboard or accessibility can keep tracking with
+/// neither focus nor hover on its button. The common-mode timer still fires.
+@MainActor
+final class HomeCarouselMenuTracking: NSObject, ObservableObject {
+    private let menus = NSHashTable<NSMenu>(options: [.weakMemory, .objectPointerPersonality])
+    var isTracking: Bool { !menus.allObjects.isEmpty }
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(opened(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+        center.addObserver(self, selector: #selector(closed(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc private func opened(_ note: Notification) {
+        if let menu = note.object as? NSMenu { menus.add(menu) }
+    }
+
+    @objc private func closed(_ note: Notification) {
+        if let menu = note.object as? NSMenu { menus.remove(menu) }
+    }
+}
+
 struct HomeHeroCarousel: View {
-    static let copyBottomInset: CGFloat = 28
+    static let copyBottomInset: CGFloat = 46
     /// Share the gap with the shelf, stopping before its stationary heading.
     static let shelfGap: CGFloat = 28
     static let continuingCardWidth: CGFloat = 254
+    // The skeleton and title button must reserve the same hit area
+    // even when the clock and title use different fallback fonts.
+    static let continuingCaptionHeight: CGFloat = 65
+    static let shelfHeadingHeight: CGFloat = 22
     static let continuingSpacing: CGFloat = 16
 
-    /// Reserve the same room before and after Resume arrives. Keep the cover's
-    /// title and synopsis intact in short windows where the row must scroll.
+    /// The scroll viewport already excludes any notice above it. Reserve the
+    /// heading and half the image, keeping captions below the fold even while
+    /// the first shelf loads. Very short panes still need room for the copy.
     static func height(for viewport: CGSize) -> CGFloat {
-        let heading = shelfGap + 22 + continuingSpacing
-        let image = ceil(continuingCardWidth * 9 / 16)
-        let progressAndCaption: CGFloat = 2 + 16 + 6 + 13 + 28
-        let railAndBottomInsets: CGFloat = 4 + 24
-        let available = viewport.height - heading - image - progressAndCaption - railAndBottomInsets
-        return max(440, min(780, viewport.width * 9 / 16, available))
+        let imageHeight = continuingCardWidth / ContinueCard.imageAspectRatio
+        return max(320, viewport.height - shelfGap - shelfHeadingHeight - continuingSpacing - imageHeight / 2)
     }
 
     @ObservedObject var model: ApplicationModel
@@ -97,6 +113,11 @@ struct HomeHeroCarousel: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
+    @FocusState private var focusedStep: Int?
+    @Environment(\.filmHeroLink) private var heroLink
+    @StateObject private var menuTracking = HomeCarouselMenuTracking()
     @State private var position = HomeCarouselPosition()
     @State private var motion = HomeCarouselMotion()
     @State private var isHovered = false
@@ -109,11 +130,7 @@ struct HomeHeroCarousel: View {
         motion.currentID.flatMap { ids.firstIndex(of: $0) } ?? position.index(in: ids)
     }
 
-    private var visibleSelection: HomeBannerSelection? {
-        guard isVisible, intersectsViewport, !motion.isTransitioning, !model.isToolbarRefreshing,
-              let scope, let index = displayedIndex else { return nil }
-        return HomeBannerSelection(scope: scope, itemID: items[index].id, selectionID: motion.selectionID)
-    }
+    private static func copyInset(_ width: CGFloat) -> CGFloat { width < 760 ? 24 : 40 }
 
     var body: some View {
         if let index = displayedIndex {
@@ -130,9 +147,12 @@ struct HomeHeroCarousel: View {
                                 if let item = items.first(where: { $0.id == id }) {
                                     slide(item, geometry: geometry, isCurrent: id == currentID)
                                         .frame(width: geometry.size.width, height: geometry.size.height)
+                                        // Travel as a single slide. Repositioning each glyph
+                                        // and mask individually can redraw text mid-swipe.
+                                        .geometryGroup()
                                         .offset(x: motion.offset(for: id) * geometry.size.width)
                                         .opacity(id == currentID || id == motion.outgoingID ? 1 : 0)
-                                        .zIndex(id == motion.outgoingID ? 1 : 0)
+                                        .zIndex(id == motion.originID ? 1 : 0)
                                         .allowsHitTesting(id == currentID && !motion.isTransitioning)
                                         .disabled(id != currentID || motion.isTransitioning)
                                         .accessibilityHidden(id != currentID)
@@ -143,8 +163,17 @@ struct HomeHeroCarousel: View {
                                 .padding(.top, coveredHeight)
                                 .zIndex(2)
                         }
-                        .preference(key: HeroVisibilityKey.self,
-                                    value: geometry.frame(in: .named("home-scroll-viewport")).maxY > 0)
+                        .background(SeatSidebarGeometry(id: "home-hero-image"))
+                        .background {
+                            if !model.isToolbarRefreshing {
+                                HomeCarouselScrollInput(
+                                    isEnabled: isVisible && heroLink == nil && intersectsViewport && items.count > 1
+                                        && model.player == nil && !model.showLogin && model.recoveryPrompt == nil,
+                                    scope: String(reflecting: scope), coveredHeight: coveredHeight,
+                                    onNavigate: { change(by: $0) })
+                                    .accessibilityHidden(true)
+                            }
+                        }
                     }
                 }
                 // Feather the complete moving pair into the stationary field.
@@ -161,14 +190,39 @@ struct HomeHeroCarousel: View {
                             .init(color: .white.opacity(0.06), location: 0.90),
                             .init(color: .clear, location: 1)
                         ], startPoint: .top, endPoint: .bottom)
-                            .frame(height: Self.copyBottomInset + Self.shelfGap)
+                            .frame(height: Self.shelfGap * 2)
                     }
                 }
                 .padding(.bottom, -Self.shelfGap)
+                // Keep controls independent of the moving slides and the
+                // feathered image mask, including while a logo is loading.
+                .overlay {
+                    if items.count > 1 {
+                        GeometryReader { geometry in
+                            controls(index: index, size: geometry.size,
+                                     coveredHeight: max(0, toolbarBottom - geometry.frame(in: .global).minY))
+                        }
+                        .modifier(FilmHeroSupportingCopy(detail: false, shieldsBanner: true))
+                        .disabled(!isVisible || model.isToolbarRefreshing)
+                    } else if entryFocused && isVisible && !model.isToolbarRefreshing {
+                        // A one-film cover has no position control. Indicate
+                        // keyboard focus in the same place, outside the title.
+                        Capsule().fill(.primary)
+                            .frame(width: 14, height: 8)
+                            .background(SeatSidebarGeometry(id: "home-featured-keyboard-position"))
+                            .padding(.bottom, 15)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            .modifier(FilmHeroSupportingCopy(detail: false, shieldsBanner: true))
+                    }
+                }
                 .transformPreference(HomeShelfArtworkKey.self) { artwork in
                     artwork.sidebarVisible = isVisible && intersectsViewport && !model.isToolbarRefreshing
                     artwork.sidebarSelection = motion.selectionID
                     artwork.movesSidebar = artwork.sidebarVisible && motion.isTransitioning && !reduceMotion
+                    artwork.sidebarTravel = motion.travel
+                    artwork.returning = motion.returning
                 }
                 // The window only receives a settled, visible recommendation.
                 .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
@@ -177,20 +231,10 @@ struct HomeHeroCarousel: View {
                     artwork?.selectionID = motion.selectionID
                 }
                 .shelfRefreshRegion(cornerRadius: 0, isBackdrop: true)
-                .background {
-                    if !model.isToolbarRefreshing {
-                        HomeCarouselScrollInput(
-                            isEnabled: isVisible && intersectsViewport && items.count > 1
-                                && model.player == nil && !model.showLogin && model.recoveryPrompt == nil,
-                            scope: String(reflecting: scope), onNavigate: { change(by: $0) })
-                            .accessibilityHidden(true)
-                    }
-                }
                 .onHover { isHovered = $0 }
-                .onPreferenceChange(HeroVisibilityKey.self) { intersectsViewport = $0 }
-                .onChange(of: visibleSelection, initial: true) { _, selection in
-                    if let selection { model.recordVisibleHomeBanner(selection) }
-                }
+                .onGeometryChange(for: Bool.self) { geometry in
+                    geometry.frame(in: .named("home-scroll-viewport")).maxY > 0
+                } action: { intersectsViewport = $0 }
                 .onChange(of: ids, initial: true) { _, new in
                     position.reconcile(with: new)
                     settleMotion()
@@ -203,25 +247,40 @@ struct HomeHeroCarousel: View {
                     position.automaticRotationPreferenceChanged(to: enabled)
                 }
                 .onReceive(timer) { _ in
-                    let allowed = isVisible && intersectsViewport && scenePhase == .active && !reduceMotion
+                    let allowed = isVisible && heroLink == nil && intersectsViewport && scenePhase == .active && !reduceMotion
                         && model.player == nil && !model.showLogin && model.recoveryPrompt == nil && !motion.isTransitioning
+                    let previousID = position.selectedID
                     position.advanceAutomatically(in: ids, isAllowed: allowed,
                                                   rotationEnabled: model.applicationPreferences.autoRotateHomeRecommendations,
-                                                  controlsEngaged: isHovered || entryFocused || toolbarInteracting)
-                    presentRequestedPosition()
+                                                  controlsEngaged: isHovered || entryFocused || focusedStep != nil || toolbarInteracting
+                                                      || menuTracking.isTracking)
+                    if previousID != position.selectedID { presentRequestedPosition(input: .automatic) }
                 }
-                .task(id: motion.generation) {
-                    let generation = motion.generation
+                .task(id: motion.generation) { [generation = motion.generation] in
                     guard motion.isTransitioning, !reduceMotion, isVisible else { return }
                     // The initial offsets must be laid out before animating them.
-                    await Task.yield()
+                    if motion.needsLayout { await Task.yield() }
                     guard !Task.isCancelled, generation == motion.generation else { return }
-                    withAnimation(SeatMotion.posterDissolve, completionCriteria: .removed) {
-                        motion.setProgress(1, generation: generation)
-                    } completion: {
-                        withoutMotion { _ = motion.finish(generation: generation) }
+                    if motion.canDrive(generation) {
+                        withAnimation(motion.travel.animation, completionCriteria: .removed) {
+                            motion.drive(generation: generation)
+                        } completion: {
+                            withoutMotion { motion.completeDrive(generation) }
+                        }
                     }
+                    // Defer only speculative work. Moving the next offscreen
+                    // neighbour on the input frame starts another image
+                    // task, competing with the two visible surfaces.
+                    guard items.count > 3 else { return }
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                    guard !Task.isCancelled, generation == motion.generation, motion.isTransitioning,
+                          isVisible, intersectsViewport, !reduceMotion else { return }
+                    motion.prepareArrival(generation: generation)
                 }
+                // Keep the carousel's identifier on the group. Without a
+                // group SwiftUI applies it to the detail button and every label.
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("片库精选 · \(libraryName)")
                 .accessibilityIdentifier("home-featured-carousel")
         }
     }
@@ -230,69 +289,68 @@ struct HomeHeroCarousel: View {
         // Keep each slide's ink and soft focus attached to that slide, even
         // while two different works are crossing the viewport.
         let size = geometry.size
-        let maskHeight = max(100, size.height)
         return MediaPoster(model: model, item: item, role: .landscape, requestWidth: 1600,
-                           showsPlaceholder: false, reportsHomeArtwork: true, heroCanvasHeight: canvasHeight ?? size.height)
+                           showsPlaceholder: false, reportsHomeArtwork: true, heroCanvasHeight: canvasHeight ?? size.height,
+                           allowsManualRefresh: isCurrent && isVisible && intersectsViewport)
             .accessibilityHidden(true)
-            .mask {
-                LinearGradient(stops: [
-                    // Leave the retained window colour intact through the
-                    // eighth point, including subpixel sampling on 1× screens.
-                    .init(color: .clear, location: 10 / maskHeight),
-                    .init(color: .white, location: 16 / maskHeight)
-                ], startPoint: .top, endPoint: .bottom)
-            }
             .overlayPreferenceValue(HomeArtworkPreferenceKey.self, alignment: .bottomLeading) { artwork in
-                let appearance = reduceTransparency || contrast == .increased
-                    ? .neutral : (artwork?.homeAppearance ?? .neutral)
-                heroCopy(item, size: size, appearance: appearance, isCurrent: isCurrent)
-                    .shelfRefreshRegionsVisible(isCurrent)
-                    .preference(key: HomeShelfArtworkKey.self, value: HomeShelfArtwork(
-                        outgoing: item.id == motion.outgoingID ? artwork : nil,
-                        incoming: isCurrent ? artwork : nil,
-                        progress: motion.progress))
+                let visible = reduceTransparency || contrast == .increased ? nil : artwork
+                FilmLogoHost(model: model, item: item, hasBackdrop: visible?.homeAppearance.hasArtwork == true,
+                             active: isCurrent && isVisible && intersectsViewport && !model.isToolbarRefreshing) { logo in
+                    // Retain the adjacent slide's loaded logo even if NSCache
+                    // evicts it. Only visible slides need titles and gradients.
+                    if isCurrent || item.id == motion.outgoingID {
+                        let reading = visible?.reading(ink: logo?.logoInk)
+                        heroCopy(item, size: size, appearance: reading?.homeAppearance ?? .neutral,
+                                 logo: logo, isCurrent: isCurrent)
+                            .shelfRefreshRegionsVisible(isCurrent)
+                            .preference(key: HomeShelfArtworkKey.self, value: HomeShelfArtwork(
+                                outgoing: item.id == motion.originID ? reading : nil,
+                                incoming: item.id != motion.originID ? reading : nil,
+                                progress: motion.progress))
+                    }
+                }
             }
             .transformPreference(HomeArtworkPreferenceKey.self) { artwork in
                 if !isCurrent { artwork = nil }
             }
     }
 
-    private func heroCopy(_ item: MediaItem, size: CGSize, appearance: DetailArtworkAppearance, isCurrent: Bool) -> some View {
-        let inset: CGFloat = size.width < 760 ? 24 : 40
-        let ink = appearance.isLight ? Color.black.opacity(0.93) : Color.white
+    private func heroCopy(_ item: MediaItem, size: CGSize, appearance: DetailArtworkAppearance,
+                          logo: PosterCache.Entry?, isCurrent: Bool) -> some View {
+        let inset = Self.copyInset(size.width)
         return VStack(alignment: .leading, spacing: 10) {
-            Text("片库精选 · \(libraryName)")
-                .font(.system(size: 12, weight: .semibold)).tracking(0.7)
-                .lineLimit(1)
-            FilmLogoHost(model: model, item: item, hasBackdrop: appearance.hasArtwork,
-                         active: isCurrent && isVisible && intersectsViewport && !model.isToolbarRefreshing) { logo in
-                FilmHeroTitle(name: item.name, width: size.width, logo: logo, isLight: appearance.isLight,
-                              isDetail: false, reportsFrame: isCurrent)
-                    .background { if isCurrent { SeatSidebarGeometry(id: "home-hero-title") } }
-                    .shelfRefreshRegion()
-            }
-            HStack(spacing: 12) {
-                if let rating = item.communityRating {
-                    HStack(spacing: 5) {
-                        Image(systemName: "star.fill")
-                            .foregroundStyle(appearance.isLight ? Color(red: 0.58, green: 0.32, blue: 0) : .yellow)
-                        Text(rating, format: .number.precision(.fractionLength(1))).bold()
+            FilmHeroTitle(name: item.name, width: size.width, logo: logo, isLight: appearance.isLight,
+                          isDetail: false, reportsFrame: isCurrent)
+                .movingTitle(for: item.id, current: isCurrent)
+                .background { if isCurrent { SeatSidebarGeometry(id: "home-hero-title") } }
+                .shelfRefreshRegion()
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    if let rating = item.communityRating {
+                        HStack(spacing: 5) {
+                            Image(systemName: "star.fill")
+                                .foregroundStyle(appearance.isLight ? Color(red: 0.58, green: 0.32, blue: 0) : .yellow)
+                            Text(rating, format: .number.precision(.fractionLength(1))).bold()
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("评分 \(rating.formatted())")
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("评分 \(rating.formatted())")
+                    if let year = item.productionYear { Text(String(year)) }
+                    Text(item.type == "Series" ? "剧集" : "影片")
+                    if item.durationSeconds > 0 { Text("\(Int(item.durationSeconds / 60)) 分钟") }
+                }.font(.system(size: 13, weight: .semibold))
+                    .background { if isCurrent { SeatSidebarGeometry(id: "home-hero-metadata") } }
+                if let overview = item.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
+                    // Keep the title and metadata anchored to the same copy
+                    // block when resizing or showing a notice above the page.
+                    Text(overview).font(.system(size: 14)).lineSpacing(4)
+                        .lineLimit(3).shelfRefreshRegion()
                 }
-                if let year = item.productionYear { Text(String(year)) }
-                Text(item.type == "Series" ? "剧集" : "影片")
-                if item.durationSeconds > 0 { Text("\(Int(item.durationSeconds / 60)) 分钟") }
-            }.font(.system(size: 13, weight: .semibold))
-            if let overview = item.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
-                Text(overview).font(.system(size: 14)).lineSpacing(4)
-                    .lineLimit(2).shelfRefreshRegion()
             }
-            Text("查看详情").font(.system(size: 13, weight: .semibold))
-                .accessibilityHidden(true)
+            .modifier(FilmHeroSupportingCopy(detail: false))
         }
-        .foregroundStyle(ink)
+        .foregroundStyle(appearance.isLight ? Color.black.opacity(0.93) : .white)
         .frame(maxWidth: min(680, size.width * 0.68), alignment: .leading)
         .background {
             GeometryReader { copy in
@@ -300,7 +358,8 @@ struct HomeHeroCarousel: View {
                 HomeArtworkWash(appearance: appearance, heroSize: size, canvasHeight: canvasHeight ?? size.height)
                     .frame(width: size.width, height: size.height + Self.shelfGap)
                     .mask {
-                        HomeHeroFocusMask(copyTop: top, copyRight: inset + copy.size.width)
+                        HomeHeroFocusMask(copyTop: top, copyRight: inset + copy.size.width,
+                                          canvasHeight: canvasHeight ?? size.height)
                     }
                     .offset(x: -inset, y: -top)
             }
@@ -318,6 +377,9 @@ struct HomeHeroCarousel: View {
             activationAllowed: isVisible && !motion.isTransitioning && !model.isToolbarRefreshing) {
                 Color.clear.contentShape(Rectangle())
             }
+            // Focus belongs to the full cover. Only the navigation controls
+            // indicate it, including when Back restores the previous responder.
+            .focusEffectDisabled()
             .allowsHitTesting(isVisible && !motion.isTransitioning)
             .onKeyPress(keys: [.leftArrow, .rightArrow]) { key in
                 guard entryFocused, isVisible, items.count > 1,
@@ -327,7 +389,48 @@ struct HomeHeroCarousel: View {
             }
             .contextMenu { carouselActions }
             .accessibilityActions { carouselActions }
-            .help(items.count > 1 ? "查看详情，横向滑动或按左右方向键切换推荐" : "查看详情")
+    }
+
+    @ViewBuilder
+    private func controls(index: Int, size: CGSize, coveredHeight: CGFloat) -> some View {
+        // The visible slide owns the indicator, never a queued destination.
+        if size.height - coveredHeight >= Self.copyBottomInset {
+            HomeCarouselIndicator(current: index, count: items.count, focused: entryFocused, onSelect: select)
+                .background(SeatSidebarGeometry(id: "home-featured-position"))
+                .position(x: size.width / 2, y: size.height - 19)
+        }
+        // Clear two lines of the compact/regular title and synopsis.
+        // Never move the click targets when the next title wraps.
+        let clearance: CGFloat = size.width < 800 ? 248 : 280
+        let photoHeight = min(size.height, canvasHeight ?? size.height)
+        let y = min(photoHeight / 2, size.height - clearance)
+        if y - 20 >= coveredHeight {
+            HStack {
+                stepButton(-1)
+                Spacer()
+                stepButton(1)
+            }
+            .padding(.horizontal, 12)
+            .position(x: size.width / 2, y: y)
+            .opacity(isHovered || entryFocused || focusedStep != nil || voiceOver || switchControl ? 1 : 0)
+        }
+    }
+
+    private func stepButton(_ delta: Int) -> some View {
+        let id = delta < 0 ? "home-featured-previous" : "home-featured-next"
+        return Button { change(by: delta) } label: {
+            Image(systemName: delta < 0 ? "chevron.left" : "chevron.right")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 18, height: 18)
+        }
+        .seatGlassButton()
+        .buttonBorderShape(.circle)
+        .tint(nil)
+        .controlSize(.large)
+        .focused($focusedStep, equals: delta)
+        .accessibilityLabel(delta < 0 ? "上一部推荐" : "下一部推荐")
+        .accessibilityIdentifier(id)
+        .background(SeatSidebarGeometry(id: id))
     }
 
     @ViewBuilder private var carouselActions: some View {
@@ -340,20 +443,81 @@ struct HomeHeroCarousel: View {
         }
     }
 
+    private func select(_ index: Int) {
+        guard isVisible, heroLink == nil, !model.isToolbarRefreshing, items.indices.contains(index) else { return }
+        position.select(items[index].id, in: ids, relativeTo: motion.currentID)
+        presentRequestedPosition(input: .selection)
+    }
+
     private func change(by delta: Int) {
+        guard isVisible, heroLink == nil, !model.isToolbarRefreshing else { return }
         position.advance(by: delta, in: ids, relativeTo: motion.currentID)
         presentRequestedPosition()
     }
-    private func pause(at id: String) { position.select(id, in: ids); settleMotion() }
-    private func presentRequestedPosition() {
-        guard let id = position.selectedID else { return }
-        withoutMotion { _ = motion.request(id: id, direction: position.direction, animated: !reduceMotion && isVisible) }
+    private func pause(at id: String) {
+        if !position.isPaused || position.selectedID != id { position.select(id, in: ids) }
+        settleMotion()
     }
-    private func settleMotion() { withoutMotion { motion.reset(to: position.selectedID) } }
+    private func presentRequestedPosition(input: HomeCarouselMotion.Input = .step) {
+        guard let id = position.selectedID else { return }
+        withoutMotion {
+            _ = motion.request(id: id, direction: position.direction,
+                               animated: !reduceMotion && isVisible, input: input)
+        }
+    }
+    private func settleMotion() {
+        guard motion.needsSettlement(at: position.selectedID) else { return }
+        withoutMotion { motion.reset(to: position.selectedID) }
+    }
     private func withoutMotion(_ action: () -> Void) {
         // Reset page offsets without suppressing the ambient backdrop's own
         // color crossfade when its active artwork preference changes.
         withTransaction(Transaction(animation: nil), action)
+    }
+}
+
+/// A single adjustable control avoids adding ten keyboard stops. Every
+/// marker occupies a fixed slot so moving the highlight never moves its target.
+private struct HomeCarouselIndicator: View {
+    let current: Int
+    let count: Int
+    let focused: Bool
+    let onSelect: (Int) -> Void
+    @State private var hovered: Int?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    private let slot: CGFloat = 15
+
+    var body: some View {
+        let inactive = contrast == .increased ? 0.7 : 0.42
+        HStack(spacing: 0) {
+            ForEach(0..<count, id: \.self) { index in
+                Capsule()
+                    .fill(.primary.opacity(index == current || index == hovered ? 1 : inactive))
+                    .frame(width: index == current ? 14 : 5, height: focused && index == current ? 8 : 5)
+                    .background {
+                        if focused && index == current { SeatSidebarGeometry(id: "home-featured-keyboard-position") }
+                    }
+                    .frame(width: slot, height: 26)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside { hovered = index }
+                        else if hovered == index { hovered = nil }
+                    }
+            }
+        }
+        .contentShape(Rectangle())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: current)
+        // Gaps belong to the nearest marker, never to the cover behind them.
+        .onTapGesture { point in
+            onSelect(Int(point.x / slot))
+        }
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { Double(current + 1) }, set: { onSelect(Int($0.rounded()) - 1) }),
+                   in: 1...Double(count), step: 1) { Text("精选位置") }
+                .accessibilityValue("第 \(current + 1) 部，共 \(count) 部")
+                .accessibilityIdentifier("home-featured-position")
+        }
     }
 }
 
@@ -362,11 +526,14 @@ struct HomeHeroCarousel: View {
 private struct HomeHeroFocusMask: View {
     let copyTop: CGFloat
     let copyRight: CGFloat
+    let canvasHeight: CGFloat
 
     var body: some View {
         GeometryReader { geometry in
             let height = max(1, geometry.size.height)
-            let photoHeight = max(1, height - HomeHeroCarousel.shelfGap)
+            // On a tall pane the colour field takes over before the sharp
+            // image ends, even when the title sits well below the photograph.
+            let photoHeight = min(height - HomeHeroCarousel.shelfGap, canvasHeight + HomeHeroCarousel.copyBottomInset)
             let width = max(1, geometry.size.width)
             ZStack {
                 LinearGradient(stops: [
@@ -387,9 +554,4 @@ private struct HomeHeroFocusMask: View {
             }
         }
     }
-}
-
-private struct HeroVisibilityKey: PreferenceKey {
-    static var defaultValue = true
-    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() }
 }

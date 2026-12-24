@@ -26,19 +26,21 @@ public actor PinnedPlaybackRelay {
     private let headers: [String: String]
     private let allowsKinoFlowRedirect: Bool
     private let upstreamConfiguration: @Sendable () -> URLSessionConfiguration
+    private var preload: EpisodePreload?
     private var server: PlaybackRelayServer?
     private var localURL: URL?
 
-    public init(sourceURL: URL, serverURL: URL, certificatePin: CertificatePin? = nil) {
+    public init(sourceURL: URL, serverURL: URL, certificatePin: CertificatePin? = nil, preload: EpisodePreload? = nil) {
         self.init(sourceURL: sourceURL, serverURL: serverURL, certificatePin: certificatePin,
-                  headers: [:], allowsKinoFlowRedirect: false)
+                  headers: [:], allowsKinoFlowRedirect: false, preload: preload)
     }
 
     init(sourceURL: URL, serverURL: URL, certificatePin: CertificatePin?, headers: [String: String], allowsKinoFlowRedirect: Bool,
-         upstreamConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }) {
+         preload: EpisodePreload? = nil, upstreamConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }) {
         self.sourceURL = sourceURL
         self.serverURL = serverURL
         self.certificatePin = certificatePin
+        self.preload = preload
         self.headers = headers
         self.allowsKinoFlowRedirect = allowsKinoFlowRedirect
         self.upstreamConfiguration = upstreamConfiguration
@@ -50,7 +52,8 @@ public actor PinnedPlaybackRelay {
         guard PlaybackRelayURL.isSameOrigin(sourceURL, serverURL) else { throw PlaybackRelayError.invalidSource }
         let candidate = try PlaybackRelayServer(sourceURL: sourceURL, serverURL: serverURL, pin: certificatePin,
                                                 headers: headers, allowsKinoFlowRedirect: allowsKinoFlowRedirect,
-                                                upstreamConfiguration: upstreamConfiguration)
+                                                preload: preload, upstreamConfiguration: upstreamConfiguration)
+        preload = nil
         server = candidate
         do {
             let url = try await candidate.start()
@@ -65,6 +68,7 @@ public actor PinnedPlaybackRelay {
     }
 
     public func stop() async {
+        preload = nil
         localURL = nil
         let previous = server
         server = nil
@@ -115,6 +119,7 @@ struct PlaybackRelayRequest {
     let method: String
     let path: String
     let range: String?
+    let isPreview: Bool
 
     static func parse(_ bytes: Data, host: String) throws -> Self {
         guard bytes.count <= 16_384, let raw = String(data: bytes, encoding: .ascii),
@@ -138,16 +143,25 @@ struct PlaybackRelayRequest {
         guard fields["host"] == host, fields["transfer-encoding"] == nil,
               fields["content-length"] == nil || fields["content-length"] == "0" else { throw PlaybackRelayError.invalidRequest }
         if let range = fields["range"], !validRange(range) { throw PlaybackRelayError.invalidRequest }
-        return Self(method: String(parts[0]), path: String(parts[1]), range: fields["range"])
+        // Only the app's cancellable preview client opts into closing its read
+        // on a TCP FIN. Ordinary players may half-close after writing a GET.
+        if let marker = fields["x-seat-preview"] {
+            guard marker == "1", parts[0] == "GET", let range = fields["range"] else { throw PlaybackRelayError.invalidRequest }
+            let bounds = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+            guard let start = Int64(bounds[0]), let end = Int64(bounds[1]), end - start < 256 * 1_024 else {
+                throw PlaybackRelayError.invalidRequest
+            }
+        }
+        return Self(method: String(parts[0]), path: String(parts[1]), range: fields["range"], isPreview: fields["x-seat-preview"] != nil)
     }
 
     /// Only the explicitly selected original can receive client credentials. In
     /// particular a signed CDN URL starts with an empty header set, even for HEAD.
-    func upstream(url: URL, sourceURL: URL, headers: [String: String], asManifest: Bool) -> URLRequest {
+    func upstream(url: URL, sourceURL: URL, headers: [String: String], asManifest: Bool, preloadRange: String? = nil) -> URLRequest {
         var upstream = URLRequest(url: url)
         upstream.httpMethod = asManifest ? "GET" : method
         upstream.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        if !asManifest, let range { upstream.setValue(range, forHTTPHeaderField: "Range") }
+        if !asManifest, let range = preloadRange ?? self.range { upstream.setValue(range, forHTTPHeaderField: "Range") }
         if url == sourceURL {
             for (name, value) in headers {
                 let key = name.lowercased()
@@ -169,6 +183,34 @@ struct PlaybackRelayRequest {
         guard let start = Int64(bounds[0]), start >= 0 else { return false }
         if bounds[1].isEmpty { return true }
         return Int64(bounds[1]).map { $0 >= start } ?? false
+    }
+
+    /// Parse the upstream interval against the *original* local request, even
+    /// after a speculative suffix read has been discarded and retried.
+    func responseLength(_ contentRange: String, unsatisfied: Bool) -> Int64? {
+        func number(_ field: Substring) -> Int64? {
+            field.utf8.allSatisfy { (48...57).contains($0) } ? Int64(field) : nil
+        }
+        guard let range, contentRange.hasPrefix("bytes ") else { return nil }
+        let requested = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+        let parts = contentRange.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard requested.count == 2, parts.count == 2 else { return nil }
+        let total = number(parts[1])
+        if unsatisfied {
+            guard parts[0] == "*", let total, total == 0 || (number(requested[0]) ?? -1) >= total else { return nil }
+            return 0
+        }
+        let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2, let start = number(bounds[0]), let end = number(bounds[1]), end >= start,
+              total.map({ end < $0 }) ?? (parts[1] == "*" && !isPreview) else { return nil }
+        if requested[0].isEmpty {
+            guard let suffix = number(requested[1]), let total, start == max(0, total - suffix), end == total - 1 else { return nil }
+        } else {
+            guard start == number(requested[0]) else { return nil }
+            if let upper = number(requested[1]), end > upper { return nil }
+        }
+        let (length, overflow) = (end - start).addingReportingOverflow(1)
+        return overflow ? nil : length
     }
 }
 
@@ -216,10 +258,13 @@ private final class PlaybackRelayServer: @unchecked Sendable {
     let headers: [String: String]
     let allowsKinoFlowRedirect: Bool
     let upstreamConfiguration: @Sendable () -> URLSessionConfiguration
+    private var preload: EpisodePreload?
     private let capability: String
     private var listener: NWListener?
     private var startContinuation: CheckedContinuation<URL, Error>?
     private var connections: [UUID: PlaybackRelayConnection] = [:]
+    private var previews = Set<UUID>()
+    private static let maximumConnections = 8
     private var resources: [String: URL] = [:]
     private var resourcePaths: [URL: String] = [:]
     private var resourceBytes = 0
@@ -227,7 +272,7 @@ private final class PlaybackRelayServer: @unchecked Sendable {
     private var stopped = false
 
     init(sourceURL: URL, serverURL: URL, pin: CertificatePin?, headers: [String: String], allowsKinoFlowRedirect: Bool,
-         upstreamConfiguration: @escaping @Sendable () -> URLSessionConfiguration) throws {
+         preload: EpisodePreload?, upstreamConfiguration: @escaping @Sendable () -> URLSessionConfiguration) throws {
         guard (try? ServerEndpoint(address: serverURL.absoluteString, allowInsecureHTTP: pin == nil)) != nil,
               PlaybackRelayURL.isSameOrigin(sourceURL, serverURL) else { throw PlaybackRelayError.invalidSource }
         if let pin {
@@ -236,6 +281,7 @@ private final class PlaybackRelayServer: @unchecked Sendable {
         }
         self.sourceURL = sourceURL
         self.serverURL = serverURL
+        self.preload = preload
         self.policy = CertificateTrustPolicy(pin: pin)
         self.upstreamConfiguration = upstreamConfiguration
         self.headers = headers
@@ -303,19 +349,36 @@ private final class PlaybackRelayServer: @unchecked Sendable {
         for connection in active { connection.close() }
         resources.removeAll()
         resourcePaths.removeAll()
+        preload = nil
         resourceBytes = 0
         port = nil
     }
 
     private func accept(_ connection: NWConnection) {
-        guard !stopped, connections.count < 8, let port else { connection.cancel(); return }
+        guard !stopped, connections.count < Self.maximumConnections, let port else { connection.cancel(); return }
         let client = PlaybackRelayConnection(server: self, connection: connection, host: "127.0.0.1:\(port)")
         connections[client.id] = client
         client.start()
     }
 
-    func remove(_ id: UUID) { connections.removeValue(forKey: id) }
+    func reservePreview(_ id: UUID, url: URL) -> Bool {
+        guard url == sourceURL, url.pathExtension.lowercased() != "m3u8",
+              previews.count < 2, connections.count <= Self.maximumConnections - 2 else { return false }
+        return previews.insert(id).inserted
+    }
+
+    func remove(_ id: UUID) {
+        previews.remove(id)
+        connections.removeValue(forKey: id)
+    }
     func resource(path: String) -> URL? { resources[path] }
+
+    func claimPreload(for request: PlaybackRelayRequest, url: URL) -> EpisodePreloadContinuation? {
+        guard let preload, url == sourceURL,
+              let continuation = EpisodePreloadContinuation(preload, request: request) else { return nil }
+        self.preload = nil
+        return preload.matches(url: url, serverURL: serverURL, pin: policy.pin) ? continuation : nil
+    }
 
     func map(_ url: URL) throws -> URL {
         guard !stopped, let port, PlaybackRelayURL.isSameOrigin(url, serverURL) else { throw PlaybackRelayError.invalidSource }
@@ -340,14 +403,19 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
     private var request: PlaybackRelayRequest?
     private var upstreamURL: URL?
     private var isCloudDownload = false
+    private var preload: EpisodePreloadContinuation?
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var timeout: DispatchWorkItem?
     private var closed = false
     private var failing = false
     private var responseStarted = false
+    private var upstreamComplete = false
+    private var sending = false
     private var isManifest = false
     private var manifest = Data()
+    private var pendingData = Data()
+    private var suspended = false
     private var receivedBytes: Int64 = 0
     private var expectedBytes: Int64?
 
@@ -372,9 +440,13 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
     private func resetTimeout() {
         guard let server, !closed else { return }
         timeout?.cancel()
-        let timeout = DispatchWorkItem { [weak self] in self?.close() }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.preload != nil { self.retryWithoutPreload() } else { self.close() }
+        }
         self.timeout = timeout
-        server.queue.asyncAfter(deadline: .now() + 30, execute: timeout)
+        let speculative = preload != nil || request?.isPreview == true
+        server.queue.asyncAfter(deadline: .now() + (speculative ? 3 : 30), execute: timeout)
     }
 
     private func readHeader() {
@@ -389,6 +461,17 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
                     guard let url = self.server?.resource(path: request.path) else { self.fail(status: 404); return }
                     self.request = request
                     self.header.removeAll()
+                    if request.isPreview {
+                        guard !complete, error == nil else { self.close(); return }
+                        guard self.server?.reservePreview(self.id, url: url) == true else { self.fail(status: 503); return }
+                        // A preview has no body or pipeline. FIN, an error or
+                        // additional bytes all end this one bounded read.
+                        self.connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in
+                            self?.close()
+                        }
+                    }
+                    self.preload = self.server?.claimPreload(for: request, url: url)
+                    if self.preload != nil || request.isPreview { self.resetTimeout() }
                     self.fetch(url)
                 } catch { self.fail(status: 400) }
             } else if complete || error != nil { self.close() }
@@ -407,16 +490,32 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         configuration.httpShouldSetCookies = false
         configuration.httpMaximumConnectionsPerHost = 1
         configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 24 * 60 * 60
+        configuration.timeoutIntervalForResource = request.isPreview ? 3 : 24 * 60 * 60
         let delegateQueue = OperationQueue()
         delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.underlyingQueue = server.queue
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
         self.session = session
-        let upstream = request.upstream(url: url, sourceURL: server.sourceURL, headers: server.headers, asManifest: isManifest)
+        let upstream = request.upstream(url: url, sourceURL: server.sourceURL, headers: server.headers,
+                                        asManifest: isManifest, preloadRange: preload?.range)
         let task = session.dataTask(with: upstream)
+        if request.isPreview { task.priority = URLSessionTask.lowPriority }
         self.task = task
         task.resume()
+    }
+
+    private func retryWithoutPreload() {
+        guard let url = upstreamURL, !closed, !responseStarted, preload != nil else { close(); return }
+        preload = nil
+        task?.cancel()
+        task = nil
+        session?.delegateQueue.isSuspended = false
+        session?.invalidateAndCancel()
+        session = nil
+        expectedBytes = nil
+        receivedBytes = 0
+        resetTimeout()
+        fetch(url)
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -446,6 +545,16 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
               isCloudDownload ? url == upstreamURL : PlaybackRelayURL.isSameOrigin(url, server.serverURL) else {
             completionHandler(.cancel); fail(status: 502); return
         }
+        if let preload {
+            guard url == upstreamURL, preload.accepts(response) else {
+                completionHandler(.cancel)
+                retryWithoutPreload()
+                return
+            }
+            expectedBytes = response.expectedContentLength
+            completionHandler(.allow)
+            return
+        }
         resetTimeout()
         let status = response.statusCode
         // URLSession automatic redirects stay disabled, including on the new
@@ -468,7 +577,21 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         if isCloudDownload, status != 416, !KinoFlowRedirect.acceptsMediaType(response.mimeType) {
             completionHandler(.cancel); fail(status: 502); return
         }
+        // A server may ignore a Range request and send the entire file, but
+        // never present an explicitly partial interval as a complete response.
+        if status == 200, let range = response.value(forHTTPHeaderField: "Content-Range") {
+            let length = response.expectedContentLength
+            guard length > 0, range == "bytes 0-\(length - 1)/\(length)" else {
+                completionHandler(.cancel); fail(status: 502); return
+            }
+        }
         if response.mimeType?.lowercased().contains("mpegurl") == true { isManifest = true }
+        if request.isPreview, isManifest || status == 200 ||
+            (response.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() != "identity" {
+            completionHandler(.cancel)
+            fail(status: 502)
+            return
+        }
         if isManifest {
             guard status == 200, response.expectedContentLength <= Int64(PlaybackRelayManifest.maximumBytes),
                   response.expectedContentLength >= -1 else { completionHandler(.cancel); fail(status: 502); return }
@@ -489,12 +612,14 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         if let contentType = response.value(forHTTPHeaderField: "Content-Type"), Self.safeField(contentType) { fields["Content-Type"] = contentType }
         if let acceptRanges = response.value(forHTTPHeaderField: "Accept-Ranges"), acceptRanges.lowercased() == "bytes" { fields["Accept-Ranges"] = "bytes" }
         if status == 206 || status == 416 {
-            guard let range = response.value(forHTTPHeaderField: "Content-Range"), Self.validContentRange(range, unsatisfied: status == 416) else {
+            guard let range = response.value(forHTTPHeaderField: "Content-Range"),
+                  let length = request.responseLength(range, unsatisfied: status == 416) else {
                 completionHandler(.cancel); fail(status: 502); return
             }
-            if status == 206, response.expectedContentLength >= 0, Self.contentRangeLength(range) != response.expectedContentLength {
+            if status == 206, response.expectedContentLength >= 0, length != response.expectedContentLength {
                 completionHandler(.cancel); fail(status: 502); return
             }
+            if status == 206, request.method == "GET" { expectedBytes = length }
             fields["Content-Range"] = range
         }
         if status == 416 { fields["Content-Length"] = "0" }
@@ -512,33 +637,47 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard self.task === dataTask, !closed, !failing else { return }
-        resetTimeout()
         receivedBytes += Int64(data.count)
+        if var preload {
+            var tail = data
+            guard let expectedBytes, receivedBytes <= expectedBytes, preload.validateOverlap(in: &tail) else {
+                retryWithoutPreload()
+                return
+            }
+            guard preload.complete else { self.preload = preload; return }
+            self.preload = nil
+            resetTimeout()
+            suspendInput(dataTask)
+            pendingData = tail
+            var fields = preload.fields
+            if let type = dataTask.response?.mimeType, Self.safeField(type) { fields["Content-Type"] = type }
+            responseStarted = true
+            sending = true
+            sendHeaders(status: preload.status, fields: fields, prefix: preload.bytes) { [weak self] success in
+                guard let self, success else { self?.close(); return }
+                self.sending = false
+                self.drain()
+            }
+            return
+        }
+        resetTimeout()
         if let expectedBytes, receivedBytes > expectedBytes { close(); return }
         if isManifest {
             guard manifest.count + data.count <= PlaybackRelayManifest.maximumBytes else { fail(status: 502); return }
             manifest.append(data)
         } else {
-            guard request?.method != "HEAD" else { close(); return }
-            // URLSession can batch several MiB into one callback and queue others
-            // before suspend() takes effect. Pause both the download and this
-            // session's serial callback queue until the player accepts this batch.
-            // The NWConnection and timeout run on server.queue independently.
-            session.delegateQueue.isSuspended = true
-            dataTask.suspend()
-            connection.send(content: data, completion: .contentProcessed { [weak self] error in
-                guard let self, !self.closed else { return }
-                guard error == nil else { self.close(); return }
-                self.resetTimeout()
-                dataTask.resume()
-                session.delegateQueue.isSuspended = false
-            })
+            guard request?.method != "HEAD", pendingData.isEmpty, !suspended else { close(); return }
+            suspendInput(dataTask)
+            pendingData = data
+            drain()
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard self.task === task, !closed, !failing else { return }
+        if preload != nil { retryWithoutPreload(); return }
         guard error == nil, expectedBytes == nil || expectedBytes == receivedBytes else { fail(status: 502); return }
+        upstreamComplete = true
         self.task = nil
         self.session?.finishTasksAndInvalidate()
         self.session = nil
@@ -551,19 +690,57 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
                 sendHeaders(status: 200, fields: ["Content-Type": "application/vnd.apple.mpegurl", "Content-Length": String(rewritten.count)]) { [weak self] success in
                     guard let self else { return }
                     guard success else { self.close(); return }
-                    guard self.request?.method != "HEAD" else { self.close(); return }
-                    self.connection.send(content: rewritten, completion: .contentProcessed { [weak self] _ in self?.close() })
+                    if self.request?.method != "HEAD" { self.pendingData = rewritten }
+                    self.drain()
                 }
             } catch { fail(status: 502) }
-        } else { close() }
+        } else { drain() }
     }
 
-    private func sendHeaders(status: Int, fields: [String: String], completion: @escaping (Bool) -> Void) {
-        let reason = [200: "OK", 206: "Partial Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 416: "Range Not Satisfiable", 431: "Request Header Fields Too Large", 502: "Bad Gateway"][status] ?? "Error"
+    /// URLSession can enqueue multiple data callbacks before suspend() reaches
+    /// the transport. Also pause this connection's serial delegate queue so a
+    /// burst cannot overflow the relay while the loopback packet is in flight.
+    /// NWConnection completions run directly on the server's dispatch queue.
+    private func suspendInput(_ dataTask: URLSessionDataTask) {
+        guard !suspended else { return }
+        suspended = true
+        session?.delegateQueue.isSuspended = true
+        dataTask.suspend()
+    }
+
+    private func drain() {
+        guard !closed, !sending else { return }
+        if pendingData.isEmpty {
+            if upstreamComplete { close() }
+            else if suspended {
+                suspended = false
+                session?.delegateQueue.isSuspended = false
+                task?.resume()
+            }
+            return
+        }
+        sending = true
+        // CFNetwork can deliver a single callback larger than 1 MiB. Keep only
+        // that batch and send bounded slices without copying or queuing others.
+        let data = pendingData.prefix(1_024 * 1_024)
+        pendingData = pendingData.count == data.count ? Data() : pendingData.dropFirst(data.count)
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let self, !self.closed else { return }
+            self.sending = false
+            guard error == nil else { self.close(); return }
+            self.resetTimeout()
+            self.drain()
+        })
+    }
+
+    private func sendHeaders(status: Int, fields: [String: String], prefix: Data? = nil, completion: @escaping (Bool) -> Void) {
+        let reason = [200: "OK", 206: "Partial Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 416: "Range Not Satisfiable", 431: "Request Header Fields Too Large", 502: "Bad Gateway", 503: "Service Unavailable"][status] ?? "Error"
         var text = "HTTP/1.1 \(status) \(reason)\r\nConnection: close\r\nCache-Control: no-store\r\n"
         for (name, value) in fields.sorted(by: { $0.key < $1.key }) { text += "\(name): \(value)\r\n" }
         text += "\r\n"
-        connection.send(content: Data(text.utf8), completion: .contentProcessed { error in completion(error == nil) })
+        var packet = Data(text.utf8)
+        if let prefix { packet.append(prefix) }
+        connection.send(content: packet, completion: .contentProcessed { error in completion(error == nil) })
     }
 
     private func fail(status: Int) {
@@ -582,9 +759,11 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         timeout = nil
         task?.cancel()
         task = nil
-        session?.invalidateAndCancel()
         session?.delegateQueue.isSuspended = false
+        session?.invalidateAndCancel()
         session = nil
+        pendingData = Data()
+        preload = nil
         manifest.removeAll()
         header.removeAll()
         connection.stateUpdateHandler = nil
@@ -596,21 +775,4 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         field.utf8.allSatisfy { (32...126).contains($0) } && field.utf8.count <= 512
     }
 
-    static func validContentRange(_ value: String, unsatisfied: Bool) -> Bool {
-        guard value.hasPrefix("bytes ") else { return false }
-        let parts = value.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return false }
-        if unsatisfied { return parts[0] == "*" && Int64(parts[1]).map { $0 >= 0 } == true }
-        let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
-        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]), start >= 0, end >= start,
-              contentRangeLength(value) != nil else { return false }
-        return parts[1] == "*" || Int64(parts[1]).map { $0 > end } == true
-    }
-
-    private static func contentRangeLength(_ value: String) -> Int64? {
-        let range = value.dropFirst(6).split(separator: "/").first?.split(separator: "-") ?? []
-        guard range.count == 2, let start = Int64(range[0]), let end = Int64(range[1]), start >= 0, end >= start else { return nil }
-        let (count, overflow) = (end - start).addingReportingOverflow(1)
-        return overflow ? nil : count
-    }
 }

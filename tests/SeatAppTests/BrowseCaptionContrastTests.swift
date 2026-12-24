@@ -14,19 +14,20 @@ final class BrowseCaptionContrastTests: XCTestCase {
             }
             let thumbnail = try XCTUnwrap(HomeAtmosphereArtwork.thumbnail(from: source))
             let background = try XCTUnwrap(HomeAtmosphereArtwork.blurredBackground(from: thumbnail))
+            for appearance in [DetailArtworkAppearance.neutral, DetailArtworkAppearance.make(from: source)] {
             for (label, size) in [("共 127 项", CGFloat(12)), ("2024 · 118 分钟", CGFloat(10))] {
                 func render(showText: Bool) throws -> [Double] {
                     let content = HomeAtmosphereBackground(blurredBackground: background)
                         .frame(width: 210, height: 80)
+                        .overlay { BrowseReadingSurface(appearance: appearance) }
                         .overlay(alignment: .topLeading) {
                             Text(label)
                                 .font(.system(size: size))
                                 .opacity(showText ? 1 : 0)
-                                .posterCaptionBacking(true)
-                                .foregroundStyle(SeatStyle.secondary)
+                                .foregroundStyle(appearance.hasArtwork ? appearance.secondaryText : Color.white.opacity(0.95))
                                 .padding(4)
                         }
-                        .environment(\.colorScheme, .dark)
+                        .environment(\.colorScheme, appearance.isLight ? .light : .dark)
                     let renderer = ImageRenderer(content: content)
                     renderer.scale = 2
                     return try luminances(of: XCTUnwrap(renderer.cgImage))
@@ -45,6 +46,7 @@ final class BrowseCaptionContrastTests: XCTestCase {
                     // strongest quarter of the text pixels to clear 4.5:1.
                     XCTAssertGreaterThanOrEqual(glyphContrasts[glyphContrasts.count * 3 / 4], 4.5, label)
                 }
+            }
             }
         }
     }

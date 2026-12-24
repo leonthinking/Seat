@@ -6,10 +6,12 @@ import SeatCore
 private final class MemoryApplicationStorage: ApplicationPersisting {
     var value: SavedApplication
     var failSaving = false
+    private(set) var saveCount = 0
     init(_ value: SavedApplication = SavedApplication()) { self.value = value }
     func load() throws -> SavedApplication { value }
     func save(_ data: SavedApplication) throws {
         if failSaving { throw ApplicationPersistenceError.saveFailed }
+        saveCount += 1
         value = data
     }
 }
@@ -322,6 +324,88 @@ final class ApplicationModelTests: XCTestCase {
         XCTAssertEqual(launches.last, 0); XCTAssertNil(model.recoveryPrompt)
     }
 
+    func testRecentErrorsReachAboutFromRealReadAndPlaybackFailuresOnly() async throws {
+        let log = SeatErrorLog(directory: nil)
+        let server = connection()
+        let vault = TestCredentialVault()
+        vault.tokens[server.id] = "private-fixture-token"
+        let storage = MemoryApplicationStorage(configured(server))
+        let transport = session()
+        defer { transport.invalidateAndCancel(); ModelURLProtocol.handler = nil }
+        ModelURLProtocol.handler = { request in
+            .init(status: request.url?.path.hasSuffix("/PlaybackInfo") == true ? 403 : 503,
+                  body: ["Message": "private error message"])
+        }
+        let model = ApplicationModel(storage: storage, credentials: vault.access, clientFactory: {
+            MediaServerClient(connection: $0, token: $1, deviceID: $2, session: transport)
+        }, errorLog: log)
+        model.refresh()
+        try await waitUntil("Failed discovery should still report its original failure") {
+            !model.loading && model.errorMessage != nil
+        }
+        let client = MediaServerClient(connection: server, token: "private-key", deviceID: "private-device", session: transport)
+        let controller = NativePlaybackController(item: try decodedItem("privateMovie"),
+            connection: server, client: client, diagnostics: model.diagnostics) { _, _ in
+                XCTFail("Playback failed before progress could be written")
+                return false
+            }
+        await controller.load(mode: .compatible, mediaSourceID: nil, startTicks: 0)
+        XCTAssertNotNil(controller.errorMessage)
+        XCTAssertFalse(controller.isActive)
+        model.diagnostics.record(.seek, error: CancellationError())
+        storage.failSaving = true
+        await model.shutdown()
+
+        // Shutdown flushes a final failure without an arbitrary grace period.
+        let viewer = ErrorLogViewer(diagnostics: model.diagnostics)
+        await viewer.refresh()
+        guard case .loaded(let rows) = viewer.state else { return XCTFail("Missing diagnostic records") }
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertTrue(rows.first?.issue.contains("本机存储") == true)
+        XCTAssertTrue(rows.allSatisfy { $0.context.contains("Seat ") && !$0.issue.contains("Seat ") })
+        XCTAssertTrue(rows.contains { $0.issue.contains("开始播放") && $0.issue.contains("AVPlayer") && $0.issue.contains("HTTP 403") })
+        XCTAssertTrue(rows.contains { $0.issue.contains("刷新片库") && $0.issue.contains("HTTP 503") })
+        let text = try XCTUnwrap(viewer.report)
+        for value in ["private", "server.test", "https://", "PlaybackInfo", "Test", "跳转播放位置"] {
+            XCTAssertFalse(text.contains(value), "Unexpected log contents: \(value)")
+        }
+        await viewer.clear()
+        XCTAssertEqual(viewer.state, .loaded([]))
+    }
+
+    func testHomeAndFavoritesCoalesceLocationWritesAndFlushOnQuit() async throws {
+        let server = connection()
+        let storage = MemoryApplicationStorage(configured(server))
+        let transport = session()
+        defer { transport.invalidateAndCancel(); ModelURLProtocol.handler = nil }
+        ModelURLProtocol.handler = { request in
+            if request.url?.path.hasSuffix("/Views") == true {
+                return .init(body: ["Items": [["Id": "library", "Name": "Films"]]])
+            }
+            return .init(body: ["Items": [], "TotalRecordCount": 0])
+        }
+        let vault = TestCredentialVault()
+        vault.tokens[server.id] = "offline"
+        let model = makeModel(storage: storage, vault: vault, session: transport)
+        model.libraries = [.init(id: "library", name: "Films")]
+        model.selectedLibraryID = "library"
+        let saves = storage.saveCount
+        for page in ["favorites", "home", "favorites"] {
+            model.navigate(to: page)
+            XCTAssertEqual(model.page, page)
+            XCTAssertEqual(model.saved.browsingLocations.first?.page, page)
+            XCTAssertEqual(storage.saveCount, saves, "A tab press must not sync the profile to disk")
+        }
+        try await waitUntil("Only the settled tab is written") { storage.value.browsingLocations.first?.page == "favorites" }
+        XCTAssertEqual(storage.saveCount, saves + 1)
+        model.navigate(to: "home")
+        await model.shutdown()
+        XCTAssertEqual(storage.value.browsingLocations.first?.page, "home")
+        let closed = storage.saveCount
+        try await Task.sleep(for: .milliseconds(380))
+        XCTAssertEqual(storage.saveCount, closed)
+    }
+
     func testSelectingAlreadyVisibleHomeCancelsPendingStartupRestoration() async throws {
         let server = connection(), vault = TestCredentialVault(); vault.tokens[server.id] = "test-token"
         let storage = MemoryApplicationStorage(configured(server))
@@ -375,7 +459,12 @@ final class ApplicationModelTests: XCTestCase {
         XCTAssertEqual(model.continuing.map(\.id), ["a", "shared"])
         XCTAssertEqual(fetched.offsets, [1, 2, 1], "The revoked library must not receive another Resume request")
         model.navigate(to: "recent")
-        try await waitUntil("The aggregate has discovered that no libraries remain") { model.serverBrowseComplete }
+        // The last complete, narrower result is readable before revalidation.
+        try await waitUntil("The aggregate has discovered that no libraries remain") {
+            model.serverBrowseComplete && !model.serverBrowseLoading
+        }
+        XCTAssertEqual(views.offsets.count, 4)
+        XCTAssertTrue(model.serverBrowseLibraryIDs.isEmpty)
         XCTAssertTrue(model.continuing.isEmpty)
         model.navigate(to: "home")
         model.refresh()
@@ -1687,5 +1776,96 @@ final class ApplicationModelTests: XCTestCase {
         await fulfillment(of: [readAfterStop], timeout: 2)
         try await waitUntil("Replay launches") { launchedTicks != nil }
         XCTAssertEqual(launchedTicks, 0)
+    }
+
+    func testHomeResumeKeepsSelectedCutAndLatestProgressThroughPlaybackInfo() async throws {
+        try await checkHomeResumeWithTwoCuts(selectedCutAvailable: true)
+    }
+
+    func testHomeResumeRejectsAnotherPlayableCutWhenSelectionDisappearsAtPlaybackInfo() async throws {
+        try await checkHomeResumeWithTwoCuts(selectedCutAvailable: false)
+    }
+
+    private func checkHomeResumeWithTwoCuts(selectedCutAvailable: Bool) async throws {
+        let server = connection(), vault = TestCredentialVault(), transport = session()
+        vault.tokens[server.id] = "fixture"
+        let storage = MemoryApplicationStorage(configured(server))
+        storage.value.applicationPreferences.resumeRewindSeconds = 5
+        let summary = item(ticks: 100_000_000)
+        let cuts: [[String: Any]] = [("cut-a", "mov"), ("cut-b", "mp4")].map { id, container in
+            ["Id": id, "Name": "影院版", "Container": container, "SupportsDirectPlay": true,
+             "MediaStreams": [["Type": "Video", "Codec": "h264"]]]
+        }
+        let metadata = RequestLog(), negotiations = RequestLog()
+        ModelURLProtocol.handler = { request in
+            let url = request.url!
+            if url.path.hasSuffix("/Views") { return .init(body: ["Items": [["Id": "library", "Name": "Movies"]]]) }
+            if url.path.hasSuffix("/Resume") || url.path.hasSuffix("/Items") {
+                return .init(body: ["Items": [summary], "TotalRecordCount": 1])
+            }
+            if url.path.hasSuffix("/Items/movie") {
+                let preflight = metadata.append(1) == 1
+                var movie = summary
+                movie["UserData"] = ["PlaybackPositionTicks": preflight ? 300_000_000 : 600_000_000]
+                movie["MediaSources"] = preflight ? cuts : Array(cuts.reversed())
+                return .init(body: movie)
+            }
+            if url.path.hasSuffix("/Items/movie/PlaybackInfo") {
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(query.filter { $0.name == "MediaSourceId" }.compactMap(\.value), ["cut-b"])
+                XCTAssertEqual(query.first { $0.name == "StartTimeTicks" }?.value, "0", "Only the player performs the seek")
+                negotiations.append(1)
+                return .init(body: ["PlaySessionId": "session", "MediaSources": selectedCutAvailable ? cuts : [cuts[0]]])
+            }
+            return .init(status: 404, body: [:])
+        }
+        defer { transport.invalidateAndCancel(); ModelURLProtocol.handler = nil }
+        var launches: [(MediaItem, ServerConnection, PlaybackMode, String?, Int64)] = []
+        let model = makeModel(storage: storage, vault: vault, session: transport, launch: { item, server, mode, source, ticks in
+            launches.append((item, server, mode, source, ticks))
+        })
+        model.refresh()
+        try await waitUntil("Home loads its continue card") { model.homeContentReady }
+        let card = try XCTUnwrap(model.displayedContinuing.first)
+        XCTAssertTrue(card.mediaSources.isEmpty)
+        model.resumeWatching(card)
+        try await waitUntil("Fresh metadata requires a version choice") { model.resumeLoadingID == nil && !model.detailLoading }
+        let detail = try XCTUnwrap(model.detail)
+        XCTAssertTrue(launches.isEmpty)
+        XCTAssertEqual(detail.userData.playbackPositionTicks, 300_000_000)
+        XCTAssertEqual(detail.mediaSources.map(\.id), ["cut-a", "cut-b"])
+        var selection = PlaybackVersionSelection()
+        selection.update(sources: detail.mediaSources)
+        XCTAssertTrue(selection.requiresChoice)
+        selection.select(try XCTUnwrap(detail.mediaSources.last).id)
+        model.requestPlayback(detail, mediaSourceID: selection.id)
+        try await waitUntil("Re-read progress after confirming the cut") { !model.launchingPlayback }
+        XCTAssertEqual(launches.count, 1)
+        let (movie, account, mode, source, ticks) = try XCTUnwrap(launches.first)
+        XCTAssertEqual(movie.mediaSources.map(\.id), ["cut-b", "cut-a"])
+        XCTAssertEqual(source, "cut-b")
+        XCTAssertEqual(ticks, 550_000_000, "Rewind five seconds once from the latest 60s")
+
+        // Continue from the launch seam through the real client without opening a decoder or player window.
+        let api = try model.client(for: account)
+        let capability = NativePlaybackController.capability(for: mode)
+        do {
+            let plan = try await api.playbackPlan(item: movie, mediaSourceID: source, mode: mode, startTicks: ticks, capability: capability)
+            XCTAssertTrue(selectedCutAvailable, "A different playable edition cannot replace an explicit choice")
+            XCTAssertEqual(plan.mediaSourceID, "cut-b")
+            XCTAssertEqual(plan.resumeTicks, 550_000_000)
+            let stream = URLComponents(url: plan.url, resolvingAgainstBaseURL: false)
+            XCTAssertEqual(stream?.queryItems?.first { $0.name == "MediaSourceId" }?.value, "cut-b")
+        } catch let error as MediaServerError {
+            XCTAssertFalse(selectedCutAvailable, "Unexpected negotiation error: \(error)")
+            XCTAssertEqual(error, capability == .localDecoder ? .unsupportedLocalMedia : .unsupportedMedia)
+        }
+        XCTAssertEqual(negotiations.offsets.count, 1)
+        model.goBackFromDetail()
+        XCTAssertNil(model.detail)
+        XCTAssertEqual(model.page, "home")
+        XCTAssertEqual(model.displayedContinuing.first?.id, card.id)
+        await model.shutdown()
     }
 }

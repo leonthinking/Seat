@@ -87,7 +87,7 @@ public struct MediaUserData: Decodable, Equatable, Sendable {
     public var isFavorite: Bool
     // PMS reports completed views and the current rewatch as independent values.
     // A stale offset on an already watched MediaBrowser item must still be ignored.
-    var permitsRewatchProgress = false
+    package var permitsRewatchProgress = false
     public var resumePositionTicks: Int64 {
         played && !permitsRewatchProgress ? 0 : max(0, playbackPositionTicks)
     }
@@ -183,9 +183,10 @@ public struct MediaSource: Decodable, Identifiable, Equatable, Sendable {
     public var transcodingURL: String?
     public var mediaStreams: [MediaStream]?
     public var size: Int64?
+    public var entityTag: String?
     init(id: String) { self.id = id }
     enum CodingKeys: String, CodingKey {
-        case size = "Size"
+        case size = "Size", entityTag = "ETag"
         case id = "Id", name = "Name", container = "Container", path = "Path", protocolName = "Protocol", runTimeTicks = "RunTimeTicks", requiresOpening = "RequiresOpening", supportsDirectPlay = "SupportsDirectPlay", supportsDirectStream = "SupportsDirectStream", supportsTranscoding = "SupportsTranscoding", directStreamURL = "DirectStreamUrl", transcodingURL = "TranscodingUrl", mediaStreams = "MediaStreams"
     }
     public init(from decoder: Decoder) throws {
@@ -204,10 +205,12 @@ public struct MediaSource: Decodable, Identifiable, Equatable, Sendable {
         transcodingURL = try values.decodeIfPresent(String.self, forKey: .transcodingURL)
         mediaStreams = try values.decodeIfPresent([MediaStream].self, forKey: .mediaStreams)
         size = try? values.decode(Int64.self, forKey: .size)
+        entityTag = try? values.decode(String.self, forKey: .entityTag)
     }
 }
 
 public struct MediaCredit: Decodable, Equatable, Sendable {
+    public let personID: String?
     public let name: String?
     public let role: String?
     public let type: String?
@@ -215,7 +218,7 @@ public struct MediaCredit: Decodable, Equatable, Sendable {
     public let portraitSource: MediaArtworkSource?
 
     init(name: String, role: String?, type: String?) {
-        self.name = name; self.role = role; self.type = type; portraitSource = nil
+        personID = nil; self.name = name; self.role = role; self.type = type; portraitSource = nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -226,8 +229,9 @@ public struct MediaCredit: Decodable, Equatable, Sendable {
         name = try? fields?.decode(String.self, forKey: .name)
         role = try? fields?.decode(String.self, forKey: .role)
         type = try? fields?.decode(String.self, forKey: .type)
-        if let id = try? fields?.decode(String.self, forKey: .id),
-           let tag = try? fields?.decode(String.self, forKey: .portraitTag) {
+        let id = try? fields?.decode(String.self, forKey: .id)
+        personID = id.flatMap { MediaServerClient.validPlaybackIdentifier($0) ? $0 : nil }
+        if let id = personID, let tag = try? fields?.decode(String.self, forKey: .portraitTag) {
             let portrait = MediaArtworkSource(itemID: id, type: .primary, tag: tag)
             portraitSource = portrait.isValid ? portrait : nil
         } else {
@@ -254,6 +258,12 @@ public struct MediaItem: Decodable, Identifiable, Equatable, Sendable {
     public var runTimeTicks: Int64?
     public var userData: MediaUserData
     public var mediaSources: [MediaSource]
+    /// A compact local summary may know the user needs a version without
+    /// retaining any source identifiers or URLs. Only a live response can supply them.
+    public var requiresVersionReadback = false
+    public var requiresExplicitPlaybackVersion: Bool {
+        requiresVersionReadback || mediaSources.count > 1 || mediaSources.first.map(MediaServerClient.isPlaybackCandidate) == false
+    }
     public var imageTags: [String: String]
     public var backdropImageTags: [String]
     public var primaryImageAspectRatio: Double?
@@ -278,15 +288,18 @@ public struct MediaItem: Decodable, Identifiable, Equatable, Sendable {
 
     /// Reject a stale episode key that now identifies a different show, season
     /// or episode. Some detail responses legitimately omit one of these fields.
-    func matchesPlaybackTarget(_ original: MediaItem) -> Bool {
+    package func matchesPlaybackTarget(_ original: MediaItem) -> Bool {
         guard id == original.id, type == original.type else { return false }
         guard type == "Episode" else { return true }
         func consistent<T: Equatable>(_ lhs: T?, _ rhs: T?) -> Bool {
             lhs == nil || rhs == nil || lhs == rhs
         }
-        return consistent(seriesID, original.seriesID) && consistent(seasonID, original.seasonID)
-            && consistent(parentID, original.parentID) && consistent(indexNumber, original.indexNumber)
+        // A season may be identified by either field, including on different
+        // endpoints. No pair of known IDs can disagree across the two reads.
+        let seasonIDs = [seasonID, parentID, original.seasonID, original.parentID].compactMap { $0 }
+        return Set(seasonIDs).count <= 1 && consistent(seriesID, original.seriesID)
             && consistent(parentIndexNumber, original.parentIndexNumber)
+            && consistent(indexNumber, original.indexNumber) && consistent(indexNumberEnd, original.indexNumberEnd)
     }
 
     public var isPlayable: Bool { ["Movie", "Episode", "Video"].contains(type) }
@@ -419,6 +432,7 @@ public struct DownloadedSubtitle: Sendable {
 public struct PlaybackPlan: Sendable {
     public var itemID: String
     public var mediaSourceID: String
+    var sourceEntityTag: String?
     public var playSessionID: String
     public var url: URL
     public var method: PlaybackMethod

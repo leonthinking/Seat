@@ -71,7 +71,9 @@ final class SeatNavigation: ObservableObject {
 
     /// Explicit navigation away should discard pending focus immediately,
     /// including a rapid away-and-back before the next SwiftUI update.
-    func invalidate() { searchRequest = nil }
+    func invalidate() {
+        if searchRequest != nil { searchRequest = nil }
+    }
 }
 
 /// A main-window scene supplies these actions. Settings, login and playback

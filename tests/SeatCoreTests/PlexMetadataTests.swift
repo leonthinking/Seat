@@ -75,6 +75,16 @@ final class PlexMetadataTests: XCTestCase {
         XCTAssertEqual(movie.landscapeArtworkSources.map(\.tag), ["/library/metadata/12/art/2"])
     }
 
+    func testPlexCreditsWithoutPersonIdentifiersKeepNamesAndRolesSeparate() throws {
+        let movie = try item(["type": "movie", "ratingKey": "21", "title": "电影",
+                              "Role": [["tag": "林海", "role": "医生"], ["tag": "林海", "role": "教师"]],
+                              "Director": [["tag": "林海"]]])
+        XCTAssertEqual(movie.people.map(\.name), ["林海", "林海", "林海"])
+        XCTAssertEqual(movie.people.map(\.role), ["医生", "教师", nil])
+        XCTAssertEqual(movie.people.map(\.type), ["Actor", "Actor", "Director"])
+        XCTAssertTrue(movie.people.allSatisfy { $0.personID == nil && $0.portraitSource == nil })
+    }
+
     func testEpisodeHierarchyAndSeriesOwnedArtDriveSeasonSelection() throws {
         let season = try item(["ratingKey": 125, "type": "season", "title": "第一季", "index": 1,
                                "parentTitle": "剧集", "parentRatingKey": 100])

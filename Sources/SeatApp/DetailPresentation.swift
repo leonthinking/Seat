@@ -17,18 +17,31 @@ struct DetailSourceFrameKey: PreferenceKey {
     }
 }
 
-private struct DetailSourceGeometry: View {
-    let id: String
-    var body: some View {
-        GeometryReader { geometry in
-            Color.clear.preference(key: DetailSourceFrameKey.self,
-                                   value: [id: geometry.frame(in: .global)])
-        }.allowsHitTesting(false).accessibilityHidden(true)
+private struct DetailSourceBounds: PreferenceKey {
+    static var defaultValue: [String: Anchor<CGRect>] { [:] }
+
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
 }
 
 extension View {
-    func detailSource(id: String) -> some View { background(DetailSourceGeometry(id: id)) }
+    func detailSource(id: String) -> some View {
+        anchorPreference(key: DetailSourceBounds.self, value: .bounds) { [id: $0] }
+    }
+
+    // Resolve all controls in one window coordinate system, including
+    // scrolling, the moving search page and the split view's leading inset.
+    func resolveDetailSourceFrames() -> some View {
+        backgroundPreferenceValue(DetailSourceBounds.self) { anchors in
+            GeometryReader { window in
+                let origin = window.frame(in: .global).origin
+                Color.clear.preference(key: DetailSourceFrameKey.self,
+                    value: anchors.mapValues { window[$0].offsetBy(dx: origin.x, dy: origin.y) })
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
 }
 
 /// Child controls retain their normal model actions when no root coordinator
@@ -60,7 +73,7 @@ extension EnvironmentValues {
 private struct HeroDissolve: ViewModifier {
     let opacity: Double
     func body(content: Content) -> some View {
-        content.compositingGroup().opacity(opacity)
+        content.environment(\.heroAtHome, opacity == 0).compositingGroup().opacity(opacity)
     }
 }
 
@@ -143,10 +156,20 @@ final class DetailPresentation: ObservableObject {
         var fromHero: Bool { sourceID == DetailSourceKey(kind: "hero-detail", itemID: itemID).id }
     }
 
-    @Published private(set) var generation = UUID()
-    @Published private(set) var isTransitioning = false
-    @Published private(set) var motion = DetailTransitionMotion.idle
+    private struct Phase {
+        var motion = DetailTransitionMotion.idle
+        var moving = false
+    }
+
+    // A new animation publishes its motion and activity together. Retiring
+    // a stale completion on an idle tab needs no second window update.
+    private(set) var generation = UUID()
+    @Published private var phase = Phase()
+    var isTransitioning: Bool { phase.moving }
+    var motion: DetailTransitionMotion { phase.motion }
     @Published private(set) var returnFocusRequest: DetailReturnFocusRequest?
+    private var crossesBrowseBoundary = false
+    var keepsBrowseSourceVisible: Bool { isTransitioning && crossesBrowseBoundary }
     private var visits: [Visit] = []
     var openedFromHero: Bool { visits.last?.fromHero == true }
     private var scope: HomeArtworkScope?
@@ -156,16 +179,24 @@ final class DetailPresentation: ObservableObject {
     private var reduceMotion = false
     private var hasEnvironment = false
 
+    // The window chooses the SwiftUI transaction after the real source and
+    // target have been resolved. Publish the phase inside that transaction.
+    typealias Present = (_ generation: UUID, _ motion: DetailTransitionMotion, _ publish: () -> Void) -> Void
+
     /// Returns a generation token for a presentation-only completion callback.
     /// Reopening the same detail is metadata refresh, not a new visual entrance.
     @discardableResult
     func prepareOpen(itemID: String, from currentDetailID: String?, sourceID: String?,
                      scope: HomeArtworkScope?, context: String, sourceFrame: CGRect?,
-                     bounds: CGRect, reduceMotion: Bool, restoreFocus: Bool = true) -> UUID {
+                     bounds: CGRect, reduceMotion: Bool, restoreFocus: Bool = true,
+                     present: Present = { _, _, publish in publish() }) -> UUID {
         setEnvironment(scope: scope, context: context, bounds: bounds, reduceMotion: reduceMotion)
-        guard !itemID.isEmpty else { return generation }
-        if currentDetailID == itemID, detailID == itemID { return generation }
-        returnFocusRequest = nil
+        guard !itemID.isEmpty, currentDetailID != itemID || detailID != itemID else {
+            // Let metadata refresh without adding a second completion to
+            // an entrance that is still carrying this generation.
+            present(generation, .idle, {})
+            return generation
+        }
         if currentDetailID == nil {
             visits = []
         } else if visits.last?.itemID != currentDetailID {
@@ -173,8 +204,9 @@ final class DetailPresentation: ObservableObject {
         }
         visits.append(Visit(itemID: itemID, sourceID: normalized(sourceID), sourceBounds: bounds, restoresFocus: restoreFocus))
         detailID = itemID
+        crossesBrowseBoundary = currentDetailID == nil
         return start(sourceFrame: scope == nil ? nil : sourceFrame, bounds: bounds, reduceMotion: reduceMotion,
-                     stationary: openedFromHero)
+                     stationary: openedFromHero, present: present)
     }
 
     /// `targetDetailID` is the result already resolved by ApplicationModel.
@@ -183,8 +215,20 @@ final class DetailPresentation: ObservableObject {
     @discardableResult
     func prepareBack(from currentDetailID: String, to targetDetailID: String?, scope: HomeArtworkScope?,
                      context: String, sourceFrames: [String: CGRect], bounds: CGRect,
-                     reduceMotion: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> UUID {
+                     reduceMotion: Bool, returningToRecommendation: Bool = false,
+                     now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                     present: Present = { _, _, publish in publish() }) -> UUID {
         setEnvironment(scope: scope, context: context, bounds: bounds, reduceMotion: reduceMotion)
+        // The all-episodes grid is a visit within the same detail. Retire
+        // overlapping animations without popping the original entrance.
+        if targetDetailID == currentDetailID {
+            if detailID != currentDetailID { visits = [] }
+            detailID = currentDetailID
+            cancelMotion()
+            cancelReturnFocus()
+            present(generation, motion, {})
+            return generation
+        }
         var origin: Visit?
         if visits.last?.itemID == currentDetailID {
             if let targetDetailID, let target = visits.dropLast().lastIndex(where: { $0.itemID == targetDetailID }) {
@@ -197,19 +241,28 @@ final class DetailPresentation: ObservableObject {
                 visits = []
             }
         } else { visits = [] }
+        // A history visit may have no source, even after a trip through a
+        // nested episode. Only the currently visible slide can own a dissolve.
+        let heroID = DetailSourceKey(kind: "hero-detail", itemID: currentDetailID).id
+        let stationary = returningToRecommendation && targetDetailID == nil && scope != nil
+            && detailID == currentDetailID && (origin?.sourceID == nil || origin?.sourceID == heroID)
+            && sourceFrames[heroID].map { DetailTransitionMotion.isVisible($0, in: bounds) } == true
+        if origin?.fromHero == true && !stationary { origin = nil }
         detailID = targetDetailID
         let sourceID = origin?.sourceID
         // Hidden browse grids keep their old layout during sidebar motion. A
         // different viewport invalidates the animation anchor, not the ID used
         // for keyboard focus after the grid resumes live layout.
         let hasCurrentLayout = scope != nil && origin?.sourceBounds == bounds
-        let token = start(sourceFrame: hasCurrentLayout ? sourceID.flatMap { sourceFrames[$0] } : nil,
-                          bounds: bounds, reduceMotion: reduceMotion, stationary: origin?.fromHero == true)
+        crossesBrowseBoundary = targetDetailID == nil
+        let focus: DetailReturnFocusRequest?
         if let sourceID, origin?.restoresFocus == true, let scope {
-            returnFocusRequest = DetailReturnFocusRequest(id: UUID(), sourceID: sourceID, scope: scope,
+            focus = DetailReturnFocusRequest(id: UUID(), sourceID: sourceID, scope: scope,
                 context: context, detailID: targetDetailID, expiresAt: now + 1)
-        } else { returnFocusRequest = nil }
-        return token
+        } else { focus = nil }
+        return start(sourceFrame: hasCurrentLayout ? sourceID.flatMap { sourceFrames[$0] } : nil,
+                     bounds: bounds, reduceMotion: reduceMotion, stationary: stationary,
+                     focus: focus, present: present)
     }
 
     /// Call when identity, route/filter scope, external navigation, geometry or
@@ -239,8 +292,12 @@ final class DetailPresentation: ObservableObject {
     @discardableResult
     func finish(generation token: UUID) -> Bool {
         guard token == generation else { return false }
-        // Keep the mounted view's transition until its next navigation event.
-        if isTransitioning { isTransitioning = false }
+        // A mounted detail still needs its transition. After returning to
+        // browsing, retire it in this same update so the next tab change
+        // doesn't invalidate the entire window just to reset the motion.
+        if isTransitioning {
+            phase = detailID == nil ? Phase() : Phase(motion: motion, moving: false)
+        }
         return true
     }
 
@@ -279,17 +336,22 @@ final class DetailPresentation: ObservableObject {
         self.reduceMotion = reduceMotion; hasEnvironment = true
     }
 
-    private func start(sourceFrame: CGRect?, bounds: CGRect, reduceMotion: Bool, stationary: Bool) -> UUID {
-        generation = UUID()
-        motion = DetailTransitionMotion(sourceFrame: sourceFrame, bounds: bounds, reduceMotion: reduceMotion,
-                                        stationary: stationary)
-        isTransitioning = motion.duration > 0
-        return generation
+    private func start(sourceFrame: CGRect?, bounds: CGRect, reduceMotion: Bool, stationary: Bool,
+                       focus: DetailReturnFocusRequest? = nil, present: Present) -> UUID {
+        let token = UUID()
+        let next = DetailTransitionMotion(sourceFrame: sourceFrame, bounds: bounds, reduceMotion: reduceMotion,
+                                          stationary: stationary)
+        present(token, next) {
+            if focus == nil { cancelReturnFocus() }
+            generation = token
+            phase = Phase(motion: next, moving: next.duration > 0)
+            if let focus { returnFocusRequest = focus }
+        }
+        return token
     }
 
     private func cancelMotion() {
         generation = UUID()
-        if isTransitioning { isTransitioning = false }
-        if motion != .idle { motion = .idle }
+        if isTransitioning || motion != .idle { phase = Phase() }
     }
 }

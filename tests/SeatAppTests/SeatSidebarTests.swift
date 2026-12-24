@@ -166,7 +166,7 @@ final class SeatSidebarTests: XCTestCase {
     func testCollapsedNavigationSharesEveryDestinationAndKeepsSetupReachable() async throws {
         XCTAssertEqual(SeatNavigationEntry.common.map(\.destination.title), ["首页", "继续观看", "我的收藏", "最近添加"])
         XCTAssertEqual(SeatNavigationEntry.types.map(\.destination.title), ["全部电影", "全部剧集", "其他视频"])
-        for (width, servers, libraries) in [(CGFloat(930), 0, 0), (930, 1, 0), (760, 2, 3), (680, 2, 3)] {
+        for (width, servers, libraries) in [(CGFloat(930), 0, 0), (930, 1, 0), (760, 2, 3), (688, 2, 3), (680, 2, 3), (660, 2, 3)] {
             let model = fixture(connectionCount: servers, libraryCount: libraries, longNames: true)
             let userCollapsed = width == 930
             model.saved.applicationPreferences.sidebarCollapsed = userCollapsed
@@ -178,13 +178,18 @@ final class SeatSidebarTests: XCTestCase {
             let refresh = try XCTUnwrap(frames["toolbar-refresh"])
             XCTAssertEqual(try XCTUnwrap(frames["sidebar-pane"]).width, 0, accuracy: 0.5)
             XCTAssertLessThanOrEqual(go.maxX, refresh.minX)
-            XCTAssertEqual(frames["toolbar-source"] != nil, servers > 0 && width >= 720)
+            XCTAssertEqual(frames["toolbar-source"] != nil, servers > 0 && width >= 900)
             XCTAssertEqual(frames["toolbar-library"] != nil, servers > 0)
             XCTAssertEqual(model.applicationPreferences.sidebarCollapsed, userCollapsed)
             if let picker = frames["toolbar-library"] {
-                XCTAssertGreaterThanOrEqual(picker.minX, go.maxX)
-                XCTAssertLessThanOrEqual(picker.maxX, refresh.minX)
-                XCTAssertGreaterThan(picker.width, 70)
+                let toggle = try XCTUnwrap(frames["sidebar-toggle"])
+                XCTAssertEqual(picker.minX, toggle.maxX + 10, accuracy: 0.5)
+                XCTAssertLessThanOrEqual(picker.maxX + 8, frames["toolbar-source"]?.minX ?? go.minX)
+                XCTAssertGreaterThanOrEqual(picker.width, 36)
+                let tabs = try XCTUnwrap(frames["toolbar-tabs"])
+                XCTAssertLessThan(go.maxX, tabs.minX)
+                XCTAssertEqual(tabs.midX, width / 2, accuracy: 0.5)
+                XCTAssertLessThan(tabs.maxX, refresh.minX)
             }
         }
     }
@@ -511,10 +516,17 @@ final class SeatSidebarTests: XCTestCase {
                                     serverID: "fixture-\(index)", userID: "fixture-user", username: "fixture", libraryIDs: (0..<libraryCount).map { "library-\($0)" })
         }
         saved.selectedID = saved.connections.first?.id
+        // These tests exercise a signed-in sidebar with existing libraries.
+        // Keep the transport offline without signaling a loss of credentials.
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SidebarOfflineProtocol.self]
+        let session = URLSession(configuration: configuration)
+        addTeardownBlock { session.invalidateAndCancel() }
         let model = ApplicationModel(storage: SidebarFixtureStorage(saved),
-                                credentials: CredentialAccess(read: { _ in throw CredentialStoreError.notFound },
+                                credentials: CredentialAccess(read: { _ in "sidebar-fixture" },
                                                               save: { _, _ in XCTFail("Layout tests must not save credentials") },
                                                               remove: { _ in XCTFail("Layout tests must not remove credentials") }),
+                                clientFactory: { MediaServerClient(connection: $0, token: $1, deviceID: $2, session: session) },
                                 subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
                                     .appendingPathComponent("seat-sidebar-unused-\(UUID().uuidString)")))
         model.libraries = (0..<libraryCount).map { index in
@@ -700,6 +712,13 @@ private struct SidebarHost {
         window.contentViewController = nil
         window.close()
     }
+}
+
+private final class SidebarOfflineProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)) }
+    override func stopLoading() {}
 }
 
 private final class SidebarFixtureStorage: ApplicationPersisting {

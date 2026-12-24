@@ -15,10 +15,17 @@ struct HomeArtworkScope: Hashable {
     let posterRevision: UUID
 
     @MainActor init?(model: ApplicationModel, requiresLibrary: Bool = true) {
-        guard let connection = model.connection, !requiresLibrary || !model.selectedLibraryID.isEmpty else { return nil }
+        let libraryID = requiresLibrary ? model.homeDisplayLibraryID : model.selectedLibraryID
+        guard let connection = model.connection, !requiresLibrary || !libraryID.isEmpty else { return nil }
         self.init(connectionID: connection.id, serverID: connection.serverID, userID: connection.userID,
-                  baseURL: connection.baseURL.absoluteString, libraryID: model.selectedLibraryID,
+                  baseURL: connection.baseURL.absoluteString, libraryID: libraryID,
                   posterRevision: model.posterRevision)
+    }
+
+    // A detail can be opened from a provisional banner before Views returns.
+    // Keep its pixels in the banner's scope without granting library search.
+    @MainActor static func presentation(model: ApplicationModel) -> Self? {
+        Self(model: model) ?? Self(model: model, requiresLibrary: false)
     }
 
     init(connectionID: UUID, serverID: String, userID: String, baseURL: String,
@@ -48,8 +55,8 @@ struct HomeArtworkSnapshot: Equatable {
     let requestKey: String
     let image: NSImage
     let blurredBackground: NSImage
-    let homeAppearance: DetailArtworkAppearance
-    let headingColor: SeatChromeRGB
+    private(set) var homeAppearance: DetailArtworkAppearance
+    private(set) var headingColor: SeatChromeRGB
     let sidebarField: HomeSidebarField?
     var selectionID: UUID?
     // The mounted slide owns the full image. A remembered palette must
@@ -69,11 +76,18 @@ struct HomeArtworkSnapshot: Equatable {
         // displayed. Identify the picture by the bounded thumbnail we sampled.
         let imageID = ImageID(scope: scope, itemID: itemID, size: backdrop.size, pixels: SHA256.hash(data: pixels as Data))
         let appearance = DetailArtworkAppearance.heroField(from: blurredBackground)
-        let sidebar = HomeSidebarField.make(from: appearance)
+        let sidebar = HomeSidebarField.make(from: appearance, heroRequestKey: requestKey)
         return Self(imageID: imageID, accessRevision: accessRevision, requestKey: requestKey,
                     image: backdrop, blurredBackground: blurredBackground,
                     homeAppearance: appearance, headingColor: sidebar?.samples?.headingColor ?? HomeShelfArtwork.neutralColor,
                     sidebarField: sidebar)
+    }
+
+    @MainActor func reading(ink: PosterCache.LogoInk?) -> Self {
+        var result = self
+        result.homeAppearance = homeAppearance.reading(ink: ink)
+        result.headingColor = result.homeAppearance.heroHeading ?? headingColor
+        return result
     }
 
     func matches(scope current: HomeArtworkScope?) -> Bool { scope == current }
@@ -83,7 +97,8 @@ struct HomeArtworkSnapshot: Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.scope == rhs.scope && lhs.accessRevision == rhs.accessRevision && lhs.itemID == rhs.itemID &&
-            lhs.requestKey == rhs.requestKey && lhs.image === rhs.image && lhs.selectionID == rhs.selectionID
+            lhs.requestKey == rhs.requestKey && lhs.image === rhs.image && lhs.selectionID == rhs.selectionID &&
+            lhs.homeAppearance.colorField === rhs.homeAppearance.colorField
     }
 }
 
@@ -94,14 +109,44 @@ struct FilmHeroField: View {
     let field: NSImage
     let size: CGSize
     let canvasHeight: CGFloat
+    var palette: FilmHeroPalette?
+    var supportingField: NSImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
+    private func picture(_ field: NSImage) -> some View {
         let width = max(size.width, canvasHeight * field.size.width / field.size.height)
         let height = max(canvasHeight, size.width * field.size.height / field.size.width)
-        Image(nsImage: field).resizable().interpolation(.high)
+        return Image(nsImage: field).resizable().interpolation(.high)
             .frame(width: width, height: max(size.height, height + Self.reach))
             .frame(width: size.width, height: size.height, alignment: .top)
             .clipped()
+            .contentTransition(.opacity)
+    }
+
+    var body: some View {
+        ZStack {
+            picture(field)
+            // Only the leading side needs the stronger contrast of the
+            // wordmark. Ease back to the picture's colour across the rest
+            // of the page, without a horizontal edge under the synopsis.
+            if let supportingField {
+                let inset: CGFloat = size.width < 760 ? 24 : 40
+                let edge = min(1, (inset + FilmHeroTitle.logoWidth(for: size.width)) / max(1, size.width))
+                picture(supportingField)
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .clear, location: edge),
+                            .init(color: .white, location: edge + (1 - edge) * 0.85)
+                        ], startPoint: .leading, endPoint: .trailing)
+                    }
+            }
+        }
+        // A late logo can change the tone of this picture. The carousel
+        // and detail upgrade already own transitions between pictures.
+        .animation(reduceMotion || palette == nil ? nil : .timingCurve(SeatMotion.posterCurve, duration: 0.22),
+                   value: ObjectIdentifier(field))
+        .id(palette.map(ObjectIdentifier.init))
+        .transition(.identity)
     }
 }
 
@@ -118,7 +163,8 @@ struct HomeArtworkWash: View {
         (appearance.hasArtwork ? canvas : SeatStyle.background).overlay(alignment: .top) {
             if let field = appearance.colorField {
                 let extent = heroSize.height + FilmHeroField.reach
-                FilmHeroField(field: field, size: CGSize(width: heroSize.width, height: extent), canvasHeight: canvasHeight)
+                FilmHeroField(field: field, size: CGSize(width: heroSize.width, height: extent),
+                              canvasHeight: canvasHeight, palette: appearance.heroPalette, supportingField: appearance.supportingField)
                     .mask {
                         LinearGradient(stops: [
                             .init(color: .white, location: (heroSize.height + 96) / extent),
@@ -141,12 +187,16 @@ struct HomeShelfArtwork {
     var sidebarVisible = false
     var sidebarSelection: UUID?
     var movesSidebar = false
+    var sidebarTravel: SeatMotion.Travel = .automatic
+    var returning = false
     var contentBounds: Anchor<CGRect>?
 
     /// Opposite themes need a discrete ink change. Compare black and white
     /// against the local blend, since a half-blue, half-white field still
     /// calls for dark ink, whereas half-black, half-beige can need white.
-    var dominant: HomeArtworkSnapshot? {
+    var dominant: HomeArtworkSnapshot? { dominant(at: progress) }
+
+    func dominant(at progress: Double) -> HomeArtworkSnapshot? {
         if progress <= 0 { return outgoing }
         if progress >= 1 { return incoming }
         let targetIsLight = incoming?.homeAppearance.isLight == true
@@ -184,17 +234,53 @@ struct HomeSidebarField: Equatable {
     let image: NSImage
     let tone: DetailArtworkTone
     let samples: ArtworkColorSamples?
+    private let heroRequestKey: String?
 
-    static func make(from appearance: DetailArtworkAppearance) -> Self? {
+    // The shelves and browse pages reuse the original field and its ink.
+    // Prepare only the sidebar's tiny copy once, before it starts moving.
+    // Light art already meets the dark-ink contrast floor.
+    private let frosted: NSImage?
+    var sidebarImage: NSImage { frosted ?? image }
+    var sidebarTone: DetailArtworkTone { frosted == nil ? tone : .light }
+
+    init(image: NSImage, tone: DetailArtworkTone, samples: ArtworkColorSamples?, heroRequestKey: String? = nil) {
+        self.image = image
+        self.tone = tone
+        self.samples = samples
+        self.heroRequestKey = heroRequestKey
+        frosted = tone == .dark
+            ? ArtworkColorSamples(image: image, maximumDimension: 64)?.image(mapping: Self.frost)
+            : nil
+    }
+
+    private static func frost(_ color: SeatChromeRGB) -> SeatChromeRGB {
+        // Keep 40% of the original colour through a cool, pale glass tint.
+        SeatChromeRGB(red: 0.58 + 0.40 * color.red,
+                      green: 0.59 + 0.40 * color.green,
+                      blue: 0.60 + 0.40 * color.blue)
+    }
+
+    static func make(from appearance: DetailArtworkAppearance, heroRequestKey: String? = nil) -> Self? {
         guard let image = appearance.colorField else { return nil }
-        return Self(image: image, tone: appearance.tone, samples: ArtworkColorSamples(image: image, maximumDimension: 12))
+        return Self(image: image, tone: appearance.tone,
+                    samples: ArtworkColorSamples(image: image, maximumDimension: 12), heroRequestKey: heroRequestKey)
+    }
+
+    /// Only departure matching can use the request identity. A preview and
+    /// its sharper replacement still require distinct rendering updates.
+    func represents(_ other: HomeSidebarField?) -> Bool {
+        guard let other else { return false }
+        if image === other.image { return true }
+        guard let heroRequestKey, !heroRequestKey.isEmpty else { return false }
+        return heroRequestKey == other.heroRequestKey
     }
 
     func sample(in viewport: HomeSidebarViewport) -> SeatChromeRGB {
         let size = viewport.scaledSize(for: image.size)
         guard let samples, size.width > 0, size.height > 0 else { return HomeShelfArtwork.neutralColor }
-        return samples.leadingColor(widthFraction: viewport.width / size.width,
-                                    heightFraction: viewport.windowSize.height / size.height)
+        let color = samples.leadingColor(widthFraction: viewport.width / size.width,
+                                        heightFraction: viewport.windowSize.height / size.height)
+        return frosted == nil ? color : Self.frost(color)
     }
 }
 
@@ -206,16 +292,27 @@ struct HomeSidebarRequest: Equatable {
     let incoming: HomeSidebarField?
     let moving: Bool
     var selectionID: UUID?
+    var detailBackground: NSImage?
+    var travel: SeatMotion.Travel = .automatic
+    var departing: HomeSidebarField?
 }
 
-/// Finish the visible pair before handing off to the latest request. Artwork
+/// Redirect only within the visible pair of fields. Artwork
 /// arriving late gets its own full dissolve, even if the slide already ended.
 struct HomeSidebarDissolve {
     private(set) var origin: HomeSidebarField?
     private(set) var destination: HomeSidebarField?
     private(set) var detailColor: SeatChromeRGB?
+    private(set) var detailBackground: NSImage?
     private var requested: HomeSidebarField?
     private var pendingSelection: UUID?
+    private var requestedTravel: SeatMotion.Travel = .automatic
+    private var animation = SeatMotion.Drive()
+    var travel: SeatMotion.Travel { animation.travel }
+    var progress: Double { animation.progress }
+    var needsLayout: Bool { animation.needsLayout }
+    private var arriving: HomeSidebarField? { animation.returning ? origin : destination }
+    private var departing: HomeSidebarField? { animation.returning ? destination : origin }
     private(set) var generation = 0
 
     init(retained: HomeSidebarField?) {
@@ -240,29 +337,58 @@ struct HomeSidebarDissolve {
             (request.incoming != nil && request.incoming?.image === request.retained?.image) {
             pendingSelection = nil
         }
+        requestedTravel = request.moving ? request.travel : .automatic
         if request.moving {
-            if origin == nil, detailColor == nil, let detailBackground {
-                detailColor = ArtworkColorSamples(image: detailBackground, maximumDimension: 12)?.navigationColor
-            }
             // The carousel can go directly from A → B to B → C without
             // committing B. Keep B while C loads during the second slide.
-            requested = request.incoming ?? destination
+            // A missing original poster may be showing a neutral or retained
+            // detail background. The cancelled poster can still identify the
+            // visible pair, even though the new destination has no image.
+            if isTransitioning, request.travel == .redirect || (animation.returning && progress == 0),
+               (request.incoming != nil && request.incoming?.image === departing?.image) ||
+               request.departing?.represents(arriving) == true {
+                animation.reverse()
+                generation &+= 1
+            }
+            requested = request.incoming ?? arriving
         } else {
             // Only a settled, missing poster falls back to the last palette.
             requested = pendingSelection != nil ? request.incoming ?? request.retained : request.retained
+        }
+        // Non-hero details use the window gradient under the navigation tint.
+        // Freeze its small field while the window changes underneath the fade.
+        if !isTransitioning, origin == nil, requested != nil, let detailBackground {
+            self.detailBackground = detailBackground
+            detailColor = ArtworkColorSamples(image: detailBackground, maximumDimension: 12)?.navigationColor
         }
         if !isTransitioning { advance() }
     }
 
     mutating func finish(_ generation: Int) {
         guard generation == self.generation else { return }
-        origin = destination
-        if origin != nil { detailColor = nil }
+        if animation.returning { destination = origin } else { origin = destination }
+        animation = .init()
+        if origin != nil { detailColor = nil; detailBackground = nil }
         advance()
+    }
+
+    func canDrive(_ token: Int) -> Bool {
+        token == generation && isTransitioning && animation.canStart(token)
+    }
+
+    mutating func drive(_ token: Int) {
+        guard token == generation, isTransitioning else { return }
+        animation.start(token)
+    }
+
+    mutating func completeDrive(_ token: Int) {
+        guard animation.completed(token) else { return }
+        finish(generation)
     }
 
     private mutating func advance() {
         guard requested?.image !== destination?.image else { return }
+        animation = .init(requestedTravel == .redirect ? .manual : requestedTravel)
         destination = requested
         generation &+= 1
     }
@@ -271,43 +397,36 @@ struct HomeSidebarDissolve {
 struct HomeSidebarWash: View {
     let request: HomeSidebarRequest
     let viewport: HomeSidebarViewport
-    let detailBackground: NSImage?
     let inkChanged: (DetailArtworkTone?) -> Void
     @State private var dissolve: HomeSidebarDissolve
-    @State private var progress = 0.0
 
-    init(request: HomeSidebarRequest, viewport: HomeSidebarViewport, detailBackground: NSImage?,
+    init(request: HomeSidebarRequest, viewport: HomeSidebarViewport,
          inkChanged: @escaping (DetailArtworkTone?) -> Void) {
         self.request = request
         self.viewport = viewport
-        self.detailBackground = detailBackground
         self.inkChanged = inkChanged
         _dissolve = State(initialValue: HomeSidebarDissolve(retained: request.retained))
     }
 
     var body: some View {
-        HomeSidebarBlend(dissolve: dissolve, viewport: viewport, progress: progress, inkChanged: inkChanged)
+        HomeSidebarBlend(dissolve: dissolve, viewport: viewport, progress: dissolve.progress, inkChanged: inkChanged)
             .onChange(of: request, initial: true) { old, request in
                 withTransaction(Transaction(animation: nil)) {
                     if old.retained != nil && request.retained == nil {
                         dissolve.resetToDetail()
-                        progress = 0
                     }
-                    dissolve.request(request, detailBackground: detailBackground)
+                    dissolve.request(request, detailBackground: request.detailBackground ?? old.detailBackground)
                 }
             }
-            .task(id: dissolve.generation) {
-                guard dissolve.isTransitioning else { return }
-                let generation = dissolve.generation
-                await Task.yield()
-                guard !Task.isCancelled, generation == dissolve.generation else { return }
-                withAnimation(SeatMotion.posterDissolve, completionCriteria: .removed) {
-                    progress = 1
+            .task(id: dissolve.generation) { [generation = dissolve.generation] in
+                guard dissolve.canDrive(generation) else { return }
+                if dissolve.needsLayout { await Task.yield() }
+                guard !Task.isCancelled, dissolve.canDrive(generation) else { return }
+                withAnimation(dissolve.travel.animation, completionCriteria: .removed) {
+                    dissolve.drive(generation)
                 } completion: {
-                    guard generation == dissolve.generation else { return }
                     withTransaction(Transaction(animation: nil)) {
-                        dissolve.finish(generation)
-                        progress = 0
+                        dissolve.completeDrive(generation)
                     }
                 }
             }
@@ -315,9 +434,24 @@ struct HomeSidebarWash: View {
     }
 }
 
-/// Only this narrow backing surface animates. Sample the leading crop once
-/// per pair or viewport change and update the navigation ink at the crossover.
-struct HomeSidebarBlend: View, Animatable {
+/// SwiftUI interpolates the image opacities directly. Keep only the discrete
+/// text-colour decision on the frame clock, outside the picture hierarchy.
+private struct HomeInkObserver<Ink: Equatable>: View, Animatable {
+    var animatableData: Double
+    let ink: (Double) -> Ink
+    let inkChanged: (Ink) -> Void
+
+    var body: some View {
+        Color.clear
+            .onChange(of: ink(animatableData), initial: true) { _, value in
+                withTransaction(Transaction(animation: nil)) { inkChanged(value) }
+            }
+    }
+}
+
+/// Poster-to-poster transitions animate only this narrow surface. A
+/// crossover is needed solely when entering or leaving a neutral background.
+struct HomeSidebarBlend: View {
     let dissolve: HomeSidebarDissolve
     let viewport: HomeSidebarViewport
     var progress: Double
@@ -330,7 +464,7 @@ struct HomeSidebarBlend: View, Animatable {
         self.viewport = viewport
         self.progress = progress
         self.inkChanged = inkChanged
-        if dissolve.origin?.tone != dissolve.destination?.tone {
+        if dissolve.origin?.sidebarTone != dissolve.destination?.sidebarTone {
             inkSamples = (dissolve.origin?.sample(in: viewport) ?? dissolve.detailColor ?? HomeShelfArtwork.neutralColor,
                           dissolve.destination?.sample(in: viewport) ?? HomeShelfArtwork.neutralColor)
         } else {
@@ -338,21 +472,18 @@ struct HomeSidebarBlend: View, Animatable {
         }
     }
 
-    var tone: DetailArtworkTone? {
-        guard dissolve.isTransitioning else { return dissolve.origin?.tone }
-        guard let inkSamples, progress > 0 else { return dissolve.origin?.tone ?? .dark }
-        if progress >= 1 { return dissolve.destination?.tone ?? .dark }
-        return inkSamples.start.prefersDarkInk(blendingTo: inkSamples.end, progress: progress) ? .light : .dark
-    }
+    var tone: DetailArtworkTone? { tone(at: progress) }
 
-    var animatableData: Double {
-        get { progress }
-        set { progress = newValue }
+    private func tone(at progress: Double) -> DetailArtworkTone? {
+        guard dissolve.isTransitioning else { return dissolve.origin?.sidebarTone }
+        guard let inkSamples, progress > 0 else { return dissolve.origin?.sidebarTone ?? .dark }
+        if progress >= 1 { return dissolve.destination?.sidebarTone ?? .dark }
+        return inkSamples.start.prefersDarkInk(blendingTo: inkSamples.end, progress: progress) ? .light : .dark
     }
 
     private func slice(of field: HomeSidebarField) -> some View {
         let size = viewport.scaledSize(for: field.image.size)
-        return Image(nsImage: field.image).resizable().interpolation(.high)
+        return Image(nsImage: field.sidebarImage).resizable().interpolation(.high)
             .frame(width: size.width, height: size.height)
             .frame(width: viewport.width, height: viewport.windowSize.height, alignment: .leading)
             .clipped()
@@ -363,6 +494,12 @@ struct HomeSidebarBlend: View, Animatable {
             // A retained detail uses the ordinary navigation surface over
             // the window field. Keep that tint under the first arriving poster.
             if dissolve.isTransitioning && (dissolve.origin == nil || dissolve.destination == nil) {
+                if let background = dissolve.detailBackground {
+                    HomeAtmosphereBackground(blurredBackground: background)
+                        .frame(width: viewport.windowSize.width, height: viewport.windowSize.height)
+                        .frame(width: viewport.width, alignment: .leading)
+                        .clipped()
+                }
                 Color.clear.seatSurface(role: .navigation, cornerRadius: 0)
             }
             if let origin = dissolve.origin {
@@ -373,8 +510,11 @@ struct HomeSidebarBlend: View, Animatable {
             }
         }
         .frame(width: viewport.width, height: viewport.windowSize.height)
-        .onChange(of: tone, initial: true) { _, tone in
-            withTransaction(Transaction(animation: nil)) { inkChanged(tone) }
+        .background {
+            // Ordinary poster pairs share the same sidebar ink, so the
+            // observer has no animated value to update during those fades.
+            HomeInkObserver(animatableData: inkSamples == nil ? 0 : progress,
+                            ink: tone(at:), inkChanged: inkChanged)
         }
         .allowsHitTesting(false).accessibilityHidden(true)
     }
@@ -391,22 +531,21 @@ struct HomeShelfArtworkKey: PreferenceKey {
         value.sidebarVisible = value.sidebarVisible || next.sidebarVisible
         value.sidebarSelection = next.sidebarSelection ?? value.sidebarSelection
         value.movesSidebar = value.movesSidebar || next.movesSidebar
+        if next.movesSidebar {
+            value.sidebarTravel = next.sidebarTravel
+            value.returning = next.returning
+        }
         value.contentBounds = next.contentBounds ?? value.contentBounds
     }
 }
 
-/// Only this background interpolates per frame. Shelf controls stay mounted
-/// and switch ink once, when the incoming picture becomes dominant.
-struct HomeShelfWash: View, Animatable {
+/// Shelf controls stay mounted and receive the incoming artwork at the
+/// crossover, including the midpoint handoff between like-coloured posters.
+struct HomeShelfWash: View {
     let heroSize: CGSize
     let canvasHeight: CGFloat
-    var artwork: HomeShelfArtwork
+    let artwork: HomeShelfArtwork
     let inkChanged: (HomeArtworkSnapshot?) -> Void
-
-    var animatableData: Double {
-        get { artwork.progress }
-        set { artwork.progress = newValue }
-    }
 
     var body: some View {
         HomeArtworkWash(appearance: artwork.outgoing?.homeAppearance ?? .neutral, heroSize: heroSize, canvasHeight: canvasHeight)
@@ -416,8 +555,10 @@ struct HomeShelfWash: View, Animatable {
                     .compositingGroup()
                     .opacity(artwork.progress)
             }
-            .onChange(of: artwork.dominant, initial: true) { _, image in
-                withTransaction(Transaction(animation: nil)) { inkChanged(image) }
+            .background {
+                HomeInkObserver(animatableData: artwork.progress, ink: artwork.dominant(at:),
+                                inkChanged: inkChanged)
+                    .allowsHitTesting(false).accessibilityHidden(true)
             }
     }
 }
@@ -492,12 +633,23 @@ struct ArtworkColorSamples: Equatable {
     let pixels: [SeatChromeRGB]
     let hasVisiblePixels: Bool
 
-    /// The toolbar text sits toward the leading edge of the top row.
-    var toolbarSample: SeatChromeRGB { pixels[width / 8] }
-
     // Approximate the leading heading on the field stretched through the
     // first row. Sample once per loaded image, never during interpolation.
     var headingColor: SeatChromeRGB { pixels[(height * 2 / 3) * width + width / 10] }
+
+    /// The sharp picture and the readable field can have opposite tones.
+    /// Keep a small map of the top edge, computed once per decoded picture.
+    func titleBand(darkInk: Bool) -> ToolbarTitleBand? {
+        let rows = max(1, (height + 9) / 10)
+        let columns = (0..<width).map { x in
+            (0..<rows).contains { y in
+                let background = pixels[y * width + x].relativeLuminance + 0.05
+                return (darkInk ? background / 0.05 : 1.05 / background) < 4.5
+            }
+        }
+        guard columns.contains(true) else { return nil }
+        return ToolbarTitleBand(aspect: CGFloat(width) / CGFloat(height), columns: columns)
+    }
 
     // The window gradients and navigation tint leave roughly 14% of the
     // detail colour at the upper rows (white renders at ~52/255 over 16/255).

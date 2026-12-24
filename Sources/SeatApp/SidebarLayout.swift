@@ -51,14 +51,17 @@ enum SidebarPreferenceUpdate {
 struct SeatSidebarSplit<Detail: View>: View {
     @ObservedObject var model: ApplicationModel
     let availableWidth: CGFloat
-    let appearance: SeatSidebarAppearancePolicy
+    let reduceMotion: Bool
+    let appearance: () -> SeatSidebarAppearancePolicy
     let onError: (String) -> Void
     @ViewBuilder let detail: () -> Detail
 
     var body: some View {
         HSplitView {
             GeometryReader { pane in
-                SeatSidebar(model: model, appearanceOverride: appearance, width: pane.size.width)
+                // Observe the moving sidebar ink in this pane alone. Its
+                // crossover must not invalidate the detail column.
+                SeatSidebar(model: model, appearanceOverride: appearance(), width: pane.size.width)
             }
             .ignoresSafeArea(.container, edges: .top)
             .frame(minWidth: 0, maxWidth: SidebarLayout.maxWidth)
@@ -69,7 +72,7 @@ struct SeatSidebarSplit<Detail: View>: View {
                 .transformAnchorPreference(key: HomeShelfArtworkKey.self, value: .bounds) { $0.contentBounds = $1 }
                 .background {
                     SidebarDivider(model: model, available: availableWidth,
-                        reduceMotion: !appearance.allowsAnimation, saveWidth: { width, previousWidth in
+                        reduceMotion: reduceMotion, saveWidth: { width, previousWidth in
                             guard model.applicationPreferences.sidebarWidth == previousWidth,
                                   !model.applicationPreferences.sidebarCollapsed else { return false }
                             return SidebarPreferenceUpdate.width(width, model: model, onError: onError)

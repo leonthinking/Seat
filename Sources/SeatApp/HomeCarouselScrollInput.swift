@@ -89,6 +89,7 @@ struct HomeCarouselScrollGesture {
 struct HomeCarouselScrollInput: NSViewRepresentable {
     let isEnabled: Bool
     let scope: String
+    let coveredHeight: CGFloat
     let onNavigate: (Int) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -100,6 +101,7 @@ struct HomeCarouselScrollInput: NSViewRepresentable {
         return view
     }
     func updateNSView(_ view: Probe, context: Context) {
+        view.coveredHeight = coveredHeight
         context.coordinator.configure(isEnabled: isEnabled, scope: scope, onNavigate: onNavigate)
         context.coordinator.attach(view)
     }
@@ -110,6 +112,15 @@ struct HomeCarouselScrollInput: NSViewRepresentable {
 
     final class Probe: NSView {
         var changed: (() -> Void)?
+        var coveredHeight: CGFloat = 0
+
+        // The local wheel monitor bypasses SwiftUI hit testing. Exclude the
+        // same strip as the detail button before clipping to the scroll view.
+        var scrollRegion: CGRect {
+            let exposed = bounds.divided(atDistance: coveredHeight, from: isFlipped ? .minYEdge : .maxYEdge).remainder
+            return exposed.intersection(visibleRect)
+        }
+
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); changed?() }
         override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); changed?() }
@@ -171,8 +182,7 @@ struct HomeCarouselScrollInput: NSViewRepresentable {
             guard isEnabled, let probe, let window,
                   probe.window === window, eventWindow === window, window.isKeyWindow,
                   !probe.isHiddenOrHasHiddenAncestor, window.attachedSheet == nil, modalWindow() == nil,
-                  !probe.visibleRect.intersection(probe.bounds).isEmpty,
-                  probe.visibleRect.intersection(probe.bounds).contains(probe.convert(locationInWindow, from: nil)) else {
+                  probe.scrollRegion.contains(probe.convert(locationInWindow, from: nil)) else {
                 gesture.reset(); return false
             }
             let result = gesture.receive(sample)

@@ -87,13 +87,52 @@ final class PlaybackRateTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(engine.snapshot.seconds, 1.3, "Speed must change during active playback")
         let beforeLiveChange = engine.snapshot.seconds
+        // The output queue can change audio-pts before the speed command
+        // returns, then pull the video clock forward several frames later.
+        var furthestClock = beforeLiveChange
+        engine.onChange = { [weak engine] in
+            guard let state = engine?.snapshot else { return }
+            furthestClock = max(furthestClock, state.seconds, state.audioPTS ?? 0)
+        }
         try await engine.setPlaybackRate(0.5)
+        engine.onChange = nil
         let liveElapsed = resumedClockStarted.duration(to: .now).components
         let liveWall = Double(liveElapsed.seconds) + Double(liveElapsed.attoseconds) / 1e18
         XCTAssertFalse(engine.snapshot.paused, "Changing speed during playback must not pause")
         XCTAssertGreaterThanOrEqual(engine.snapshot.seconds - beforeLiveChange, -0.1)
         XCTAssertLessThanOrEqual(engine.snapshot.seconds - resumedBaseline, 2 * liveWall + 0.15)
+        XCTAssertLessThanOrEqual(furthestClock - resumedBaseline, 2 * liveWall + 0.15)
         XCTAssertEqual(engine.snapshot.playbackRate, 0.5)
+        let slowBaseline = engine.snapshot.seconds
+        let slowStart = ContinuousClock.now
+        try await Task.sleep(for: .milliseconds(600))
+        let slowElapsed = slowStart.duration(to: .now).components
+        let slowWall = Double(slowElapsed.seconds) + Double(slowElapsed.attoseconds) / 1e18
+        XCTAssertEqual(engine.snapshot.seconds - slowBaseline, slowWall * 0.5, accuracy: 0.15)
+        XCTAssertEqual(try XCTUnwrap(engine.snapshot.audioPTS), engine.snapshot.seconds, accuracy: 0.15)
+        engine.pause()
+
+        // A user seek supersedes any internal reset of the old output queue.
+        let speedingUp = Task { try await engine.setPlaybackRate(2) }
+        await Task.yield()
+        try await engine.seek(to: 27.15)
+        try await speedingUp.value
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertEqual(engine.snapshot.seconds, 27.15, accuracy: 0.15)
+        engine.play()
+        try await Task.sleep(for: .milliseconds(150))
+        let nearEnd = engine.snapshot.seconds
+        var stoppedEarly = false
+        engine.onChange = { [weak engine] in
+            guard let state = engine?.snapshot else { return }
+            stoppedEarly = stoppedEarly || state.paused || state.ended
+        }
+        try await engine.setPlaybackRate(0.5)
+        try await Task.sleep(for: .milliseconds(400))
+        engine.onChange = nil
+        XCTAssertFalse(stoppedEarly, "Slowing down near EOF must not report completion")
+        XCTAssertGreaterThan(engine.snapshot.seconds, nearEnd)
+        XCTAssertLessThan(engine.snapshot.seconds, 29)
         engine.pause()
         let replacing = Task { try await engine.setPlaybackRate(1.5) }
         await Task.yield()
@@ -108,6 +147,7 @@ final class PlaybackRateTests: XCTestCase {
         engine.shutdown()
         let replacement = try LocalPlaybackEngine()
         defer { replacement.shutdown() }
+        replacement.setVolume(0)
         try await replacement.load(url: movie, startSeconds: 1)
         XCTAssertEqual(replacement.snapshot.playbackRate, 1)
     }

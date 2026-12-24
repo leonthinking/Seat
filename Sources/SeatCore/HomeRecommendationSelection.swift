@@ -12,19 +12,38 @@ public enum HomeRecommendationSelection {
                                                         using generator: inout R) -> [MediaItem] {
         let count = min(10, max(0, limit))
         guard count > 0 else { return [] }
-        var seen: Set<String> = []
-        let eligible = items.filter {
-            ["Movie", "Series", "Video"].contains($0.type)
-                && !$0.landscapeArtworkSources.isEmpty
-                && seen.insert($0.id).inserted
+        func eligible(_ item: MediaItem) -> Bool {
+            (item.type == "Movie" || item.type == "Series" || item.type == "Video")
+                && !item.landscapeArtworkSources.isEmpty
         }
-        let byID = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, $0) })
+        // On a warm return the visible lineup is normally still complete.
+        // Validate those IDs against the new rows before preparing a pool.
+        if retainingIDs.count >= count {
+            var missing: Set<String> = []
+            var wanted: [String] = []
+            for id in retainingIDs where missing.insert(id).inserted {
+                wanted.append(id)
+                if wanted.count == count { break }
+            }
+            if wanted.count == count {
+                var matches: [String: MediaItem] = [:]
+                for item in items where missing.contains(item.id) && eligible(item) {
+                    matches[item.id] = item
+                    missing.remove(item.id)
+                    if missing.isEmpty { return wanted.compactMap { matches[$0] } }
+                }
+            }
+        }
+        var seen: Set<String> = []
+        let pool = items.filter { eligible($0) && seen.insert($0.id).inserted }
+        let byID = Dictionary(uniqueKeysWithValues: pool.map { ($0.id, $0) })
         var retainedIDs: Set<String> = []
         let retained = Array(retainingIDs.compactMap { id -> MediaItem? in
             guard retainedIDs.insert(id).inserted else { return nil }
             return byID[id]
         }.prefix(count))
-        let remaining = eligible.filter { !retainedIDs.contains($0.id) }
+        guard retained.count < count else { return retained }
+        let remaining = pool.filter { !retainedIDs.contains($0.id) }
         return retained + Array(remaining.shuffled(using: &generator).prefix(count - retained.count))
     }
 }

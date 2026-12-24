@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 import SeatCore
@@ -39,6 +40,48 @@ final class SeatNavigationTests: XCTestCase {
         await Task.yield()
         XCTAssertEqual(fixture.credentials.readCount, 0, "Searching an already loaded library must not refresh or authenticate")
         await model.shutdown()
+    }
+
+    func testLibraryGridRevisionTracksEqualCountReplacementsAndSortingAcrossSearch() throws {
+        let model = fixture().model
+        model.items = try [item("one", name: "A"), item("two", name: "B")]
+        model.navigate(to: "library")
+        let original = model.libraryGridRevision
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        model.editSearchDraft("A")
+        XCTAssertTrue(model.submitSearchDraft())
+        model.cancelSearch()
+        XCTAssertEqual(model.libraryGridRevision, original)
+        model.items[0] = try item("replacement", name: "A")
+        let replaced = model.libraryGridRevision
+        XCTAssertNotEqual(replaced, original)
+        XCTAssertEqual(model.libraryGridItems.map(\.id), ["replacement", "two"])
+        model.sortOrder = .nameDescending
+        XCTAssertNotEqual(model.libraryGridRevision, replaced)
+        XCTAssertEqual(model.libraryGridItems.map(\.id), ["two", "replacement"])
+    }
+
+    func testIdleDetailDismissalDoesNotPublishEmptyNavigationState() throws {
+        let model = fixture().model
+        var changes = 0
+        let token = model.objectWillChange.sink { changes += 1 }
+        defer { token.cancel() }
+        model.dismissDetail()
+        XCTAssertEqual(changes, 0)
+        model.detail = try item("active")
+        model.detailLoading = true
+        model.dismissDetail()
+        XCTAssertNil(model.detail)
+        XCTAssertFalse(model.detailLoading)
+        let settled = changes
+        model.dismissDetail()
+        XCTAssertEqual(changes, settled)
+        var idleResumeChanges = 0
+        let resume = model.$resumeLoadingID.dropFirst().sink { _ in idleResumeChanges += 1 }
+        defer { resume.cancel() }
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        model.cancelSearch()
+        XCTAssertEqual(idleResumeChanges, 0)
     }
 
     func testCancelSearchRestoresOriginAndKeepsLibraryFiltersSeparate() {
@@ -211,6 +254,74 @@ final class SeatNavigationTests: XCTestCase {
         XCTAssertTrue(model.searchTerm.isEmpty)
     }
 
+    func testCancelRestoresTheOriginOnceAndKeepsIntermediateScopesForForward() throws {
+        let model = fixture().model
+        let navigation = SeatNavigation()
+        model.navigate(to: "library", level: .shelf)
+        XCTAssertTrue(model.displaysBackButton)
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        XCTAssertEqual(model.page, "searchList")
+        model.navigate(to: "searchLibrary")
+        model.editSearchDraft("未提交")
+        model.navigate(to: "searchList")
+        var restored: [String] = []
+        let token = model.$page.dropFirst().sink { restored.append($0) }
+        model.cancelSearch()
+        token.cancel()
+        XCTAssertEqual(restored, ["library"])
+        XCTAssertEqual(model.browseLevel, .shelf)
+        XCTAssertTrue(model.displaysBackButton)
+        model.navigateForward()
+        XCTAssertEqual(model.page, "searchList")
+        XCTAssertFalse(model.displaysBackButton)
+        model.navigateForward()
+        XCTAssertEqual(model.page, "searchLibrary")
+        XCTAssertEqual(model.searchDraft, "未提交")
+        model.navigateForward()
+        XCTAssertEqual(model.page, "searchList")
+        model.cancelSearch()
+        model.navigateBack()
+        XCTAssertEqual(model.page, "home")
+        XCTAssertFalse(model.displaysBackButton)
+        model.navigate(to: "library")
+        XCTAssertTrue(model.canNavigateBack)
+        XCTAssertFalse(model.displaysBackButton)
+    }
+
+    func testSearchHistoryOnlyRecordsIntentAndClearsWithBrowseAccess() throws {
+        let model = fixture().model
+        let navigation = SeatNavigation()
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        model.editSearchDraft("未提交")
+        XCTAssertTrue(model.recentSearches.isEmpty)
+        for term in ["  Blue ", "次日", "BLUE", " ", String(repeating: "x", count: 129)] {
+            model.editSearchDraft(term)
+            _ = model.submitSearchDraft()
+        }
+        XCTAssertEqual(model.recentSearches, ["BLUE", "次日"])
+        model.editSearchDraft("")
+        model.repeatSearch("次日")
+        XCTAssertEqual(model.searchTerm, "次日")
+        XCTAssertEqual(model.recentSearches, ["次日", "BLUE"])
+        model.forgetSearch("次日")
+        XCTAssertEqual(model.searchTerm, "次日")
+        model.cancelSearch()
+        model.navigateForward()
+        XCTAssertEqual(model.recentSearches, ["BLUE"])
+        model.forgetSearch()
+        XCTAssertTrue(model.recentSearches.isEmpty)
+        for number in 0..<12 {
+            model.editSearchDraft(String(number))
+            XCTAssertTrue(model.submitSearchDraft())
+        }
+        XCTAssertEqual(model.recentSearches, (2...11).reversed().map(String.init))
+        model.libraries.removeLast()
+        XCTAssertTrue(model.recentSearches.isEmpty)
+        model.editSearchDraft("")
+        model.repeatSearch("11")
+        XCTAssertTrue(model.searchTerm.isEmpty, "A delayed click cannot replay a term after access changed")
+    }
+
     func testUnavailableLibraryCannotRequestSearchOrNavigate() throws {
         let scenarios: [(String, (ApplicationModel) -> Void)] = [
             ("no connection", { $0.saved.selectedID = nil }),
@@ -330,6 +441,32 @@ final class SeatNavigationTests: XCTestCase {
         XCTAssertFalse(navigation.consumeSearchRequest(model: model), "Typing and late pages must not steal focus from a result or another control")
     }
 
+    func testClearingFocusOnlyPublishesForOutstandingRequests() {
+        let model = fixture().model
+        let navigation = SeatNavigation()
+        let keyboard = LibraryKeyboardNavigation()
+        var changes = 0
+        let search = navigation.objectWillChange.sink { changes += 1 }
+        let library = keyboard.objectWillChange.sink { changes += 1 }
+        defer { search.cancel(); library.cancel() }
+
+        navigation.invalidate()
+        keyboard.invalidatePendingFocus()
+        XCTAssertEqual(changes, 0, "A route change with no pending focus must not invalidate the window")
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        keyboard.move(delta: 0, ids: ["first"], scope: "movies")
+        let active = changes
+        navigation.invalidate()
+        keyboard.invalidatePendingFocus()
+        XCTAssertEqual(changes, active + 2)
+        XCTAssertNil(navigation.searchRequest)
+        XCTAssertNil(keyboard.focusRequest)
+        XCTAssertEqual(keyboard.selectedID, "first")
+        navigation.invalidate()
+        keyboard.invalidatePendingFocus()
+        XCTAssertEqual(changes, active + 2)
+    }
+
     func testExplicitInvalidationCancelsRapidAwayAndBack() {
         let model = fixture().model
         let navigation = SeatNavigation()
@@ -339,6 +476,258 @@ final class SeatNavigationTests: XCTestCase {
         model.page = "library"
         XCTAssertFalse(navigation.consumeSearchRequest(model: model))
         XCTAssertNil(navigation.searchRequest)
+    }
+
+    func testSearchRecommendationBatchFollowsVisitAndResetsForNewSearch() throws {
+        let model = fixture().model
+        let navigation = SeatNavigation()
+        model.items = try (0..<32).map { try item("row-\($0)") }
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        let first = model.searchPresentation().items
+        let firstVisit = model.searchVisitID
+        XCTAssertEqual(first.count, 24)
+        model.advanceSearchRecommendations()
+        let next = model.searchPresentation().items
+        let nextVisit = model.searchVisitID
+        XCTAssertNotEqual(firstVisit, nextVisit)
+        XCTAssertEqual(next.first?.id, "row-24")
+        XCTAssertEqual(Set(next.map(\.id)).count, 24)
+
+        model.editSearchDraft("草稿")
+        model.showDetail(try XCTUnwrap(next.first))
+        model.advanceSearchRecommendations()
+        model.navigateBack()
+        XCTAssertEqual(model.searchDraft, "草稿")
+        XCTAssertEqual(model.searchPresentation().items, next)
+        XCTAssertEqual(model.searchVisitID, nextVisit)
+        model.navigate(to: "searchServer")
+        XCTAssertEqual(model.searchRecommendationOffset, 0)
+        model.navigateBack()
+        XCTAssertEqual(model.searchPresentation().items, next)
+        XCTAssertEqual(model.searchVisitID, nextVisit)
+
+        model.editSearchDraft("")
+        XCTAssertEqual(model.searchPresentation().items, first)
+        XCTAssertNotEqual(model.searchVisitID, firstVisit)
+        XCTAssertNotEqual(model.searchVisitID, nextVisit)
+        model.advanceSearchRecommendations()
+        model.editSearchDraft("影片")
+        XCTAssertTrue(model.submitSearchDraft())
+        model.editSearchDraft("")
+        XCTAssertEqual(model.searchPresentation().items, first)
+        XCTAssertNotEqual(model.searchVisitID, firstVisit)
+        XCTAssertNotEqual(model.searchVisitID, nextVisit)
+        model.advanceSearchRecommendations()
+        let resumedVisit = model.searchVisitID
+        model.cancelSearch()
+        XCTAssertEqual(model.page, "home")
+        XCTAssertEqual(model.searchRecommendationOffset, 0)
+        model.navigateForward()
+        XCTAssertEqual(model.searchPresentation().items, next)
+        XCTAssertEqual(model.searchVisitID, resumedVisit)
+        model.cancelSearch()
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        XCTAssertEqual(model.searchPresentation().items, first)
+        XCTAssertNotEqual(model.searchVisitID, firstVisit)
+        XCTAssertNotEqual(model.searchVisitID, nextVisit)
+        model.advanceSearchRecommendations()
+        model.libraries = [MediaLibrary(id: "other", name: "其他")]
+        XCTAssertEqual(model.searchRecommendationOffset, 0)
+        XCTAssertTrue(model.searchPresentation().items.isEmpty)
+    }
+
+    func testSearchScrollMemoryEvictsOldBatchesWithoutLosingOtherBrowsePositions() {
+        let memory = BrowseScrollMemory()
+        memory.record(353, for: "library")
+        memory.record(24, for: "search|oldest")
+        memory.record(31, for: "search|recent")
+        for number in 0..<(BrowseHistory.capacity + 1) * 2 {
+            memory.record(CGFloat(number), for: "search|\(number)")
+            memory.record(73, for: "search|recent")
+        }
+        XCTAssertNil(memory.position(for: "search|oldest"))
+        XCTAssertEqual(memory.position(for: "search|recent"), 73)
+        XCTAssertEqual(memory.position(for: "library"), 353)
+    }
+
+    func testTypingDraftDoesNotRepublishTheLibraryOrRebuildCommittedResults() throws {
+        let model = fixture().model
+        let navigation = SeatNavigation()
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        model.editSearchDraft("影片")
+        XCTAssertTrue(model.submitSearchDraft())
+        let batch = model.searchPresentation()
+        var globalChanges = 0
+        let token = model.objectWillChange.sink { globalChanges += 1 }
+        defer { token.cancel() }
+        for draft in ["新", "新电", "新电影", "新电"] {
+            model.editSearchDraft(draft)
+            XCTAssertEqual(model.searchDraft, draft)
+            XCTAssertEqual(model.searchTerm, "影片")
+            XCTAssertTrue(model.searchPresentation() === batch)
+        }
+        XCTAssertEqual(globalChanges, 0)
+        XCTAssertTrue(model.submitSearchDraft())
+        XCTAssertGreaterThan(globalChanges, 0)
+        XCTAssertEqual(model.searchTerm, "新电")
+    }
+
+    func testSubmittedSearchReusesRowsAndGroupsUntilActualSourceChanges() throws {
+        let model = fixture().model
+        model.items = try [item("first", name: "蓝色星球"), item("second", name: "月球")]
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        model.editSearchDraft("蓝色")
+        XCTAssertTrue(model.submitSearchDraft())
+        let submitted = model.searchPresentation()
+        XCTAssertFalse(submitted.isPreparing)
+        XCTAssertEqual(submitted.groups.first?.items.map(\.id), ["first"])
+        for draft in ["草", "草稿", "草稿一", "  "] {
+            model.editSearchDraft(draft)
+            XCTAssertTrue(model.searchPresentation() === submitted)
+        }
+        model.items[0].name = "木星"
+        let none = model.searchPresentation()
+        XCTAssertFalse(none === submitted)
+        XCTAssertTrue(none.items.isEmpty && none.groups.isEmpty)
+        model.editSearchDraft("未提交")
+        XCTAssertTrue(model.searchPresentation() === none)
+        model.items[1].name = "蓝色月球"
+        XCTAssertEqual(model.searchPresentation().items.map(\.id), ["second"])
+        model.editSearchDraft("")
+        XCTAssertEqual(model.searchPresentation().items.count, 2)
+    }
+
+    func testLargeSearchRejectsCancelledSupersededAndRevokedResults() async throws {
+        let fixture = fixture()
+        let model = fixture.model
+        let seed = try item("初始", name: "Ｂｌｕｅ 星球")
+        model.items = (0..<2_048).map { n in
+            var row = seed
+            row.id = "row-\(n)"
+            return row
+        }
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        model.editSearchDraft("blue")
+        XCTAssertTrue(model.submitSearchDraft())
+        let active = try XCTUnwrap(model.searchPresentation().pendingID)
+        model.editSearchDraft("新的草稿")
+        XCTAssertEqual(model.searchPresentation().pendingID, active)
+
+        let cancelled = Task { await model.prepareSearch(active) }
+        cancelled.cancel()
+        await cancelled.value
+        XCTAssertEqual(model.searchPresentation().pendingID, active)
+        let previous = Task { await model.prepareSearch(active) }
+        await Task.yield()
+        model.searchTerm = "没有的词"
+        let missing = try XCTUnwrap(model.searchPresentation().pendingID)
+        XCTAssertNotEqual(active, missing)
+        await previous.value
+        XCTAssertEqual(model.searchPresentation().pendingID, missing)
+        await model.prepareSearch(missing)
+        let empty = model.searchPresentation()
+        XCTAssertFalse(empty.isPreparing)
+        XCTAssertTrue(empty.items.isEmpty)
+
+        model.searchTerm = "星球 blue"
+        let priorPage = try XCTUnwrap(model.searchPresentation().pendingID)
+        model.items[0].name = "晚到的修订"
+        await model.prepareSearch(priorPage)
+        let latest = try XCTUnwrap(model.searchPresentation().pendingID)
+        XCTAssertNotEqual(priorPage, latest)
+        await model.prepareSearch(latest)
+        let matches = model.searchPresentation()
+        XCTAssertFalse(matches.isPreparing)
+        XCTAssertEqual(matches.items.count, model.items.count - 1)
+        XCTAssertEqual(matches.groups.first?.items.first?.id, "row-1")
+        model.editSearchDraft("不提交")
+        XCTAssertTrue(model.searchPresentation() === matches)
+        model.searchTerm = "月球"
+        let stale = try XCTUnwrap(model.searchPresentation().pendingID)
+        model.libraries = [MediaLibrary(id: "other", name: "其他")]
+        await model.prepareSearch(stale)
+        XCTAssertFalse(model.searchPresentation().isPreparing)
+        XCTAssertTrue(model.searchPresentation().items.isEmpty)
+        XCTAssertEqual(fixture.credentials.readCount, 0)
+        await model.shutdown()
+    }
+
+    func testAppendingSearchPagesPreservesMatchesButReplacingOrRevokingDoesNot() async throws {
+        let model = fixture().model
+        let seed = try item("seed", name: "星球")
+        model.items = (0..<1_024).map { n in
+            var row = seed
+            row.id = "item-\(n)"
+            return row
+        }
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        model.searchTerm = "星球"
+        let id = try XCTUnwrap(model.searchPresentation().pendingID)
+        await model.prepareSearch(id)
+        let first = model.searchPresentation()
+        XCTAssertEqual(first.items.count, 1_024)
+        model.items.append(try item("page2", name: "星球续篇"))
+        let second = model.searchPresentation()
+        XCTAssertTrue(second.isPreparing)
+        XCTAssertEqual(second.items, first.items)
+        XCTAssertEqual(second.groups.first?.items, first.items)
+        model.items.append(try item("page3", name: "星球前传"))
+        let third = model.searchPresentation()
+        let completedRows = model.items
+        model.items = completedRows
+        XCTAssertEqual(model.searchPresentation().pendingID, third.pendingID)
+        XCTAssertEqual(model.searchPresentation().items.count, first.items.count)
+        XCTAssertTrue(third.isPreparing)
+        XCTAssertEqual(third.items, first.items)
+        await model.prepareSearch(second.pendingID)
+        XCTAssertEqual(model.searchPresentation().pendingID, third.pendingID)
+        await model.prepareSearch(third.pendingID)
+        XCTAssertEqual(model.searchPresentation().items.count, 1_026)
+        var revision = model.items
+        revision[0].name = "其他名称"
+        revision.append(try item("changed", name: "星球"))
+        model.items = revision
+        let replaced = model.searchPresentation()
+        XCTAssertTrue(replaced.isPreparing)
+        XCTAssertTrue(replaced.items.isEmpty)
+        await model.prepareSearch(replaced.pendingID)
+        XCTAssertEqual(model.searchPresentation().items.count, 1_026)
+        model.items.append(try item("page5"))
+        XCTAssertFalse(model.searchPresentation().items.isEmpty)
+        model.libraries = []
+        XCTAssertTrue(model.searchPresentation().items.isEmpty)
+        await model.shutdown()
+    }
+
+    func testLargeLibraryListPreparationTracksFiltersEvenWhenQueryDoesNotChange() async throws {
+        let model = fixture().model
+        let seed = try item("初始", name: "星球")
+        model.items = (0..<1_200).map { n in
+            var row = seed
+            row.id = "row-\(n)"
+            row.productionYear = n.isMultiple(of: 2) ? 2026 : 2025
+            return row
+        }
+        model.navigate(to: "library")
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        XCTAssertFalse(model.searchPresentation().isPreparing, "Existing library rows need no extra sort")
+        model.searchTerm = "星球"
+        let allYears = try XCTUnwrap(model.searchPresentation().pendingID)
+        model.filterYear = 2026
+        let thisYear = try XCTUnwrap(model.searchPresentation().pendingID)
+        XCTAssertNotEqual(thisYear, allYears)
+        await model.prepareSearch(allYears)
+        XCTAssertEqual(model.searchPresentation().pendingID, thisYear)
+        await model.prepareSearch(thisYear)
+        let filtered = model.searchPresentation()
+        XCTAssertEqual(filtered.items.count, 600)
+        XCTAssertTrue(filtered.items.allSatisfy { $0.productionYear == 2026 })
+        model.filterYear = 2025
+        XCTAssertTrue(model.searchPresentation().isPreparing)
+        model.editSearchDraft("")
+        XCTAssertFalse(model.searchPresentation().isPreparing)
+        XCTAssertEqual(model.searchPresentation().items, model.displayedItems)
+        await model.shutdown()
     }
 
     private func fixture() -> (model: ApplicationModel, credentials: NavigationCredentialSpy) {

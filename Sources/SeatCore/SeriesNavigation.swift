@@ -12,6 +12,8 @@ public struct EpisodeSequence: Sendable {
     public let orderedEpisodes: [MediaItem]
     /// Season picker entries: unique actual IDs, ordered by valid season number.
     public let displaySeasons: [MediaItem]
+    /// A single picker option is redundant only if it covers every entry without ambiguity.
+    package let hasSingleCompleteSeason: Bool
     // The player needs all matching season records, including conflicting
     // duplicates that are deliberately hidden from the season picker.
     package let seasons: [MediaItem]
@@ -52,6 +54,16 @@ public struct EpisodeSequence: Sendable {
             guard let episode = item.indexNumber, episode >= 0,
                   (item.indexNumberEnd ?? episode) >= episode else { continue }
             resolved[item.id] = Coordinate(season: season, episode: episode, end: item.indexNumberEnd ?? episode)
+        }
+        // Use the validated season coordinates, including for unnumbered episodes.
+        // A matching index alone cannot override a different explicit parent.
+        if self.seasons.count == 1, let season = self.seasons.first, !season.id.isEmpty,
+           let index = season.indexNumber, index >= 0, !unique.isEmpty, duplicates.isEmpty {
+            self.hasSingleCompleteSeason = unique.allSatisfy { episode in
+                displaySeasons[episode.id] == index && (episode.seasonID ?? episode.parentID ?? season.id) == season.id
+            }
+        } else {
+            self.hasSingleCompleteSeason = false
         }
         self.coordinates = resolved
         self.duplicateIDs = duplicates

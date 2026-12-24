@@ -202,6 +202,33 @@ final class HomeCarouselScrollInputTests: XCTestCase {
     }
 
     @MainActor
+    func testCrossingIntoToolbarCancelsPartialSwipeAndExcludesFullyCoveredBanner() {
+        _ = NSApplication.shared
+        let fixture = makeFixture()
+        defer { fixture.window.close() }
+        let bridge = HomeCarouselScrollInput.Coordinator()
+        var moves: [Int] = []
+        bridge.configure(isEnabled: true, scope: "home", onNavigate: { moves.append($0) })
+        bridge.attach(fixture.probe)
+        defer { bridge.detach() }
+        let height = fixture.probe.bounds.height
+        fixture.probe.coveredHeight = 52
+        func feed(_ x: CGFloat, fromTop: CGFloat, phase: NSEvent.Phase) -> Bool {
+            bridge.consume(sample(x, phase: phase), eventWindow: fixture.window,
+                           locationInWindow: NSPoint(x: 50, y: height - fromTop))
+        }
+        XCTAssertTrue(feed(-24, fromTop: 53, phase: .began))
+        XCTAssertFalse(feed(-32, fromTop: 51, phase: .changed))
+        XCTAssertFalse(feed(-60, fromTop: 53, phase: .changed))
+        fixture.probe.coveredHeight = height
+        XCTAssertFalse(feed(-60, fromTop: height - 1, phase: .began))
+        XCTAssertTrue(moves.isEmpty)
+        fixture.probe.coveredHeight = 0
+        XCTAssertTrue(feed(-60, fromTop: 1, phase: .began))
+        XCTAssertEqual(moves, [1])
+    }
+
+    @MainActor
     func testBridgeUsesClippedVisibleRegionAndPassesVerticalScrollThrough() {
         _ = NSApplication.shared
         let fixture = makeFixture()
@@ -265,7 +292,7 @@ private final class WindowedScrollTestEvent: NSEvent {
 }
 
 @MainActor
-private final class CarouselScrollTestWindow: NSWindow {
+final class CarouselScrollTestWindow: NSWindow {
     var simulatedKeyWindow = true
     var simulatedSheet: NSWindow?
     override var isKeyWindow: Bool { simulatedKeyWindow }

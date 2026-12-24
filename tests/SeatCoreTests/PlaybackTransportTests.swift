@@ -35,7 +35,7 @@ final class PlaybackTransportTests: XCTestCase {
             let download = try XCTUnwrap(redirect(signed))
             XCTAssertEqual(download.absoluteString, signed)
             for method in ["GET", "HEAD"] {
-                let incoming = PlaybackRelayRequest(method: method, path: "/capability", range: "bytes=8-31")
+                let incoming = PlaybackRelayRequest(method: method, path: "/capability", range: "bytes=8-31", isPreview: false)
                 let outgoing = incoming.upstream(url: download, sourceURL: source, headers: tokenHeaders, asManifest: false)
                 XCTAssertEqual(outgoing.url?.absoluteString, signed)
                 XCTAssertEqual(outgoing.httpMethod, method)
@@ -83,7 +83,7 @@ final class PlaybackTransportTests: XCTestCase {
             "X-Plex-Token": "plex-secret", "X-Plex-Client-Identifier": "fixture", "X-Plex-Bad": "evil\r\nX-Injected: 1",
             "Host": "other.test", "Cookie": "tracking", "Referer": "other.test", "Range": "bytes=0-"
         ]) { _, next in next }
-        let incoming = PlaybackRelayRequest(method: "GET", path: "/capability", range: "bytes=10-")
+        let incoming = PlaybackRelayRequest(method: "GET", path: "/capability", range: "bytes=10-", isPreview: false)
         let appRequest = incoming.upstream(url: source, sourceURL: source, headers: headers, asManifest: false)
         XCTAssertEqual(appRequest.value(forHTTPHeaderField: "X-Plex-Token"), "plex-secret")
         XCTAssertEqual(appRequest.value(forHTTPHeaderField: "X-Plex-Client-Identifier"), "fixture")
@@ -96,6 +96,45 @@ final class PlaybackTransportTests: XCTestCase {
         let other = incoming.upstream(url: source.appendingPathComponent("other"), sourceURL: source,
                                       headers: headers, asManifest: false)
         XCTAssertEqual(other.allHTTPHeaderFields, ["Range": "bytes=10-", "Accept-Encoding": "identity"])
+    }
+
+    func testExplicitPlaybackVersionRejectsDuplicateIDsBeforeFilteringCandidates() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MediaServerResponseProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); MediaServerResponseProtocol.reset() }
+        let movie = MediaItem(id: "movie", name: "Movie", type: "Movie")
+        let selected: [String: Any] = [
+            "Id": "cut-b", "Container": "mp4", "SupportsDirectPlay": true, "Protocol": "Http",
+            "Path": "/emby/Videos/movie/original.mp4", "MediaStreams": [["Type": "Video", "Codec": "h264"]]
+        ]
+        var other = selected
+        other["Id"] = "cut-a"
+        other["Path"] = "/emby/Videos/movie/other.mp4"
+        for kind in [ServerKind.emby, .jellyfin, .ugreen] {
+            let connection = ServerConnection(kind: kind, name: kind.name, baseURL: URL(string: "https://media.test/emby")!,
+                serverID: "server", userID: "viewer", username: "viewer")
+            let api = MediaServerClient(connection: connection, token: "fixture", deviceID: "device", session: session)
+            for requiresOpening in [false, true] {
+                var duplicate = selected
+                duplicate["Path"] = "/emby/Videos/movie/replacement.mp4"
+                duplicate["RequiresOpening"] = requiresOpening
+                let response: [String: Any] = ["PlaySessionId": "session", "MediaSources": [other, selected, duplicate]]
+                MediaServerResponseProtocol.enqueue(response)
+                do {
+                    _ = try await api.playbackPlan(item: movie, mediaSourceID: "cut-b")
+                    XCTFail("\(kind) accepted a duplicate selected ID, RequiresOpening=\(requiresOpening)")
+                } catch { XCTAssertEqual(error as? MediaServerError, .invalidResponse) }
+
+                // Duplicates elsewhere do not invalidate an unambiguous choice
+                // or prevent an item with no declared edition from negotiating.
+                for choice in ["cut-a", nil] {
+                    MediaServerResponseProtocol.enqueue(response)
+                    let plan = try await api.playbackPlan(item: movie, mediaSourceID: choice)
+                    XCTAssertEqual(plan.mediaSourceID, "cut-a")
+                }
+            }
+        }
     }
 
     func testPlexRelaySendsTokenOnlyUpstreamPreservesHeadAndRangesAndRefusesRedirects() async throws {
@@ -117,12 +156,15 @@ final class PlaybackTransportTests: XCTestCase {
         await fulfillment(of: [ready], timeout: 4)
         let port = try XCTUnwrap(listener.port)
         let origin = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)"))
-        let headers = ["X-Plex-Token": "fixture-only-plex", "X-Plex-Client-Identifier": "fixture-device"]
+        let connection = ServerConnection(kind: .plex, name: "Fixture", baseURL: origin,
+                                          serverID: "fixture-server", userID: "fixture-user", username: "fixture")
+        let client = MediaServerClient(connection: connection, token: "fixture-only-plex", deviceID: "fixture-device")
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         for path in ["movie.mp4", "redirect"] {
-            let relay = PinnedPlaybackRelay(sourceURL: origin.appendingPathComponent(path), serverURL: origin,
-                                            certificatePin: nil, headers: headers, allowsKinoFlowRedirect: false)
+            let plan = PlaybackPlan(itemID: "fixture", mediaSourceID: "original", playSessionID: "session",
+                                    url: origin.appendingPathComponent(path), method: .directPlay, resumeTicks: 0)
+            let relay = try client.playbackRelay(for: plan)
             let local = try await relay.start()
             XCTAssertNil(local.query)
             XCTAssertFalse(local.absoluteString.contains("fixture-only-plex"))
@@ -147,17 +189,51 @@ final class PlaybackTransportTests: XCTestCase {
         }
     }
 
+    private func kinoFlowRelay() throws -> PinnedPlaybackRelay {
+        let server = try XCTUnwrap(URL(string: "https://example.kinoflow.cn/emby"))
+        return PinnedPlaybackRelay(sourceURL: source, serverURL: server, certificatePin: nil, headers: tokenHeaders,
+                                   allowsKinoFlowRedirect: true, upstreamConfiguration: {
+            let localOnly = URLSessionConfiguration.ephemeral
+            localOnly.protocolClasses = [MediaServerResponseProtocol.self]
+            return localOnly
+        })
+    }
+
+    func testKinoFlowPreviewKeepsItsRangeAndNeverForwardsPrivateHeaders() async throws {
+        typealias Stub = MediaServerResponseProtocol
+        defer { Stub.reset() }
+        let signed = "https://fixture.115cdn.net/signed/movie.mp4?signature=a%2Fb%2Bz&expiry=10"
+        let relay = try kinoFlowRelay()
+        var request = URLRequest(url: try await relay.start(), timeoutInterval: 5)
+        request.setValue("1", forHTTPHeaderField: "X-Seat-Preview")
+        request.setValue("bytes=2-5", forHTTPHeaderField: "Range")
+        for (status, interval, expected) in [(206, "bytes 2-5/8", 206), (206, "bytes 3-6/8", 502), (200, "bytes 0-3/4", 502)] {
+            Stub.reset()
+            Stub.enqueue(Data(), status: 302, headers: ["Location": signed])
+            Stub.enqueue(Data("2345".utf8), status: status, headers: [
+                "Content-Type": "video/mp4", "Content-Range": interval, "Content-Length": "4"
+            ])
+            let (body, result) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((result as? HTTPURLResponse)?.statusCode, expected)
+            XCTAssertEqual(body, expected == 206 ? Data("2345".utf8) : Data())
+            XCTAssertEqual(Stub.requests.map { $0.url?.absoluteString }, [source.absoluteString, signed])
+            for upstream in Stub.requests {
+                XCTAssertEqual(upstream.value(forHTTPHeaderField: "Range"), "bytes=2-5")
+                XCTAssertNil(upstream.value(forHTTPHeaderField: "X-Seat-Preview"))
+            }
+            XCTAssertEqual(Stub.requests.first?.value(forHTTPHeaderField: "X-Emby-Token"), "header-only-secret")
+            for name in ["X-Emby-Token", "X-Emby-Authorization", "Authorization", "Cookie", "Referer"] {
+                XCTAssertNil(Stub.requests.last?.value(forHTTPHeaderField: name))
+            }
+        }
+        await relay.stop()
+    }
+
     func testKinoFlowRelayServesOneSignedHopWithoutCredentialLeakOrSecondRedirect() async throws {
         typealias Stub = MediaServerResponseProtocol
         defer { Stub.reset() }
-        let server = try XCTUnwrap(URL(string: "https://example.kinoflow.cn/emby"))
         let signed = "https://fixture.115cdn.net/signed/movie.mp4?signature=a%2Fb%2Bz&expiry=10"
-        let relay = PinnedPlaybackRelay(sourceURL: source, serverURL: server, certificatePin: nil, headers: tokenHeaders,
-                                       allowsKinoFlowRedirect: true, upstreamConfiguration: {
-            let localOnly = URLSessionConfiguration.ephemeral
-            localOnly.protocolClasses = [Stub.self]
-            return localOnly
-        })
+        let relay = try kinoFlowRelay()
         let url = try await relay.start()
         let player = URLSession(configuration: .ephemeral)
         defer { player.invalidateAndCancel() }

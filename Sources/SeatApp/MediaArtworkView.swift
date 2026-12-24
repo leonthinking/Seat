@@ -3,6 +3,22 @@ import ImageIO
 import SwiftUI
 import SeatCore
 
+// These keys are local to the running process. Lengths keep server-provided
+// delimiters unambiguous without reflecting nested arrays on every card update.
+private func artworkMemoryKey(_ fields: [String], sources: [MediaArtworkSource]) -> String {
+    var key = ""
+    key.reserveCapacity(224)
+    func append(_ value: String) {
+        key += "\(value.utf8.count):"
+        key += value
+    }
+    for field in fields { append(field) }
+    for source in sources {
+        for component in source.cacheComponents { append(component) }
+    }
+    return key
+}
+
 actor PosterRequestGate {
     static let shared = PosterRequestGate()
     private let limit: Int
@@ -28,15 +44,41 @@ final class PosterCache {
         let image: NSImage
         let source: MediaArtworkSource
         let logoInk: LogoInk?
-        init(image: NSImage, source: MediaArtworkSource, logoInk: LogoInk? = nil) {
+        // The thumbnail, blur and contrast samples belong to this decoded
+        // image. Keep at most one ungraded preparation with the cache entry.
+        // The snapshot holds only a weak reference back to its original.
+        @MainActor private var preparedHero: HomeArtworkSnapshot?
+
+        @MainActor func heroSnapshot(scope: HomeArtworkScope?, itemID: String,
+                                     requestKey: String, accessRevision: UUID) -> HomeArtworkSnapshot? {
+            if let preparedHero, preparedHero.itemID == itemID,
+               preparedHero.accessRevision == accessRevision,
+               preparedHero.isCurrent(requestKey: requestKey, scope: scope) {
+                return preparedHero
+            }
+            var snapshot = HomeArtworkSnapshot.make(scope: scope, itemID: itemID, requestKey: requestKey,
+                                                    loadedKey: requestKey, image: image, accessRevision: accessRevision)
+            snapshot?.original = self
+            preparedHero = snapshot
+            return snapshot
+        }
+
+        let previewKey: ContinuingCache.ArtworkKey?
+        var isPreview: Bool { previewKey != nil }
+        init(image: NSImage, source: MediaArtworkSource, logoInk: LogoInk? = nil,
+             previewKey: ContinuingCache.ArtworkKey? = nil) {
             self.image = image
             self.source = source
             self.logoInk = logoInk
+            self.previewKey = previewKey
         }
     }
-    struct LogoInk {
+    struct LogoInk: Equatable {
         let isLight: Bool
-        let requiresOutline: Bool
+        // The lightest acceptable dark field or the darkest acceptable
+        // light field, expressed as relative luminance.
+        let fieldLimit: Double
+        var hasOpposingLetters = false
     }
     private struct VisibleLogo {
         let connectionID: UUID
@@ -45,7 +87,7 @@ final class PosterCache {
     }
     private struct LogoRequest {
         let connectionID: UUID
-        let task: Task<Entry?, Never>
+        let task: Task<Entry?, Error>
         var subscribers = 0
     }
     private let cache = NSCache<NSString, Entry>()
@@ -85,19 +127,97 @@ final class PosterCache {
         try? await requestEntry(key: key, sources: sources, client: client, role: role, requestWidth: requestWidth)
     }
 
+    func loadContinuingEntry(key: String, sources: [MediaArtworkSource], client: MediaServerClient,
+                             requestWidth: Int, store: ContinuingCache, onPreview: (Entry) -> Void) async -> Entry? {
+        await loadBrowseEntry(key: key, sources: sources, client: client, kind: .continuing,
+                              requestWidth: requestWidth, store: store, onPreview: onPreview)
+    }
+
+    // A disk preview can paint before the network gate opens. It never populates
+    // the live image cache or substitutes for a newly denied image.
+    func loadBrowseEntry(key: String, sources: [MediaArtworkSource], client: MediaServerClient,
+                         kind: ContinuingCache.ArtworkKind, requestWidth: Int, store: ContinuingCache,
+                         onPreview: (Entry) -> Void) async -> Entry? {
+        guard !Task.isCancelled else { return nil }
+        let connection = client.connection
+        let generation = connectionGenerations[connection.id.uuidString]
+        let width = kind == .logo ? kind.role.maximumWidth : kind.role.boundedWidth(requestWidth)
+        let id = cacheKey(key, connection: connection, role: kind.role, width: width, sources: sources)
+        let diskKey = ContinuingCache.ArtworkKey(connection: connection, sources: sources, width: width, kind: kind)
+        func remember(_ live: Entry, onlyIfMissing: Bool = false) {
+            guard let diskKey, !live.isPreview, let index = sources.firstIndex(of: live.source),
+                  let image = live.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            store.saveArtwork(image, sourceIndex: index, key: diskKey, onlyIfMissing: onlyIfMissing)
+        }
+        func memoryHit() -> Entry? {
+            if kind == .logo { return cachedLogo(key: key, connection: connection, sources: sources) }
+            return cache.object(forKey: id)
+        }
+        if let hit = memoryHit() {
+            // A series detail can warm this same rendition before ContinueCard.
+            remember(hit, onlyIfMissing: true)
+            return hit
+        }
+        func current() -> Bool { !Task.isCancelled && connectionGenerations[connection.id.uuidString] == generation }
+        var preview: Entry?
+        if kind == .logo, let diskKey, visibleLogo?.key == id, visibleLogo?.entry?.previewKey == diskKey {
+            preview = visibleLogo?.entry
+        } else if let diskKey, let record = await store.loadArtwork(diskKey), sources.indices.contains(record.index), current(),
+                  let (image, ink) = await Self.decode(record.data, width: width, role: kind.role), current() {
+            // Another surface may have completed its verification during disk I/O.
+            if let live = memoryHit() { return live }
+            preview = Entry(image: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)),
+                            source: sources[record.index], logoInk: ink, previewKey: diskKey)
+        }
+        if let preview { onPreview(preview) }
+        guard current() else { return nil }
+        func withdraw() {
+            if kind == .logo, visibleLogo?.key == id, visibleLogo?.entry?.isPreview == true { visibleLogo = nil }
+            if let diskKey { store.removeArtwork(diskKey) }
+        }
+        do {
+            let live: Entry?
+            if kind == .logo {
+                live = try await requestLogo(key: key, sources: sources, client: client)
+            } else {
+                live = try await requestEntry(key: key, sources: sources, client: client,
+                                              role: kind.role, requestWidth: width)
+            }
+            guard current() else { return nil }
+            if let live { remember(live) }
+            else if preview != nil { withdraw() }
+            return live
+        } catch {
+            guard current() else { return nil }
+            if ServerBrowseFeed.canRetainSnapshot(after: error) { return preview }
+            withdraw()
+            return nil
+        }
+    }
+
     private func cacheKey(_ key: String, connection: ServerConnection, role: MediaArtworkRole,
                           width: Int, sources: [MediaArtworkSource]) -> NSString {
         // Keep role, size and identity even if a caller reuses its local key.
-        String(reflecting: [key, connection.id.uuidString, connection.serverID, connection.userID,
-            connection.baseURL.absoluteString, role.rawValue, String(width),
-            String(reflecting: sources.map(\.cacheComponents))]) as NSString
+        artworkMemoryKey([key, connection.id.uuidString, connection.serverID, connection.userID,
+            connection.baseURL.absoluteString, role.rawValue, String(width)], sources: sources) as NSString
     }
 
     func cachedLogo(key: String, connection: ServerConnection, sources: [MediaArtworkSource]) -> Entry? {
         let id = cacheKey(key, connection: connection, role: .logo,
                           width: MediaArtworkRole.logo.maximumWidth, sources: sources)
-        if visibleLogo?.key == id, let entry = visibleLogo?.entry { return entry }
+        if visibleLogo?.key == id, let entry = visibleLogo?.entry, !entry.isPreview { return entry }
         return cache.object(forKey: id)
+    }
+
+    // A detail opened before verification completes can paint the mounted
+    // banner's exact title on frame one. It still joins the live request.
+    func displayedLogoPreview(key: String, connection: ServerConnection, sources: [MediaArtworkSource]) -> Entry? {
+        let width = MediaArtworkRole.logo.maximumWidth
+        guard let entry = visibleLogo?.entry, let previewKey = entry.previewKey,
+              visibleLogo?.key == cacheKey(key, connection: connection, role: .logo, width: width, sources: sources),
+              previewKey == ContinuingCache.ArtworkKey(connection: connection, sources: sources, width: width, kind: .logo)
+        else { return nil }
+        return entry
     }
 
     // NSCache may evict the wordmark while the banner still owns it. Only
@@ -111,17 +231,22 @@ final class PosterCache {
     // Cancel an abandoned slide's request without cancelling the same
     // rendition still in use by a newly mounted detail.
     func loadLogo(key: String, sources: [MediaArtworkSource], client: MediaServerClient) async -> Entry? {
+        try? await requestLogo(key: key, sources: sources, client: client)
+    }
+
+    private func requestLogo(key: String, sources: [MediaArtworkSource], client: MediaServerClient) async throws -> Entry? {
         guard !Task.isCancelled else { return nil }
         let width = MediaArtworkRole.logo.maximumWidth
         let id = cacheKey(key, connection: client.connection, role: .logo, width: width, sources: sources) as String
         let task = pendingLogos[id]?.task ?? Task {
-            await self.loadEntry(key: key, sources: sources, client: client, role: .logo, requestWidth: width)
+            try await self.requestEntry(key: key, sources: sources, client: client, role: .logo, requestWidth: width)
         }
         pendingLogos[id, default: LogoRequest(connectionID: client.connection.id, task: task)].subscribers += 1
-        return await withTaskCancellationHandler {
-            let result = await task.value
+        return try await withTaskCancellationHandler {
+            let result = await task.result
             if pendingLogos[id]?.task == task { pendingLogos[id] = nil }
-            return Task.isCancelled || task.isCancelled ? nil : result
+            guard !Task.isCancelled, !task.isCancelled else { return nil }
+            return try result.get()
         } onCancel: {
             Task { @MainActor in
                 guard self.pendingLogos[id]?.task == task else { return }
@@ -177,7 +302,10 @@ final class PosterCache {
         await gate.release()
         guard !Task.isCancelled, connectionGenerations[connectionID] == generation, let entry else { return nil }
         let cost = Int(entry.image.size.width * entry.image.size.height * 4)
-        cache.setObject(entry, forKey: id, cost: cost)
+        // Reserve the bounded thumbnail, blur and colour samples with a
+        // full-size hero. A normal Continue thumbnail does not need them.
+        let heroCost = role == .landscape && width == role.maximumWidth ? 384 * 1024 : 0
+        cache.setObject(entry, forKey: id, cost: cost + heroCost)
         return entry
     }
 
@@ -193,9 +321,7 @@ final class PosterCache {
                 data = loaded
             } catch MediaServerError.httpStatus(let status) where status == 404 || status == 410 {
                 continue
-            } catch MediaServerError.httpStatus(let status) where status == 401 || status == 403 {
-                throw MediaServerError.httpStatus(status)
-            } catch { return nil }
+            }
             guard !Task.isCancelled, connectionGenerations[connectionID] == generation else { return nil }
             guard let (thumbnail, ink) = await Self.decode(data, width: width, role: role) else { continue }
             guard !Task.isCancelled, connectionGenerations[connectionID] == generation else { return nil }
@@ -223,10 +349,10 @@ final class PosterCache {
         return (thumbnail, ink)
     }
 
-    // Sample once at decode time. Ink with insufficient contrast even against
-    // a local light or dark outline leaves the text title in place.
+    // Sample once at decode time. Evaluate both extremes with the actual
+    // alpha channel, so fine transparent edges cannot dictate the background.
     nonisolated private static func logoInk(_ image: CGImage) -> LogoInk? {
-        let width = 80, height = 40
+        let width = 120, height = 60
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                   bytesPerRow: width * 4, space: colorSpace,
@@ -235,111 +361,187 @@ final class PosterCache {
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let pixels = data.assumingMemoryBound(to: UInt8.self)
-        // Test against the actual field limits first, then pure black and
-        // white. Middle tones frequently need an outline on either field.
-        let onDarkField = 4.5 * (DetailArtworkAppearance.maximumDarkLuminance + 0.05) - 0.05
-        let onLightField = (pow((0.63 + 0.055) / 1.055, 2.4) + 0.05) / 4.5 - 0.05
-        var transparent = 0, visible = 0, bright = 0, dark = 0, blackEdge = 0, whiteEdge = 0
+        var transparent = 0
+        var black = 0, white = 0
+        var overBlack = [Double](), overWhite = [Double]()
+        var coreLight = [Double](), coreDark = [Double]()
         for index in stride(from: 0, to: width * height * 4, by: 4) {
             let alpha = pixels[index + 3]
             if alpha < 32 { transparent += 1 }
             guard alpha >= 96 else { continue }
-            visible += 1
             // Premultiplied color models the visible ink over a dark background.
             let color = SeatChromeRGB(red: Double(pixels[index]) / 255,
                                          green: Double(pixels[index + 1]) / 255,
                                          blue: Double(pixels[index + 2]) / 255)
-            let blackLuminance = color.relativeLuminance
-            if blackLuminance >= onDarkField { bright += 1 }
-            if blackLuminance >= 4.5 * 0.05 - 0.05 { blackEdge += 1 }
             // Evaluate dark ink over white, including partial transparency.
-            let white = 1 - Double(alpha) / 255
-            let onWhite = SeatChromeRGB(red: color.red + white, green: color.green + white, blue: color.blue + white)
-            let whiteLuminance = onWhite.relativeLuminance
-            if whiteLuminance <= onLightField { dark += 1 }
-            if whiteLuminance <= 1.05 / 4.5 - 0.05 { whiteEdge += 1 }
+            let lift = 1 - Double(alpha) / 255
+            let onWhite = SeatChromeRGB(red: color.red + lift, green: color.green + lift, blue: color.blue + lift)
+            let light = color.relativeLuminance, dark = onWhite.relativeLuminance
+            overBlack.append(light)
+            overWhite.append(dark)
+            if alpha >= 235 {
+                coreLight.append(light)
+                coreDark.append(dark)
+                let cutoff = UInt8(Double(alpha) * 0.06)
+                if max(pixels[index], pixels[index + 1], pixels[index + 2]) <= cutoff { black += 1 }
+                if min(pixels[index], pixels[index + 1], pixels[index + 2]) >= alpha - cutoff { white += 1 }
+            }
         }
-        let minimumArea = width * height / 50
-        guard transparent >= minimumArea, visible >= minimumArea else { return nil }
-        if bright * 2 >= visible { return LogoInk(isLight: true, requiresOutline: false) }
-        if dark * 2 >= visible { return LogoInk(isLight: false, requiresOutline: false) }
-        if blackEdge * 2 >= visible { return LogoInk(isLight: true, requiresOutline: true) }
-        if whiteEdge * 2 >= visible { return LogoInk(isLight: false, requiresOutline: true) }
-        return nil
+        let minimumArea = width * height / 50, opaque = coreLight.count
+        guard transparent >= minimumArea, overBlack.count >= minimumArea else { return nil }
+        // Some transparent titles pair a black name with a white subtitle.
+        // Don't let a majority vote erase the smaller line. Ignore antialiasing.
+        if opaque >= minimumArea, min(black, white) * 100 >= 15 * opaque, (black + white) * 5 >= opaque * 4 {
+            return LogoInk(isLight: true, fieldLimit: 1.05 / 4.5 - 0.05, hasOpposingLetters: true)
+        }
+        // Fine antialiasing over black can make a pink or white logo look
+        // like gray ink. Prefer the interior when enough strokes survive.
+        if opaque >= minimumArea, opaque * 3 >= overBlack.count {
+            overBlack = coreLight
+            overWhite = coreDark
+        }
+        let midpoint = overBlack.count / 2
+        let light = overBlack.sorted()[midpoint] + 0.05
+        let dark = overWhite.sorted()[overWhite.count - 1 - midpoint] + 0.05
+        let againstBlack = light / 0.05, againstWhite = 1.05 / dark
+        guard max(againstBlack, againstWhite) >= 4.5 else { return nil }
+        if againstBlack >= againstWhite {
+            return LogoInk(isLight: true, fieldLimit: max(0, light / 4.7 - 0.05))
+        }
+        return LogoInk(isLight: false, fieldLimit: min(1, dark * 4.7 - 0.05))
     }
 }
 
-struct MediaPoster: View {
+// The hero also depends on provisional library membership, access to the
+// selected library and the window palette grant. Keep its full subscription.
+private struct HomePosterReader<Content: View>: View {
     @ObservedObject var model: ApplicationModel
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
+}
+
+struct MediaPoster: View {
+    let model: ApplicationModel
     let item: MediaItem
     var role: MediaArtworkRole = .poster
     var requestWidth: Int = 600
     var landscapeContentMode: ContentMode = .fit
     var showsPlaceholder = true
+    var previewKind: ContinuingCache.ArtworkKind? = nil
     var reportsHomeArtwork = false
     var heroCanvasHeight: CGFloat? = nil
     // Preloaded and departing carousel slides keep the same request identity,
     // but only the currently displayed slide may tint the surrounding window.
     var contributesHomeArtwork = true
+    var allowsManualRefresh = true
+    @State private var retry = 0
     @State private var entry: PosterCache.Entry?
     @State private var loadedKey: String?
     @State private var homeArtwork: HomeArtworkSnapshot?
     @MainActor static func requestKey(model: ApplicationModel, item: MediaItem, role: MediaArtworkRole,
                                       requestWidth: Int, libraryID: String = "") -> String {
-        String(reflecting: [model.connection?.id.uuidString ?? "", model.connection?.serverID ?? "",
-            model.connection?.userID ?? "", model.connection?.baseURL.absoluteString ?? "", model.posterRevision.uuidString,
-            item.id, role.rawValue, String(role.boundedWidth(requestWidth)),
-            libraryID,
-            String(reflecting: item.artworkSources(for: role).map(\.cacheComponents))])
+        let connection = model.connection
+        return artworkMemoryKey([connection?.id.uuidString ?? "", connection?.serverID ?? "",
+            connection?.userID ?? "", connection?.baseURL.absoluteString ?? "", model.posterRevision.uuidString,
+            item.id, role.rawValue, String(role.boundedWidth(requestWidth)), libraryID],
+            sources: item.artworkSources(for: role))
     }
     private var key: String {
         Self.requestKey(model: model, item: item, role: role, requestWidth: requestWidth,
-                        libraryID: reportsHomeArtwork ? model.selectedLibraryID : "")
+                        libraryID: reportsHomeArtwork ? model.homeDisplayLibraryID : "")
     }
     // Keep the bitmap cache key stable when another library loses access.
     // Each displayed recommendation must still report under the current grant.
     private struct LoadID: Equatable {
         let key: String
         let homeAccess: UUID?
+        let retry: Int
     }
     private var loadID: LoadID {
-        let allowed = reportsHomeArtwork && model.canBrowseCurrentMedia && model.selectedLibrary != nil
-        return LoadID(key: key, homeAccess: allowed ? model.windowArtworkRevision : nil)
+        let allowed = reportsHomeArtwork && model.canBrowseCurrentMedia && model.hasDisplayHomeLibrary
+        return LoadID(key: key, homeAccess: allowed ? model.windowArtworkRevision : nil, retry: retry)
     }
-    private var reportedHomeArtwork: HomeArtworkSnapshot? {
+    private func reportedHomeArtwork(for request: LoadID) -> HomeArtworkSnapshot? {
         guard reportsHomeArtwork, contributesHomeArtwork, role == .landscape,
-              let homeArtwork, homeArtwork.accessRevision == loadID.homeAccess,
-              homeArtwork.isCurrent(requestKey: key, scope: HomeArtworkScope(model: model)) else { return nil }
+              let homeArtwork, homeArtwork.accessRevision == request.homeAccess,
+              homeArtwork.isCurrent(requestKey: request.key, scope: HomeArtworkScope(model: model)) else { return nil }
         return homeArtwork
     }
+
+    // Publish the sharp hero and the window palette together on both the
+    // preview and live paths. A denied refresh withdraws both in the same frame.
+    private func display(_ result: PosterCache.Entry?, request: LoadID, scope: HomeArtworkScope?) {
+        guard !Task.isCancelled, request == loadID else { return }
+        if let preview = result?.previewKey, entry?.previewKey == preview, loadedKey == request.key { return }
+        if result == nil, entry?.isPreview == true, let homeArtwork {
+            model.withdrawHomePreview(homeArtwork)
+        }
+        entry = result
+        loadedKey = request.key
+        if let access = request.homeAccess, role == .landscape {
+            homeArtwork = result?.heroSnapshot(scope: scope, itemID: item.id,
+                                                requestKey: request.key, accessRevision: access)
+        }
+    }
+
     var body: some View {
-        let request = loadID
+        if reportsHomeArtwork {
+            HomePosterReader(model: model) {
+                let request = loadID
+                poster(for: request)
+                    .preference(key: HomeArtworkPreferenceKey.self, value: reportedHomeArtwork(for: request))
+            }
+        } else {
+            // The parent supplies the complete item. Network identity,
+            // invalidations and explicit retries can change independently.
+            let _ = model.cardArtworkRevision
+            poster(for: loadID)
+        }
+    }
+
+    private func poster(for request: LoadID) -> some View {
         let mayLoad = !reportsHomeArtwork || request.homeAccess != nil
-        MediaPosterContent(image: mayLoad && loadedKey == request.key ? entry?.image : nil,
+        return MediaPosterContent(image: mayLoad && loadedKey == request.key ? entry?.image : nil,
                            pending: mayLoad && loadedKey != request.key && model.connection != nil && !item.artworkSources(for: role).isEmpty,
                            item: item, role: role, landscapeContentMode: landscapeContentMode,
                            showsPlaceholder: showsPlaceholder, heroCanvasHeight: heroCanvasHeight)
+        .onChange(of: model.manualArtworkRefresh) { _, revision in
+            // A retry is task state, not a new artwork identity. Don't wake
+            // hidden neighbors or clear the visible preview while checking.
+            guard allowsManualRefresh, reportsHomeArtwork || previewKind != nil,
+                  entry == nil || entry?.isPreview == true else { return }
+            retry = revision
+        }
         .task(id: request) {
             guard !Task.isCancelled, request == loadID else { return }
-            if loadedKey != request.key || !mayLoad { entry = nil; loadedKey = nil }
-            homeArtwork = nil
+            if loadedKey != request.key || !mayLoad || (entry?.isPreview == true && homeArtwork?.accessRevision != request.homeAccess) {
+                entry = nil
+                loadedKey = nil
+                homeArtwork = nil
+            }
             let requestScope = HomeArtworkScope(model: model)
-            guard mayLoad, !item.artworkSources(for: role).isEmpty, let connection = model.connection,
-                  let client = try? model.client(for: connection) else { loadedKey = request.key; return }
-            if entry == nil {
-                let loaded = await PosterCache.shared.loadEntry(key: request.key, sources: item.artworkSources(for: role),
-                                                                client: client, role: role, requestWidth: requestWidth)
-                guard !Task.isCancelled, request == loadID else { return }
-                entry = loaded
+            let sources = item.artworkSources(for: role)
+            guard mayLoad, !sources.isEmpty, let connection = model.connection,
+                  let client = try? model.client(for: connection) else {
+                display(nil, request: request, scope: requestScope)
+                return
             }
-            loadedKey = request.key
-            if let access = request.homeAccess, role == .landscape {
-                homeArtwork = HomeArtworkSnapshot.make(scope: requestScope, itemID: item.id, requestKey: request.key,
-                                                       loadedKey: request.key, image: entry?.image, accessRevision: access)
-                homeArtwork?.original = entry
+            if let entry, !entry.isPreview {
+                display(entry, request: request, scope: requestScope)
+                return
             }
+            let loaded: PosterCache.Entry?
+            if let kind = reportsHomeArtwork ? .hero : previewKind, kind.role == role, let store = model.continuingCache {
+                loaded = await PosterCache.shared.loadBrowseEntry(key: request.key, sources: sources,
+                    client: client, kind: kind, requestWidth: requestWidth, store: store) { preview in
+                        display(preview, request: request, scope: requestScope)
+                    }
+            } else {
+                loaded = await PosterCache.shared.loadEntry(key: request.key, sources: sources,
+                                                           client: client, role: role, requestWidth: requestWidth)
+            }
+            display(loaded, request: request, scope: requestScope)
         }
-        .preference(key: HomeArtworkPreferenceKey.self, value: reportedHomeArtwork)
     }
 }
 
@@ -355,7 +557,21 @@ struct MediaPosterContent: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                LinearGradient(colors: [Color(red: 0.16, green: 0.20, blue: 0.23), SeatStyle.panel], startPoint: .topLeading, endPoint: .bottomTrailing)
+                let base = LinearGradient(colors: [Color(red: 0.16, green: 0.20, blue: 0.23), SeatStyle.panel],
+                                          startPoint: .topLeading, endPoint: .bottomTrailing)
+                if heroCanvasHeight != nil && image == nil {
+                    // Only a missing recommendation needs the retained window
+                    // colour behind the toolbar. Never mask the photo itself.
+                    let height = max(1, geometry.size.height)
+                    base.mask {
+                        LinearGradient(stops: [
+                            .init(color: .clear, location: min(1, 10 / height)),
+                            .init(color: .white, location: min(1, SeatSidebarMetrics.titlebarHeight * 2 / height))
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
+                } else {
+                    base
+                }
                 if let image, let heroCanvasHeight {
                     FilmHeroImage(image: image, size: geometry.size, canvasHeight: heroCanvasHeight)
                 } else if let image {

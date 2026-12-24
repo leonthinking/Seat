@@ -33,8 +33,8 @@ private final class BrowseProtocol: URLProtocol, @unchecked Sendable {
 @MainActor
 final class BrowseNavigationTests: XCTestCase {
     private func item(_ id: String, type: String = "Movie", season: Int = 1, episode: Int = 1,
-                      ticks: Int64 = 0, played: Bool = false) -> [String: Any] {
-        ["Id": id, "Name": id, "Type": type, "SeriesId": "show", "SeasonId": "season-\(season)",
+                      ticks: Int64 = 0, played: Bool = false, seriesID: String = "show") -> [String: Any] {
+        ["Id": id, "Name": id, "Type": type, "SeriesId": seriesID, "SeasonId": "season-\(season)",
          "IndexNumber": type == "Season" ? season : episode, "ParentIndexNumber": season,
          "UserData": ["PlaybackPositionTicks": ticks, "Played": played, "IsFavorite": false]]
     }
@@ -57,13 +57,17 @@ final class BrowseNavigationTests: XCTestCase {
         while !predicate(), Date() < until { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(predicate(), label)
     }
-    private func installSeries(episodes: [[String: Any]], delay: TimeInterval = 0) {
-        let show = item("show", type: "Series", ticks: 999_000_000)
-        let seasons = [item("season-1", type: "Season"), item("season-2", type: "Season", season: 2)]
+    private func installSeries(episodes: [[String: Any]], delay: TimeInterval = 0,
+                               seriesID: String = "show", episodesStatus: Int = 200) {
+        let show = item(seriesID, type: "Series", ticks: 999_000_000, seriesID: seriesID)
+        let seasons = [item("season-1", type: "Season", seriesID: seriesID),
+                       item("season-2", type: "Season", season: 2, seriesID: seriesID)]
         BrowseProtocol.handler = { request in
             let path = request.url!.path
             if path.hasSuffix("/Seasons") { return .init(body: ["Items": seasons, "TotalRecordCount": seasons.count], delay: delay) }
-            if path.hasSuffix("/Episodes") { return .init(body: ["Items": episodes, "TotalRecordCount": episodes.count], delay: delay) }
+            if path.hasSuffix("/Episodes") {
+                return .init(status: episodesStatus, body: ["Items": episodes, "TotalRecordCount": episodes.count], delay: delay)
+            }
             if let episode = episodes.first(where: { $0["Id"] as? String == request.url!.lastPathComponent }) { return .init(body: episode) }
             return .init(body: show)
         }
@@ -283,6 +287,46 @@ final class BrowseNavigationTests: XCTestCase {
         await model.shutdown()
     }
 
+    func testRestartedContinuingCannotPickADefaultWhenKnownVersionsAreMissingOnline() async throws {
+        var launches: [(String?, Int64)] = []
+        let (model, connection) = makeModel(launch: { _, _, _, source, ticks in launches.append((source, ticks)) })
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory); BrowseProtocol.handler = nil }
+        var summary = item("movie", ticks: 900_000_000)
+        summary["MediaSources"] = [["Id": "cut-a"], ["Id": "cut-b"]]
+        let store = ContinuingCache(directory: directory)
+        store.save(.init(libraryIDs: ["library"], homeLibraryID: nil, items: [try decode(summary)]), scope: .all, for: connection)
+        await store.flush()
+        let reopened = await ContinuingCache(directory: directory).load(.all, for: connection)
+        let cached = try XCTUnwrap(reopened?.items.first)
+        XCTAssertTrue(cached.mediaSources.isEmpty && cached.requiresVersionReadback)
+        let incomplete = item("movie", ticks: 200_000_000)
+        BrowseProtocol.handler = { _ in .init(body: incomplete) }
+        model.resumeWatching(cached)
+        try await wait { model.resumeLoadingID == nil }
+        let pending = try XCTUnwrap(model.detail)
+        XCTAssertTrue(pending.requiresVersionReadback)
+        XCTAssertEqual(pending.userData.playbackPositionTicks, 200_000_000)
+        model.requestPlayback(pending)
+        XCTAssertFalse(model.launchingPlayback)
+        XCTAssertTrue(launches.isEmpty)
+
+        var fresh = item("movie", ticks: 300_000_000)
+        fresh["MediaSources"] = [["Id": "current"]]
+        BrowseProtocol.handler = { _ in .init(body: fresh) }
+        model.showDetail(pending)
+        try await wait { !model.detailLoading }
+        let confirmed = try XCTUnwrap(model.detail)
+        XCTAssertFalse(confirmed.requiresVersionReadback)
+        XCTAssertEqual(confirmed.mediaSources.map(\.id), ["current"])
+        model.requestPlayback(confirmed, mediaSourceID: "current")
+        try await wait { launches.count == 1 }
+        XCTAssertEqual(launches.first?.0, "current")
+        XCTAssertEqual(launches.first?.1, 300_000_000)
+        await model.shutdown()
+    }
+
     func testDirectDetailPreservesVersionChoiceUntilFreshSourcesReplaceIt() async throws {
         let (model, _) = makeModel()
         var summary = item("movie", ticks: 900_000_000)
@@ -410,7 +454,9 @@ final class BrowseNavigationTests: XCTestCase {
     func testDetailAndPreflightRejectDifferentTypeOrSeriesForSameItemID() async throws {
         var launches = 0
         let (model, _) = makeModel(launch: { _, _, _, _, _ in launches += 1 })
-        let episode = item("e1", type: "Episode")
+        var episode = item("e1", type: "Episode")
+        episode["ParentId"] = "season-1"
+        let original = try decode(episode)
         installSeries(episodes: [episode])
         model.showDetail(try decode(item("show", type: "Series")))
         try await wait { !model.seriesLoading && !model.detailLoading }
@@ -418,8 +464,20 @@ final class BrowseNavigationTests: XCTestCase {
         unknownParent.seriesID = nil
         var otherSeries = episode
         otherSeries["SeriesId"] = "foreign"
-        for (summary, wrong) in [(unknownParent, otherSeries), (try decode(episode), otherSeries),
-                                 (try decode(episode), item("e1")), (try decode(item("e1")), episode)] {
+        var mismatches = [(unknownParent, otherSeries), (original, otherSeries),
+                          (original, item("e1")), (try decode(item("e1")), episode)]
+        // A server may reuse an ID within the same series. Each conflicting
+        // season or episode field is sufficient even when all others agree.
+        let reassigned: [(String, Any)] = [
+            ("SeasonId", "season-2"), ("ParentId", "season-2"),
+            ("ParentIndexNumber", 2), ("IndexNumber", 3)
+        ]
+        for (key, value) in reassigned {
+            var wrong = episode
+            wrong[key] = value
+            mismatches.append((original, wrong))
+        }
+        for (summary, wrong) in mismatches {
             model.errorMessage = nil
             BrowseProtocol.handler = { _ in .init(body: wrong) }
             model.resumeWatching(summary)
@@ -432,6 +490,56 @@ final class BrowseNavigationTests: XCTestCase {
             XCTAssertNotNil(model.errorMessage)
             XCTAssertEqual(model.detail, summary)
         }
+
+        // Omitted fields are common on detail endpoints and are not a conflict.
+        var partial = episode
+        for (key, _) in reassigned { partial[key] = nil }
+        partial["Name"] = "Fresh title"
+        model.errorMessage = nil
+        BrowseProtocol.handler = { _ in .init(body: partial) }
+        model.showDetail(original)
+        try await wait { !model.detailLoading }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.detail?.name, "Fresh title")
+        // A partial read must not erase the identity needed by the next refresh.
+        let refreshed = try XCTUnwrap(model.detail)
+        let renumbered = item("e1", type: "Episode", episode: 3)
+        BrowseProtocol.handler = { _ in .init(body: renumbered) }
+        model.showDetail(refreshed)
+        try await wait { !model.detailLoading }
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(model.detail?.name, "Fresh title")
+        model.errorMessage = nil
+        BrowseProtocol.handler = { _ in .init(body: partial) }
+        model.requestEpisodePlayback(original, fromBeginning: true)
+        try await wait { model.resumeLoadingID == nil && !model.launchingPlayback }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(launches, 1)
+        await model.shutdown()
+    }
+
+    func testCombinedEpisodeKeepsKnownEndAcrossPartialDetailAndRejectsChangedRange() async throws {
+        let (model, _) = makeModel()
+        var combined = item("e2", type: "Episode", episode: 2)
+        combined["IndexNumberEnd"] = 3
+        var sparse = combined
+        sparse.removeValue(forKey: "IndexNumberEnd")
+        sparse["Name"] = "Episodes 2–3"
+        BrowseProtocol.handler = { _ in .init(body: sparse) }
+        model.showDetail(try decode(combined))
+        try await wait { !model.detailLoading }
+        let refreshed = try XCTUnwrap(model.detail)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(refreshed.name, "Episodes 2–3")
+        XCTAssertEqual(refreshed.indexNumberEnd, 3)
+
+        var changed = combined
+        changed["IndexNumberEnd"] = 4
+        BrowseProtocol.handler = { _ in .init(body: changed) }
+        model.showDetail(refreshed)
+        try await wait { !model.detailLoading }
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(model.detail, refreshed)
         await model.shutdown()
     }
 
@@ -810,6 +918,348 @@ final class BrowseNavigationTests: XCTestCase {
         model.goBackFromDetail()
         XCTAssertNil(model.detail); XCTAssertEqual(model.page, "library")
         XCTAssertEqual(model.query, "needle"); XCTAssertEqual(model.filterYear, 2025); XCTAssertTrue(model.favoritesOnly)
+    }
+
+    func testAllEpisodesHistoryReusesLiveSequenceAndRestoresEachSeasonAndPreview() async throws {
+        let (model, _) = makeModel()
+        let rows = (1...12).map { item("second-\($0)", type: "Episode", season: 2, episode: $0) }
+        installSeries(episodes: [item("first", type: "Episode")] + rows)
+        let respond = try XCTUnwrap(BrowseProtocol.handler)
+        let requests = BrowseRequestRecorder()
+        BrowseProtocol.handler = { request in
+            requests.record(request.url!.path)
+            return respond(request)
+        }
+        model.showDetail(try decode(item("show", type: "Series")), fromHero: true)
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        model.selectSeason("season-2")
+        model.preview(try XCTUnwrap(model.episodes.last))
+        model.showAllEpisodes()
+        model.selectSeason("season-1")
+        let initialRequests = requests.paths
+        for _ in 0..<2 {
+            model.navigateBack()
+            XCTAssertFalse(model.seriesLoading || model.detailLoading)
+            try await wait { !model.seriesLoading && !model.detailLoading }
+            XCTAssertEqual(model.selectedSeasonID, "season-2")
+            XCTAssertEqual(model.seriesPresentation.batch, 1)
+            XCTAssertEqual(model.previewEpisode?.id, "second-12")
+            XCTAssertFalse(model.seriesPresentation.showsAll)
+            XCTAssertTrue(model.detailFromHero)
+            model.navigateForward()
+            XCTAssertFalse(model.seriesLoading || model.detailLoading)
+            try await wait { !model.seriesLoading && !model.detailLoading }
+            XCTAssertTrue(model.seriesPresentation.showsAll)
+            XCTAssertEqual(model.selectedSeasonID, "season-1")
+            XCTAssertEqual(model.episodes.map(\.id), ["first"])
+            XCTAssertNil(model.previewEpisode)
+        }
+        XCTAssertEqual(requests.paths, initialRequests, "Opening the same show's grid must not re-fetch the whole show")
+        await model.shutdown()
+    }
+
+    func testGridHistoryCannotRestoreAnEpisodeReassignedOnRefreshOrAfterRevocation() async throws {
+        let (model, _) = makeModel()
+        model.libraries = [.init(id: "library", name: "Shows")]
+        model.selectedLibraryID = "library"
+        let series = try decode(item("show", type: "Series"))
+        let first = item("first", type: "Episode")
+        installSeries(episodes: [first, item("same", type: "Episode", season: 2, episode: 12)])
+        model.showDetail(series)
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        model.selectSeason("season-2")
+        model.preview(try XCTUnwrap(model.episodes.first))
+        model.showAllEpisodes()
+        model.selectSeason("season-1")
+        installSeries(episodes: [first, item("same", type: "Episode", season: 2, episode: 5)])
+        model.showDetail(series)
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        model.navigateBack()
+        XCTAssertEqual(model.selectedSeasonID, "season-2")
+        XCTAssertEqual(model.episodes.first?.indexNumber, 5)
+        XCTAssertNil(model.previewEpisode, "An id reused for a different episode cannot inherit the old preview")
+        XCTAssertTrue(model.canNavigateForward)
+        model.libraries = []
+        model.navigateForward()
+        XCTAssertFalse(model.canNavigateForward)
+        XCTAssertNil(model.detail)
+        XCTAssertTrue(model.episodes.isEmpty)
+        await model.shutdown()
+    }
+
+    func testViewAllFromStandaloneEpisodeUsesItsSeasonOrAllForUnresolvedMembership() async throws {
+        let target = item("source", type: "Episode", season: 2)
+        var orphan = target
+        orphan["SeasonId"] = nil
+        orphan["ParentIndexNumber"] = nil
+        for (rows, expected) in [([target], "season-2"), ([orphan], ""), ([], "")] {
+            let (model, _) = makeModel()
+            installSeries(episodes: [item("first", type: "Episode")] + rows)
+            let episode = try decode(target)
+            model.detail = episode
+            model.showSeries(for: episode) { series in model.showDetail(series) }
+            try await wait { model.detail?.id == "show" && !model.seriesLoading && !model.detailLoading }
+            XCTAssertTrue(model.seriesPresentation.showsAll)
+            XCTAssertEqual(model.selectedSeasonID, expected)
+            XCTAssertEqual(model.episodes.count, expected.isEmpty ? rows.count + 1 : rows.count)
+            XCTAssertEqual(model.detailBackTargetID, episode.id)
+            await model.shutdown()
+        }
+    }
+
+    func testStandaloneEpisodeRetryResolvesItsSeasonOnlyAfterVerifyingTheNewEpisode() async throws {
+        let source = item("source", type: "Episode", season: 2, episode: 5)
+        for number in [5, 6] {
+            let (model, _) = makeModel()
+            installSeries(episodes: [], episodesStatus: 500)
+            let episode = try decode(source)
+            model.detail = episode
+            model.showSeries(for: episode) { model.showDetail($0) }
+            try await wait { model.detail?.id == "show" && !model.seriesLoading && !model.detailLoading }
+            XCTAssertNotNil(model.seriesError)
+            XCTAssertTrue(model.episodes.isEmpty)
+
+            installSeries(episodes: [item("first", type: "Episode"),
+                                     item("source", type: "Episode", season: 2, episode: number)])
+            model.showDetail(try XCTUnwrap(model.detail)) // 重新加载分集
+            try await wait { !model.seriesLoading && !model.detailLoading }
+            XCTAssertNil(model.seriesError)
+            XCTAssertTrue(model.seriesPresentation.showsAll)
+            XCTAssertEqual(model.selectedSeasonID, number == 5 ? "season-2" : "")
+            XCTAssertEqual(model.episodes.map(\.id), number == 5 ? ["source"] : ["first", "source"])
+            await model.shutdown()
+        }
+    }
+
+    func testStandaloneEpisodeSeasonSurvivesBackAndForwardBeforeEpisodesArrive() async throws {
+        let (model, _) = makeModel()
+        let source = item("source", type: "Episode", season: 2, episode: 5)
+        installSeries(episodes: [item("first", type: "Episode"), source])
+        let respond = try XCTUnwrap(BrowseProtocol.handler)
+        let requests = BrowseRequestRecorder()
+        BrowseProtocol.handler = { request in
+            var reply = respond(request)
+            if request.url!.path.hasSuffix("/Episodes") {
+                requests.record(request.url!.path)
+                if requests.paths.count == 1 { reply.delay = 5 }
+            }
+            return reply
+        }
+        let episode = try decode(source)
+        model.detail = episode
+        model.showSeries(for: episode) { model.showDetail($0) }
+        try await wait { requests.paths.count == 1 && !model.detailLoading }
+        XCTAssertTrue(model.seriesLoading)
+        model.navigateBack()
+        XCTAssertEqual(model.detail?.id, "source")
+        model.navigateForward()
+        try await wait { model.detail?.id == "show" && !model.seriesLoading && !model.detailLoading }
+        XCTAssertEqual(requests.paths.count, 2)
+        XCTAssertTrue(model.seriesPresentation.showsAll)
+        XCTAssertEqual(model.selectedSeasonID, "season-2")
+        XCTAssertEqual(model.episodes.map(\.id), ["source"])
+        await model.shutdown()
+    }
+
+    func testExplicitAllSeasonsOverridesTheStandaloneEpisodeOnRetryAndForward() async throws {
+        let (model, _) = makeModel()
+        let source = item("source", type: "Episode", season: 2, episode: 5)
+        installSeries(episodes: [item("first", type: "Episode"), source])
+        let episode = try decode(source)
+        model.detail = episode
+        model.showSeries(for: episode) { model.showDetail($0) }
+        try await wait { model.detail?.id == "show" && !model.seriesLoading && !model.detailLoading }
+        XCTAssertEqual(model.selectedSeasonID, "season-2")
+        model.selectSeason("")
+        installSeries(episodes: [], episodesStatus: 500)
+        model.showDetail(try XCTUnwrap(model.detail))
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        XCTAssertNotNil(model.seriesError)
+        installSeries(episodes: [item("first", type: "Episode"), source])
+        model.showDetail(try XCTUnwrap(model.detail))
+        try await wait { !model.seriesLoading && !model.detailLoading }
+        XCTAssertEqual(model.selectedSeasonID, "")
+        XCTAssertEqual(model.episodes.map(\.id), ["first", "source"])
+        model.navigateBack()
+        model.navigateForward()
+        try await wait { model.detail?.id == "show" && !model.seriesLoading && !model.detailLoading }
+        XCTAssertEqual(model.selectedSeasonID, "")
+        XCTAssertEqual(model.episodes.map(\.id), ["first", "source"])
+        await model.shutdown()
+    }
+
+    func testRetryingReturnFromEpisodeRevalidatesTheSeasonAndPreview() async throws {
+        let source = item("source", type: "Episode", season: 2, episode: 5)
+        for number in [5, 6] {
+            let (model, _) = makeModel()
+            installSeries(episodes: [item("first", type: "Episode"), source])
+            model.showDetail(try decode(item("show", type: "Series")))
+            try await wait { !model.seriesLoading && !model.detailLoading }
+            model.selectSeason("season-2")
+            let episode = try XCTUnwrap(model.episodes.first)
+            model.preview(episode)
+            model.showDetail(episode)
+            try await wait { !model.detailLoading }
+            installSeries(episodes: [], episodesStatus: 500)
+            model.navigateBack()
+            try await wait { !model.seriesLoading && !model.detailLoading }
+            XCTAssertNotNil(model.seriesError)
+            XCTAssertNil(model.previewEpisode)
+            XCTAssertNil(model.seriesPlaybackCandidate)
+            installSeries(episodes: [item("first", type: "Episode"),
+                                     item("source", type: "Episode", season: 2, episode: number)])
+            model.showDetail(try XCTUnwrap(model.detail))
+            try await wait { !model.seriesLoading && !model.detailLoading }
+            XCTAssertEqual(model.selectedSeasonID, "season-2")
+            XCTAssertEqual(model.previewEpisode?.id, number == 5 ? "source" : nil)
+            await model.shutdown()
+        }
+    }
+
+    func testUnresolvedEpisodeSeasonDoesNotCarryOverToAnotherSeriesOrAccount() async throws {
+        for nextSeriesID in ["other-show", "show"] {
+            let (model, _) = makeModel()
+            installSeries(episodes: [], episodesStatus: 500)
+            let source = item("source", type: "Episode", season: 2, episode: 5)
+            let episode = try decode(source)
+            model.detail = episode
+            model.showSeries(for: episode) { model.showDetail($0) }
+            try await wait { model.detail?.id == "show" && !model.seriesLoading && !model.detailLoading }
+            XCTAssertNotNil(model.seriesError)
+
+            if nextSeriesID == "show" { model.saved.connections[0].userID = "replacement" }
+            let rows = [item("first", type: "Episode", seriesID: nextSeriesID),
+                        item("source", type: "Episode", season: 2, episode: 5, seriesID: nextSeriesID)]
+            installSeries(episodes: rows, seriesID: nextSeriesID)
+            model.showDetail(try decode(item(nextSeriesID, type: "Series", seriesID: nextSeriesID)))
+            try await wait { !model.seriesLoading && !model.detailLoading }
+            XCTAssertNil(model.seriesError)
+            XCTAssertEqual(model.selectedSeasonID, "season-1")
+            XCTAssertEqual(model.episodes.map(\.id), ["first"])
+            XCTAssertFalse(model.seriesPresentation.showsAll)
+            await model.shutdown()
+        }
+    }
+
+    func testLateParentSeriesLookupCannotNavigateAReplacementAccountWithTheSameConnectionID() async throws {
+        let (model, _) = makeModel()
+        let episode = try decode(item("episode", type: "Episode", season: 2))
+        let show = item("show", type: "Series")
+        let requests = BrowseRequestRecorder()
+        BrowseProtocol.handler = { request in
+            requests.record(request.url!.path)
+            return .init(body: show, delay: 0.15)
+        }
+        model.detail = episode
+        var committed = false
+        model.showSeries(for: episode) { _ in committed = true }
+        try await wait { !requests.paths.isEmpty }
+        model.saved.connections[0].userID = "replacement"
+        try await wait { !model.detailLoading }
+        XCTAssertFalse(committed)
+        XCTAssertEqual(requests.paths.count, 1)
+        XCTAssertFalse(model.seriesPresentation.showsAll)
+        await model.shutdown()
+    }
+
+    func testParentSeriesReadbackIgnoresLateSuccessAndDenialAfterAccountReplacement() async throws {
+        for status in [200, 403] {
+            let (model, _) = makeModel()
+            let episode = try decode(item("source", type: "Episode", season: 2))
+            let show = item("show", type: "Series")
+            let oldRow = item("previous-account-only", type: "Episode", season: 2)
+            var stale = show
+            stale["Name"] = "Previous account"
+            let requests = BrowseRequestRecorder()
+            BrowseProtocol.handler = { request in
+                let path = request.url!.path
+                if path.hasSuffix("/Episodes") {
+                    return .init(body: ["Items": [oldRow], "TotalRecordCount": 1], delay: 0.2)
+                }
+                guard path.hasSuffix("/show") else { return .init(body: ["Items": [], "TotalRecordCount": 0]) }
+                requests.record(path)
+                if requests.paths.count == 1 { return .init(body: show) }
+                return .init(status: status, body: stale, delay: 0.2)
+            }
+            model.detail = episode
+            model.showSeries(for: episode) { model.showDetail($0) }
+            try await wait { requests.paths.count == 2 }
+            XCTAssertTrue(model.detailLoading)
+            model.saved.connections[0].userID = "replacement"
+            try await wait { !model.detailLoading && !model.seriesLoading }
+            XCTAssertEqual(model.detail?.name, "show", "A late response cannot change or dismiss the current detail")
+            XCTAssertTrue(model.episodes.isEmpty)
+            XCTAssertNil(model.errorMessage)
+            await model.shutdown()
+        }
+    }
+
+    func testRenamingTheConnectionDoesNotDropPendingSeriesAndDetailResponses() async throws {
+        let (model, _) = makeModel()
+        installSeries(episodes: [item("same", type: "Episode")], delay: 0.15)
+        let respond = try XCTUnwrap(BrowseProtocol.handler)
+        let requests = BrowseRequestRecorder()
+        BrowseProtocol.handler = { request in
+            requests.record(request.url!.path)
+            var reply = respond(request)
+            reply.delay = 0.15
+            return reply
+        }
+        model.showDetail(try decode(item("show", type: "Series")))
+        try await wait { requests.paths.count == 3 }
+        model.saved.connections[0].name = "Renamed server"
+        try await wait { !model.detailLoading && !model.seriesLoading }
+        XCTAssertEqual(model.detail?.userData.playbackPositionTicks, 999_000_000)
+        XCTAssertEqual(model.episodes.map(\.id), ["same"])
+        await model.shutdown()
+    }
+
+    func testSigningInAgainRetiresPendingSeriesRequestsAndAllowsANewVisit() async throws {
+        let (model, connection) = makeModel()
+        let series = try decode(item("show", type: "Series"))
+        let requests = BrowseRequestRecorder()
+        BrowseProtocol.handler = { request in
+            requests.record(request.url!.path)
+            return .init(status: 403, body: [:], delay: 0.2)
+        }
+        model.showDetail(series)
+        try await wait { requests.paths.count == 3 }
+        BrowseProtocol.handler = { _ in .init(body: ["Items": [], "TotalRecordCount": 0]) }
+        try model.add(.init(connection: connection, token: "replacement"), libraryIDs: connection.libraryIDs,
+                      name: connection.name)
+        XCTAssertEqual(model.connection, connection)
+        XCTAssertNil(model.detail)
+        XCTAssertFalse(model.detailLoading || model.seriesLoading)
+        try await wait { !model.loading && !model.continuingLoading }
+        installSeries(episodes: [item("fresh", type: "Episode")], delay: 0.25)
+        model.showDetail(series)
+        try await wait { !model.detailLoading && !model.seriesLoading }
+        XCTAssertEqual(model.detail?.id, "show")
+        XCTAssertEqual(model.episodes.map(\.id), ["fresh"])
+        XCTAssertNil(model.errorMessage)
+        await model.shutdown()
+    }
+
+    func testReturningFromNestedEpisodeRechecksThePreviewAgainstTheReloadedSeason() async throws {
+        for number in [12, 5] {
+            let (model, _) = makeModel()
+            let rows = (1...12).map { item("e\($0)", type: "Episode", season: 2, episode: $0) }
+            installSeries(episodes: rows)
+            model.showDetail(try decode(item("show", type: "Series")))
+            try await wait { !model.detailLoading && !model.seriesLoading }
+            model.selectSeason("season-2")
+            model.preview(try XCTUnwrap(model.episodes.last))
+            XCTAssertEqual(model.seriesPresentation.batch, 1)
+            model.showDetail(try XCTUnwrap(model.episodes.first))
+            try await wait { !model.detailLoading }
+            installSeries(episodes: [item("e12", type: "Episode", season: 2, episode: number)])
+            model.navigateBack()
+            try await wait { !model.detailLoading && !model.seriesLoading }
+            XCTAssertEqual(model.selectedSeasonID, "season-2")
+            XCTAssertEqual(model.seriesPresentation.batch, 0)
+            XCTAssertEqual(model.previewEpisode?.id, number == 12 ? "e12" : nil)
+            await model.shutdown()
+        }
     }
 
     func testViewAllEpisodesReturnsToExistingSeriesWithoutNavigationLoop() async throws {

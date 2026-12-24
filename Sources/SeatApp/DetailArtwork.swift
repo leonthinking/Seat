@@ -6,7 +6,12 @@ struct DetailArtworkAppearance: Equatable {
     let colorField: NSImage?
     let isLight: Bool
     var blurredBackground: NSImage? = nil
-    var toolbarTint: Color? = nil
+    var titleBand: ToolbarTitleBand?
+    var heroPalette: FilmHeroPalette?
+    var heroHeading: SeatChromeRGB?
+    var supportingField: NSImage?
+    // The pinned title initially sits over the sharp, ungraded picture.
+    var toolbarAppearance: Self { heroPalette?.original ?? self }
     var hasArtwork: Bool { colorField != nil }
     static let neutral = Self(colorField: nil, isLight: false)
 
@@ -25,60 +30,45 @@ struct DetailArtworkAppearance: Equatable {
 
     /// A film's sharp and blurred layers use the same text polarity across pages.
     static func heroField(from blur: NSImage) -> Self {
-        readableField(from: blur, maximumDimension: 64, liftShadows: true)
+        readableField(from: blur, maximumDimension: 64, cinematic: true)
     }
 
-    static func readableField(from image: NSImage, maximumDimension: Int, liftShadows: Bool = false) -> Self {
+    static func readableField(from image: NSImage, maximumDimension: Int, cinematic: Bool = false) -> Self {
         guard let samples = ArtworkColorSamples(image: image, maximumDimension: maximumDimension),
               samples.hasVisiblePixels else { return .neutral }
         let luminance = samples.pixels.reduce(0) { $0 + $1.relativeLuminance } / Double(samples.pixels.count)
         let isLight = luminance >= 0.19
-        func readable(_ sample: SeatChromeRGB) -> SeatChromeRGB {
-            if isLight { return lightBackground(sample) }
-            let dark = darkBackground(sample)
-            guard liftShadows else { return dark }
-            // Gently open near-black areas without washing out saturated tones.
-            let floor = 0.095 * max(0, 1 - max(dark.red, dark.green, dark.blue) / 0.32)
-            return SeatChromeRGB(red: dark.red + floor, green: dark.green + floor, blue: dark.blue + floor)
+        let contrast = FilmHeroContrast(isLight: isLight)
+        let field = samples.image { sample in
+            if cinematic || isLight { return contrast.color(sample) }
+            return sample.limitingLuminance(to: maximumDarkLuminance)
         }
-        guard let field = samples.image(mapping: readable) else { return .neutral }
-        // Small native toolbar labels need more contrast than the heading,
-        // especially where the picture under the glass is locally white.
-        let top = readable(samples.toolbarSample)
-        let tint = isLight ? top : top.limitingLuminance(to: 0.032)
-        return Self(colorField: field, isLight: isLight,
-                    toolbarTint: Color(.sRGB, red: tint.red, green: tint.green, blue: tint.blue))
+        guard let field else { return .neutral }
+        var result = Self(colorField: field, isLight: isLight,
+                          titleBand: cinematic ? samples.titleBand(darkInk: isLight) : nil)
+        if cinematic { result.heroPalette = FilmHeroPalette(samples: samples, original: result) }
+        return result
+    }
+
+    @MainActor func reading(ink: PosterCache.LogoInk?) -> Self {
+        guard let heroPalette else { return self }
+        let contrast = FilmHeroContrast(isLight: heroPalette.original.isLight, ink: ink)
+        return heroPalette.reading(self, contrast: contrast)
     }
 
     func applying(_ policy: HomeAtmospherePolicy) -> Self {
         policy.showsArtwork ? self : .neutral
     }
 
-    private static func lightBackground(_ sample: SeatChromeRGB) -> SeatChromeRGB {
-        // A minimum weighted sRGB brightness is preserved by interpolation. It
-        // therefore protects dark labels even between two very different hues.
-        let luma = 0.2126 * sample.red + 0.7152 * sample.green + 0.0722 * sample.blue
-        guard luma < 0.63 else { return sample }
-        let white = (0.63 - luma) / (1 - luma)
-        return SeatChromeRGB(red: sample.red + (1 - sample.red) * white,
-                                green: sample.green + (1 - sample.green) * white,
-                                blue: sample.blue + (1 - sample.blue) * white)
-    }
+    static let minimumLightBrightness = 0.63
 
     static let maximumDarkLuminance = 0.095
-
-    private static func darkBackground(_ sample: SeatChromeRGB) -> SeatChromeRGB {
-        // Scaling linear light preserves hue and sets an explicit luminance
-        // ceiling for light text across the entire field, including bright patches.
-        sample.limitingLuminance(to: maximumDarkLuminance)
-    }
 }
 
 /// Keep the validated preview opaque underneath both incoming layers.
 struct DetailArtworkUpgrade {
     let image: NSImage
-    let field: NSImage
-    let changesTone: Bool
+    let previous: DetailArtworkAppearance
     let progress: Double
 }
 
@@ -86,17 +76,36 @@ struct DetailArtwork {
     let poster: NSImage?
     let posterPending: Bool
     let landscape: NSImage?
-    let appearance: DetailArtworkAppearance
+    var appearance: DetailArtworkAppearance
     var titleArt: PosterCache.Entry?
     var logo: NSImage? { titleArt?.image }
     var upgrade: DetailArtworkUpgrade?
     var landscapePending = false
 
-    // During a change of polarity the incoming copy can initially match the
-    // previous field. Fade its local backing out as the matching field arrives.
-    var copyOutline: Color {
-        guard let upgrade, upgrade.changesTone else { return .clear }
-        return (appearance.isLight ? Color.white : .black).opacity(1 - upgrade.progress)
+    var changesCopyTone: Bool {
+        guard let previous = upgrade?.previous else { return false }
+        return previous.isLight != appearance.isLight
+    }
+
+    func toolbarStyle(itemID: String, overPicture: Bool) -> ArtworkToolbarStyle {
+        // A logo can require the same field for two opposite pictures.
+        // The title bar still sees the original pictures during the dissolve.
+        let current = overPicture ? appearance.toolbarAppearance : appearance
+        let previous = overPicture ? upgrade?.previous.toolbarAppearance : upgrade?.previous
+        return ArtworkToolbarStyle(itemID: itemID, appearance: current,
+                                   changingTone: previous.map { $0.isLight != current.isLight } ?? false)
+    }
+
+    /// Keep the unmodified picture for the sidebar and window palette.
+    /// Only the reading area follows the actual text or logo colour.
+    @MainActor func reading(on retained: DetailArtworkAppearance) -> Self {
+        var reading = self
+        if landscape != nil {
+            reading.appearance = appearance.reading(ink: titleArt?.logoInk)
+        } else if !appearance.hasArtwork, retained.hasArtwork {
+            reading.appearance = retained
+        }
+        return reading
     }
 
     @MainActor var background: some View {
@@ -105,10 +114,12 @@ struct DetailArtwork {
                 if landscape != nil {
                     GeometryReader { viewport in
                         let height = FilmHeroLayout(viewport: viewport.size).canvasHeight
-                        if let previous = upgrade?.field {
-                            FilmHeroField(field: previous, size: viewport.size, canvasHeight: height)
+                        if let previous = upgrade?.previous.colorField {
+                            FilmHeroField(field: previous, size: viewport.size, canvasHeight: height,
+                                          supportingField: upgrade?.previous.supportingField)
                         }
-                        FilmHeroField(field: field, size: viewport.size, canvasHeight: height)
+                        FilmHeroField(field: field, size: viewport.size, canvasHeight: height,
+                                      palette: appearance.heroPalette, supportingField: appearance.supportingField)
                             .opacity(upgrade?.progress ?? 1)
                     }
                 } else {
@@ -135,9 +146,20 @@ struct WindowArtworkPalette: Equatable {
     var sidebarSource: MediaArtworkSource?
     var isPreview = false
 
+    // Only the first preview can inherit both fields, unchanged, from the
+    // active slide. A request key alone cannot identify a sharper replacement.
+    func inheritsRecommendationPixels(from previous: Self?) -> Bool {
+        guard source == .detail, isPreview, var previous, previous.source == .recommendation,
+              !previous.isPreview, sidebarSource != nil, field === previous.field,
+              let sidebarField, sidebarField.image === previous.sidebarField?.image else { return false }
+        previous.source = .detail
+        previous.isPreview = true
+        return self == previous
+    }
+
     @MainActor func belongsToOpenDetail(in model: ApplicationModel) -> Bool {
         model.page != "servers" && model.detail?.id == itemID && accessRevision == model.windowArtworkRevision &&
-            scope == HomeArtworkScope(model: model, requiresLibrary: false)
+            scope == HomeArtworkScope.presentation(model: model)
     }
 }
 
@@ -158,6 +180,7 @@ struct DetailArtworkHost<Content: View>: View {
     let policyOverride: HomeAtmospherePolicy?
     private let presentationScope: HomeArtworkScope?
     private let accessRevision: UUID
+    private let fromHero: Bool
     @ViewBuilder var content: (DetailArtwork) -> Content
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -166,6 +189,8 @@ struct DetailArtworkHost<Content: View>: View {
     @State private var landscape: LoadedArtwork?
     @State private var fadingFrom: LoadedArtwork?
     @State private var upgradeProgress = 1.0
+    @State private var backdropRetry = 0
+    @State private var withdrawnPortrait: (key: String, grant: UUID)?
 
     private struct LoadedArtwork {
         let key: String
@@ -184,8 +209,10 @@ struct DetailArtworkHost<Content: View>: View {
         self.model = model
         self.item = item
         self.policyOverride = policyOverride
-        self.presentationScope = HomeArtworkScope(model: model, requiresLibrary: false)
+        self.presentationScope = HomeArtworkScope.presentation(model: model)
         self.accessRevision = model.windowArtworkRevision
+        // A departing detail outlives the model's navigation flags during Back.
+        self.fromHero = model.detailFromHero
         self.content = content
         // Seed only when this detail is mounted, before its first body pass.
         // A late image from the hidden carousel must never change the detail.
@@ -210,7 +237,7 @@ struct DetailArtworkHost<Content: View>: View {
 
     private var ownsPresentation: Bool {
         accessRevision == model.windowArtworkRevision && presentationScope != nil &&
-            presentationScope == HomeArtworkScope(model: model, requiresLibrary: false)
+            presentationScope == HomeArtworkScope.presentation(model: model)
     }
 
     var body: some View {
@@ -235,15 +262,15 @@ struct DetailArtworkHost<Content: View>: View {
                                                increasedContrast: contrast == .increased, reduceMotion: reduceMotion)
     }
 
-    private func upgrade(for backdrop: LoadedArtwork?) -> DetailArtworkUpgrade? {
+    private func upgrade(for backdrop: LoadedArtwork?, ink: PosterCache.LogoInk?) -> DetailArtworkUpgrade? {
         guard policy.allowsAnimation, let previous = fadingFrom, let backdrop,
               previous.scope == backdrop.scope, previous.itemID == backdrop.itemID,
               previous.accessRevision == backdrop.accessRevision,
-              let entry = previous.entry, let field = previous.appearance.colorField,
+              let entry = previous.entry,
               item.artworkSources(for: .detailBackdrop).contains(entry.source) else { return nil }
-        return DetailArtworkUpgrade(image: entry.image, field: field,
-                                    changesTone: previous.appearance.isLight != backdrop.appearance.isLight,
-                                    progress: upgradeProgress)
+        let from = previous.appearance.reading(ink: ink)
+        guard from.hasArtwork else { return nil }
+        return DetailArtworkUpgrade(image: entry.image, previous: from, progress: upgradeProgress)
     }
 
     private var detailWithArtwork: some View {
@@ -251,17 +278,23 @@ struct DetailArtworkHost<Content: View>: View {
         let landscapeWidth = MediaArtworkRole.detailBackdrop.maximumWidth
         let landscapeKey = policy.showsArtwork
             ? MediaPoster.requestKey(model: model, item: item, role: .detailBackdrop, requestWidth: landscapeWidth) : nil
-        let portrait = poster?.key == posterKey ? poster : nil
+        // A wide Primary can also be the compact poster. A smaller cached
+        // rendition of a withdrawn image cannot serve as its own fallback.
+        let withdrawn = withdrawnPortrait?.key == posterKey && withdrawnPortrait?.grant == accessRevision
+        let portrait = !withdrawn && poster?.key == posterKey ? poster : nil
         let backdrop = currentBackdrop(for: landscapeKey)
         let hasBackdrop = backdrop?.appearance.hasArtwork == true
+        // The cinematic header never displays a portrait. Include availability
+        // in the task identity so losing the backdrop starts even an unchanged
+        // fallback key. Ordinary details still race the two requests.
+        let portraitTask = withdrawn || (fromHero && hasBackdrop) ? nil : posterKey
         let appearance = ((hasBackdrop ? backdrop?.appearance : portrait?.appearance) ?? .neutral).applying(policy)
-        let blend = upgrade(for: backdrop)
-        let target = blend == nil ? nil : backdrop?.entry.map(ObjectIdentifier.init)
+        let target = fadingFrom == nil ? nil : backdrop?.entry.map(ObjectIdentifier.init)
         return FilmLogoHost(model: model, item: item, hasBackdrop: hasBackdrop && !model.seriesPresentation.showsAll) { logo in
             content(DetailArtwork(poster: portrait?.image,
-                                  posterPending: portrait == nil && !item.artworkSources(for: .poster).isEmpty,
+                                  posterPending: !withdrawn && portrait == nil && !item.artworkSources(for: .poster).isEmpty,
                                   landscape: hasBackdrop ? backdrop?.image : nil,
-                                  appearance: appearance, titleArt: logo, upgrade: blend,
+                                  appearance: appearance, titleArt: logo, upgrade: upgrade(for: backdrop, ink: logo?.logoInk),
                                   landscapePending: policy.showsArtwork && backdrop == nil
                                      && !item.artworkSources(for: .detailBackdrop).isEmpty))
         }
@@ -274,8 +307,15 @@ struct DetailArtworkHost<Content: View>: View {
                                      isPreview: backdrop?.sidebarField != nil && backdrop?.key != landscapeKey))
                 }
             }
-            .task(id: posterKey) { await load(.poster, width: 600, key: posterKey) }
-            .task(id: landscapeKey.map { [$0, accessRevision.uuidString] }) {
+            .task(id: portraitTask) {
+                guard let portraitTask, !fromHero || model.detail?.id == item.id else { return }
+                await load(.poster, width: 600, key: portraitTask)
+            }
+            .onChange(of: model.manualArtworkRefresh) { _, revision in
+                guard model.detail?.id == item.id, backdrop?.entry == nil || backdrop?.entry?.isPreview == true else { return }
+                backdropRetry = revision
+            }
+            .task(id: landscapeKey.map { [$0, accessRevision.uuidString, String(backdropRetry)] }) {
                 if let landscapeKey { await load(.detailBackdrop, width: landscapeWidth, key: landscapeKey) }
             }
             .task(id: target) {
@@ -302,16 +342,24 @@ struct DetailArtworkHost<Content: View>: View {
         }
         // Never trade a visible Backdrop for a lower-priority Thumb just
         // because the larger rendition is unavailable.
-        let visible = role == .detailBackdrop ? currentBackdrop(for: key)?.entry?.source : nil
+        let displayed = role == .detailBackdrop ? currentBackdrop(for: key)?.entry : nil
+        let visible = displayed?.source
         var entry: PosterCache.Entry?
         var denied = false
         if !sources.isEmpty, let connection = model.connection, let client = try? model.client(for: connection) {
             do {
                 entry = try await PosterCache.shared.requestEntry(key: key, sources: sources, client: client,
                                                                   role: role, requestWidth: width, through: visible)
+                // Exhausting all sources (404, 410 or invalid pixels) is a
+                // failed verification, not a transient transport outage.
+                denied = displayed?.isPreview == true && entry == nil
             } catch MediaServerError.httpStatus(let status) where status == 401 || status == 403 {
                 denied = true
-            } catch { entry = nil }
+            } catch {
+                // A disk preview can cross the navigation boundary before its
+                // own verification finishes. Preserve it only on transient errors.
+                denied = displayed?.isPreview == true && !ServerBrowseFeed.canRetainSnapshot(after: error)
+            }
         }
         guard !Task.isCancelled, ownsPresentation,
               MediaPoster.requestKey(model: model, item: item, role: role, requestWidth: width) == key else { return }
@@ -323,8 +371,17 @@ struct DetailArtworkHost<Content: View>: View {
         switch role {
         case .poster: poster = loaded
         case .detailBackdrop, .landscape:
+            if denied, let previewKey = displayed?.previewKey {
+                model.continuingCache?.removeArtwork(previewKey)
+            }
             if denied, let visible, model.detail?.artworkSources(for: role) == sources {
+                if item.artworkSources(for: .poster).first == visible {
+                    let key = MediaPoster.requestKey(model: model, item: item, role: .poster, requestWidth: 600)
+                    withdrawnPortrait = (key, accessRevision)
+                }
                 model.withdrawBackdropPalette(itemID: item.id, source: visible)
+            } else if let entry, withdrawnPortrait != nil, item.artworkSources(for: .poster).first == entry.source {
+                withdrawnPortrait = nil
             }
             // A failed upgrade must not discard an already usable image.
             if denied || appearance.hasArtwork || currentBackdrop(for: key)?.appearance.hasArtwork != true {

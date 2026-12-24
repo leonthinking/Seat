@@ -25,7 +25,8 @@ private func navigationTitles<Item: Identifiable>(_ items: [Item], name: KeyPath
 }
 
 extension ApplicationModel {
-    var libraryTitles: [String: String] { navigationTitles(libraries, name: \.name) { $0 } }
+    var libraryTitles: [String: String] { navigationTitles(libraryDisplayLibraries, name: \.name) { $0 } }
+    var homeLibraryTitles: [String: String] { navigationTitles(homeDisplayLibraries, name: \.name) { $0 } }
     var serverTitles: [UUID: String] { navigationTitles(saved.connections, name: \.name) { $0.uuidString } }
 
     func libraryTitle(_ library: MediaLibrary) -> String { libraryTitles[library.id] ?? library.name }
@@ -59,12 +60,12 @@ struct ToolbarGoMenu: View {
                 Section("按类型浏览") { routes(SeatNavigationEntry.types) }
                 Section("我的片库") {
                     let titles = model.libraryTitles
-                    ForEach(model.libraries) { library in
+                    ForEach(model.libraryDisplayLibraries) { library in
                         Button(titles[library.id] ?? library.name, systemImage: "folder") {
                             model.navigate(to: "library", libraryID: library.id)
                         }
                     }
-                    if model.libraries.isEmpty {
+                    if model.libraryDisplayLibraries.isEmpty {
                         Button(model.libraryListPending ? "正在读取片库…" : "选择片库", systemImage: "folder.badge.plus") {
                             model.reauthenticate = model.connection
                             model.showLogin = true
@@ -83,17 +84,15 @@ struct ToolbarGoMenu: View {
             Button("管理服务器", systemImage: "externaldrive.connected.to.line.below") { model.navigate(to: "servers") }
             Button("设置", systemImage: "gearshape") { openSettings() }
         } label: {
-            HStack(spacing: 6) {
-                Text("前往")
-                Image(systemName: "chevron.down").font(.caption2.bold()).accessibilityHidden(true)
-            }
-            .frame(width: 68, height: 36)
-            .contentShape(Capsule())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("前往")
+            Text("前往").foregroundStyle(Color(nsColor: .textColor))
+                .frame(width: 70, height: 36).contentShape(Capsule())
         }
-        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
-        .toolbarMenuSurface()
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .navigationControlSize()
+        .frame(width: 70, height: 36)
+        .modifier(ToolbarCapsuleBackground(interactive: true))
         .accessibilityLabel("前往")
         .accessibilityValue(model.detail?.name ?? BrowseDestination(rawValue: model.page)?.title ?? "")
         .help("前往常用页面、片库、管理服务器或设置")
@@ -111,13 +110,14 @@ struct ToolbarGoMenu: View {
 struct HomeToolbarLibraryPicker: View {
     @ObservedObject var model: ApplicationModel
     let maxWidth: CGFloat
-    @Environment(\.colorScheme) private var colorScheme
+    let openLibrary: (String) -> Void
 
     var body: some View {
+        let titles = model.homeLibraryTitles
+        let selected = titles[model.homeDisplayLibraryID] ?? "选择片库"
+        let label = titles.isEmpty && model.libraryListPending ? "正在读取片库…" : selected
         Group {
-            if !model.libraries.isEmpty {
-                let titles = model.libraryTitles
-                let title = titles[model.selectedLibraryID].map { "当前片库 · \($0)" } ?? "选择片库"
+            if !model.homeDisplayLibraries.isEmpty {
                 Menu {
                     ForEach(model.libraries) { library in
                         Button {
@@ -131,58 +131,51 @@ struct HomeToolbarLibraryPicker: View {
                             }
                         }
                     }
-                    Divider()
+                    if !model.libraries.isEmpty { Divider() }
                     Button("打开当前片库", systemImage: "folder") {
-                        model.navigate(to: "library", libraryID: model.selectedLibraryID)
+                        openLibrary(model.homeDisplayLibraryID)
                     }
-                    .disabled(model.selectedLibrary == nil)
+                    .disabled(!model.hasDisplayHomeLibrary)
                 } label: {
-                    HStack(spacing: 6) {
-                        Text(title).lineLimit(1).truncationMode(.middle)
-                        Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).accessibilityHidden(true)
-                    }
-                    .foregroundStyle(colorScheme == .light ? Color.black.opacity(0.93) : .white)
-                    .padding(.horizontal, 12).frame(height: 36)
-                    // Use the current title's ideal width, capped for long
-                    // library names. Extra window space belongs to the spacer.
-                    .frame(maxWidth: maxWidth)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .contentShape(Capsule())
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(title)
+                    pickerTitle(label)
                 }
-                .menuStyle(.button).menuIndicator(.hidden)
-                .toolbarMenuSurface()
-                .accessibilityLabel("当前片库")
-                .accessibilityValue(titles[model.selectedLibraryID] ?? "选择片库")
-                .accessibilityHint("切换首页片库，同步更新片库精选和最近添加")
-                .help("\(title) · 切换片库精选和最近添加的范围")
+                .menuStyle(.button)
+                .accessibilityHint(model.libraries.isEmpty ? "打开当前片库" : "切换首页片库，同步更新片库精选和最近添加")
             } else {
                 Button {
                     model.reauthenticate = model.connection
                     model.showLogin = true
-                } label: {
-                    Text(model.libraryListPending ? "正在读取片库…" : "选择片库")
-                        .padding(.horizontal, 13).frame(height: 36).contentShape(Capsule())
-                }
+                } label: { pickerTitle(label) }
                 .disabled(model.libraryListPending)
-                .toolbarMenuSurface()
-                .help(model.libraryListPending ? "正在读取片库…" : "重新登录以选择片库")
             }
         }
         .buttonStyle(.plain)
+        .navigationControlSize()
+        .menuIndicator(maxWidth < 76 ? .hidden : .visible)
+        .frame(minWidth: 36, maxWidth: maxWidth).fixedSize(horizontal: true, vertical: false)
+        .frame(height: 36)
+        .modifier(ToolbarCapsuleBackground(interactive: true))
+        .accessibilityLabel("当前片库")
+        .accessibilityValue(label)
+        .help("当前片库 · \(label)")
         .accessibilityIdentifier("toolbar-library")
     }
-}
 
-private extension View {
     @ViewBuilder
-    func toolbarMenuSurface() -> some View {
-        if #available(macOS 26, *) {
-            navigationControlGlass()
-        } else {
-            modifier(ToolbarCapsuleBackground())
+    private func pickerTitle(_ title: String) -> some View {
+        Group {
+            if maxWidth < 64 {
+                Image(systemName: "folder")
+                    // Keep the whole reserved slot clickable on a narrow sidebar.
+                    .frame(width: maxWidth)
+            } else {
+                Text(title).lineLimit(1).truncationMode(.middle)
+                    .padding(.horizontal, 12)
+            }
         }
+        .foregroundStyle(Color(nsColor: .textColor))
+        .frame(minWidth: 36, maxWidth: maxWidth, minHeight: 36, maxHeight: 36)
+        .contentShape(Capsule())
     }
 }
 
@@ -192,7 +185,6 @@ struct ToolbarSourcePicker: View {
 
     var body: some View {
         NativeToolbarSourcePicker(model: model, maxWidth: maxWidth)
-            .navigationControlGlass()
     }
 }
 
@@ -227,8 +219,7 @@ private struct NativeToolbarSourcePicker: NSViewRepresentable {
         let button = NSPopUpButton(frame: .zero, pullsDown: false)
         button.controlSize = .large
         if #available(macOS 26, *) {
-            // The toolbar supplies one continuous glass surface behind the label and arrows.
-            button.isBordered = false
+            button.bezelStyle = .glass
             button.borderShape = .capsule
             button.alignment = .center
         } else {
@@ -245,6 +236,8 @@ private struct NativeToolbarSourcePicker: NSViewRepresentable {
 
     func updateNSView(_ button: NSPopUpButton, context: Context) {
         context.coordinator.model = model
+        if #available(macOS 26, *) { button.controlSize = .extraLarge }
+        else { button.controlSize = .large }
         let servers = model.saved.connections
         if button.numberOfItems != servers.count + 2 || !zip(button.itemArray, servers).allSatisfy({
             $0.representedObject as? UUID == $1.id && context.coordinator.choices[$1.id] == $1.name
@@ -255,6 +248,9 @@ private struct NativeToolbarSourcePicker: NSViewRepresentable {
             for server in servers {
                 context.coordinator.choices[server.id] = server.name
                 let item = menu.addItem(withTitle: titles[server.id] ?? server.name, action: nil, keyEquivalent: "")
+                if #available(macOS 26, *) {
+                    item.attributedTitle = NSAttributedString(string: item.title, attributes: [.foregroundColor: NSColor.textColor])
+                }
                 item.representedObject = server.id
             }
             menu.addItem(.separator())

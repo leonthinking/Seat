@@ -7,7 +7,6 @@ or an unsuccessful real libmpv initialization make the build fail closed.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import hashlib
 import json
 import os
@@ -118,6 +117,21 @@ def parse_minimum_macos(output):
             if match:
                 versions.append(match.group(1))
     return max(versions, key=version_key) if versions else None
+
+
+def verify_linked_sdk(app, expected):
+    """Check only this build's main executable, never third-party libraries or older releases."""
+    executable = app / "Contents/MacOS/Seat"
+    commands = run("/usr/bin/otool", "-arch", "arm64", "-l", executable)
+    for command in re.split(r"(?m)^\s*cmd\s+", commands):
+        if not command.startswith("LC_BUILD_VERSION\n"):
+            continue
+        sdk = re.search(r"(?m)^\s*sdk\s+(\d+(?:\.\d+){0,2})$", command)
+        if sdk and version_key(sdk[1]) == version_key(expected):
+            return
+        actual = sdk[1] if sdk else "unknown"
+        raise BundleError(f"Seat linked SDK {actual} differs from the selected macOS SDK {expected}")
+    raise BundleError("Seat is missing LC_BUILD_VERSION for arm64")
 
 
 def metadata(path, architecture=None):
@@ -255,33 +269,23 @@ def verify_relocated(executable, frameworks, expected_names, read_metadata=metad
 
 
 def self_test(library):
-    # Executed in a fresh process with no DYLD overrides. This catches missing ABI
-    # symbols that otool-only dependency traversal cannot detect.
-    lib = ctypes.CDLL(str(Path(library).resolve()), mode=os.RTLD_NOW | os.RTLD_LOCAL)
-    lib.mpv_create.restype = ctypes.c_void_p
-    lib.mpv_set_option_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
-    lib.mpv_set_option_string.restype = ctypes.c_int
-    lib.mpv_initialize.argtypes = [ctypes.c_void_p]
-    lib.mpv_initialize.restype = ctypes.c_int
-    lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
-    lib.mpv_client_api_version.restype = ctypes.c_ulong
-    handle = lib.mpv_create()
-    if not handle:
-        raise BundleError("mpv_create returned null")
+    # Verify the actual relocated binary in a fresh AppKit host. A Python-only
+    # host can abort when libmpv loads macOS Touch Bar resources without a GUI.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
+    command = ["/usr/bin/swift"]
+    if env.get("CLANG_MODULE_CACHE_PATH"):
+        command.extend(["-module-cache-path", env["CLANG_MODULE_CACHE_PATH"]])
+    command.extend([str(Path(__file__).with_name("verify-libmpv.swift")), str(Path(library).resolve(strict=True))])
+    # Keep native initialization errors visible and parse only stdout as proof.
+    check = subprocess.run(command, env=env, check=True, stdout=subprocess.PIPE, text=True, timeout=60)
     try:
-        for name, value in ((b"config", b"no"), (b"load-scripts", b"no"),
-                            (b"vo", b"null"), (b"ao", b"null"),
-                            (b"terminal", b"no"), (b"ytdl", b"no")):
-            code = lib.mpv_set_option_string(handle, name, value)
-            if code < 0:
-                raise BundleError(f"mpv option {name!r} failed: {code}")
-        code = lib.mpv_initialize(handle)
-        if code < 0:
-            raise BundleError(f"mpv_initialize failed: {code}")
-        return {"passed": True, "clientAPIVersion": lib.mpv_client_api_version(),
-                "videoOutput": "null", "audioOutput": "null"}
-    finally:
-        lib.mpv_terminate_destroy(handle)
+        proof = json.loads(check.stdout)
+    except json.JSONDecodeError as error:
+        raise BundleError("Invalid libmpv verification result") from error
+    if (not isinstance(proof, dict) or proof.get("passed") is not True or type(proof.get("clientAPIVersion")) is not int
+            or proof["clientAPIVersion"] <= 0 or proof.get("videoOutput") != "null" or proof.get("audioOutput") != "null"):
+        raise BundleError("Invalid libmpv verification result")
+    return proof
 
 
 def prepare_distribution_slice(path, full=False):
@@ -352,10 +356,7 @@ def install_full_sdk(app, sdk):
 
 
 def test_bundled_mpv(library):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
-    check = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--self-test", str(library)],
-                           env=env, check=True, capture_output=True, text=True, timeout=30)
-    return json.loads(check.stdout)
+    return self_test(library)
 
 
 def verify_full_app(app):
@@ -482,9 +483,14 @@ def main():
     parser.add_argument("--verify-system-app", type=Path)
     parser.add_argument("--install-full-sdk", type=Path)
     parser.add_argument("--verify-full-app", type=Path)
+    parser.add_argument("--verify-linked-sdk")
     args = parser.parse_args()
     try:
-        if args.prepare_system_slice or args.prepare_full_slice:
+        if args.verify_linked_sdk is not None:
+            if not args.app:
+                parser.error("--verify-linked-sdk requires an application bundle")
+            verify_linked_sdk(args.app, args.verify_linked_sdk)
+        elif args.prepare_system_slice or args.prepare_full_slice:
             prepare_distribution_slice(args.prepare_system_slice or args.prepare_full_slice,
                                        full=args.prepare_full_slice is not None)
         elif args.verify_system_app:
