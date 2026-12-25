@@ -42,9 +42,21 @@ case "$state" in
 ## 系统要求与安装
 
 HIGHLIGHTS
+    elif [[ "$tag" == v0.1.4 ]]; then
+      cat > "$work/notes.md" <<'HIGHLIGHTS'
+## 本次更新
+
+- 在 Emby 和 Jellyfin 之外，新增 Plex、飞牛私有云、极空间影视、绿联云和 KinoFlow。Plex 支持浏览器授权或手动令牌。新增的五种连接仅支持原片直放，进度同步等能力取决于服务端。[连接指南](https://github.com/leonthinking/Seat/blob/v0.1.4/docs/media-servers.md)
+- 原画播放时可按 P 进入画中画，悬停进度条预览画面，自定义控制栏，或将当前画面存为 PNG。标准 Emby 和 Jellyfin 连接还可在设置中开启下一集预加载。
+- 新增本机 AI 字幕。原画播放时按 ⇧⌘A，macOS 15 及以上可翻译文字字幕，macOS 26 及以上可从音轨生成字幕。默认关闭，可用语言取决于系统和语言包。
+- 优化首页推荐、侧栏和详情页切换。在“设置 → 关于”中可手动检查更新，遇到播放或同步问题时可查看本机错误日志。
+
+## 系统要求与安装
+
+HIGHLIGHTS
     fi
     cat >> "$work/notes.md" <<NOTES
-仅适用于运行 macOS 14 或更高版本的 Apple Silicon Mac。下载 DMG，把 Seat 拖入“应用程序”，然后添加自己的 Emby 或 Jellyfin 服务器。
+仅适用于运行 macOS 14 或更高版本的 Apple Silicon Mac。下载 DMG，把 Seat 拖入“应用程序”，然后选择服务器类型，连接自己的媒体库。
 
 从 SeatSix 升级时，请先按 ⌘Q 完全退出旧版。安装 Seat 并确认原有连接、播放设置和进度后，仅移除 SeatSix.app，保留共享数据。
 

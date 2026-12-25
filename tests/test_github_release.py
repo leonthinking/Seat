@@ -80,7 +80,12 @@ class GitHubReleaseTests(unittest.TestCase):
         fake.chmod(0o755)
         self.env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
                     "RELEASE_FIXTURE": str(self.store), "REMOTE_FIXTURE": str(self.remote)}
-        for name, payload in ((NAME, b"synthetic disk image"), (SOURCE, b"corresponding source")):
+        self.write_assets(TAG)
+
+    def write_assets(self, tag):
+        version = tag[1:]
+        for name, payload in ((f"Seat-{version}-arm64.dmg", b"synthetic disk image"),
+                              (f"Seat-{version}-decoder-sources.tar.gz", b"corresponding source")):
             (self.assets / name).write_bytes(payload)
             (self.assets / (name + ".sha256")).write_text(f"{hashlib.sha256(payload).hexdigest()}  {name}\n")
 
@@ -89,8 +94,8 @@ class GitHubReleaseTests(unittest.TestCase):
         return subprocess.run(["git", "-C", path, *arguments], capture_output=True,
                               text=True, check=True).stdout.strip()
 
-    def publish(self, **settings):
-        return subprocess.run([PUBLISH, TAG, self.commit, self.assets], cwd=self.checkout,
+    def publish(self, tag=TAG, **settings):
+        return subprocess.run([PUBLISH, tag, self.commit, self.assets], cwd=self.checkout,
                               capture_output=True, text=True, env={**self.env, **settings})
 
     def test_v013_notes_explain_highlights_and_apple_silicon_requirement(self):
@@ -101,6 +106,21 @@ class GitHubReleaseTests(unittest.TestCase):
             self.assertIn(phrase, notes)
         self.assertIn("仅适用于运行 macOS 14 或更高版本的 Apple Silicon Mac", notes)
         self.assertEqual(notes.count("下载 DMG"), 1)
+
+    def test_v014_notes_match_installer_and_limit_server_and_subtitle_claims(self):
+        tag = "v0.1.4"
+        self.git(self.remote, "tag", tag, self.commit)
+        self.assets = self.assets.parent / "v014"
+        self.assets.mkdir()
+        self.write_assets(tag)
+        result = self.publish(tag=tag)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = (self.store.parent / "notes.md").read_text()
+        for text in ("Emby", "Jellyfin", "Plex", "飞牛私有云", "极空间影视", "绿联云", "KinoFlow",
+                     "仅支持原片直放", "v0.1.4/docs/media-servers.md", "画中画", "预加载",
+                     "macOS 15", "macOS 26", "macOS 14", "Apple Silicon", "ad-hoc"):
+            self.assertIn(text, notes)
+        self.assertNotIn("0.1.3", notes)
 
     def test_interrupted_upload_can_resume_matching_draft(self):
         self.assertNotEqual(self.publish(INTERRUPT_UPLOAD="1").returncode, 0)
