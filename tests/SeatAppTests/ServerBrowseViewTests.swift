@@ -1334,8 +1334,20 @@ final class ServerBrowseViewTests: XCTestCase {
 
     func testDetailFeedbackIsolatesProgressAndRejectionButKeepsAccountRecovery() async throws {
         let fixture = makeFixture(countPerLibrary: 4)
-        defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
         let model = fixture.model
+        addTeardownBlock { @MainActor [session = fixture.session] in
+            // A failed assertion can leave the next library's Resume request
+            // queued. Never invalidate its transport while it can start work.
+            let idle = { !model.loading && !model.catalogLoading && !model.continuingLoading
+                && !model.detailLoading && !model.userStateBusy }
+            let deadline = Date().addingTimeInterval(5)
+            while !idle(), Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+            let settled = idle()
+            XCTAssertTrue(settled, "Recovery requests must finish before closing the session")
+            await model.shutdown()
+            if settled { session.invalidateAndCancel() }
+            ServerBrowseViewProtocol.handler = nil
+        }
         try await loadHome(model)
         let movie = try XCTUnwrap(model.items.first(where: { $0.id == "movies-0" }))
         let other = try XCTUnwrap(model.items.first(where: { $0.id == "movies-3" }))
@@ -1396,8 +1408,34 @@ final class ServerBrowseViewTests: XCTestCase {
                 XCTAssertNotNil(recover)
                 XCTAssertTrue(model.userStateNeedsRefresh)
                 XCTAssertTrue(browseLabels(in: view).contains("需重新确认服务器状态后，才能继续播放或修改。"))
-                try press("detail-user-state-refresh", in: view)
-                try await waitUntil("Reconciliation unlocks playback") { !model.userStateNeedsRefresh && model.catalogComplete }
+                // The catalog and Resume run in parallel. Hold the first
+                // library until the catalog has actually won that race.
+                let first = XCTestExpectation(description: "Movie Resume request started")
+                let second = XCTestExpectation(description: "Series Resume request followed")
+                ServerBrowseViewProtocol.handler = { [server = fixture.server] request in
+                    var reply = server.reply(to: request)
+                    if let url = request.url, url.path.hasSuffix("/Items/Resume") {
+                        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                        if items?.contains(URLQueryItem(name: "ParentId", value: "movies")) == true {
+                            reply.deliveryQueue = queue
+                            first.fulfill()
+                        } else if items?.contains(URLQueryItem(name: "ParentId", value: "series")) == true {
+                            second.fulfill()
+                        }
+                    }
+                    return reply
+                }
+                try await withHeldDelivery(queue) {
+                    try press("detail-user-state-refresh", in: view)
+                    await fulfillment(of: [first], timeout: 5)
+                    try await waitUntil("Reconciliation unlocks playback") { !model.userStateNeedsRefresh && model.catalogComplete }
+                    XCTAssertTrue(model.continuingLoading)
+                    XCTAssertFalse(model.homeContentReady)
+                }
+                await fulfillment(of: [second], timeout: 5)
+                try await waitUntil("Both libraries and the refreshed detail are ready") {
+                    model.homeContentReady && !model.detailLoading
+                }
                 XCTAssertNil(model.userStateError)
             }
             model.goBackFromDetail()
