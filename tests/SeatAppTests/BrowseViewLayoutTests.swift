@@ -702,6 +702,37 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testNoticeReadersInvalidatedAfterSynchronousScrollLayout() async throws {
+        @MainActor final class Reads {
+            var before: [String?] = []
+            var after: [String?] = []
+        }
+        let model = try makeFixture()
+        let reads = Reads()
+        // A scroll layout may consume the Combine notification immediately,
+        // before the new notice has been stored. Reproduce that ordering
+        // without depending on the run loop or the display refresh rate.
+        let observer = model.objectWillChange.sink { [model] _ in
+            withObservationTracking {
+                reads.before.append(model.presentedError)
+            } onChange: { [weak model] in
+                MainActor.assumeIsolated {
+                    guard let model else { return }
+                    reads.after.append(model.presentedError)
+                }
+            }
+        }
+        defer { observer.cancel() }
+        let message = "合成服务器暂时无法访问。"
+        let replacement = "请检查网络后再试。"
+        model.errorMessage = message
+        model.errorMessage = replacement
+        model.errorMessage = nil
+        XCTAssertEqual(reads.before, [nil, message, replacement])
+        XCTAssertEqual(reads.after, [message, replacement, nil])
+    }
+
+    @MainActor
     func testRecommendationHitAreaTracksFixedToolbarWhenScrolledAndWhenErrorBannerDisplacesIt() async throws {
         let fixture = makeAPIFixture()
         defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
@@ -721,6 +752,9 @@ final class BrowseViewLayoutTests: XCTestCase {
         let scroll = try XCTUnwrap(hero.enclosingScrollView)
         let item = try XCTUnwrap(model.homeRecommendations.first)
         let sourceKey = DetailSourceKey(kind: "hero-detail", itemID: item.id).id
+        func viewport() -> CGRect { scroll.convert(scroll.bounds, to: host.controller.view) }
+        let originalViewport = viewport()
+        let originalOrigin = scroll.contentView.bounds.origin
         func bounds() throws -> (picture: CGRect, toolbar: CGRect, entry: CGRect) {
             let origin = try XCTUnwrap(frames["test-root"]).origin
             let picture = hero.convert(hero.bounds, to: host.controller.view).offsetBy(dx: origin.x, dy: origin.y)
@@ -742,15 +776,30 @@ final class BrowseViewLayoutTests: XCTestCase {
         // while the measured SwiftUI picture may end at a fractional point.
         XCTAssertEqual(scrolled.entry.maxY, scrolled.picture.maxY, accuracy: 2)
 
-        scroll.contentView.scroll(to: .zero)
+        // Deliberately publish the notice in the same turn as returning to
+        // the top. Settling in between hides a missed split-column update.
+        scroll.contentView.scroll(to: originalOrigin)
         scroll.reflectScrolledClipView(scroll.contentView)
         model.errorMessage = "合成服务器暂时无法访问。"
         try await settleNavigationChange(host.controller.view)
         let displaced = try bounds()
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertTrue(hero.enclosingScrollView === scroll)
+        XCTAssertEqual(scroll.contentView.bounds.minY, originalOrigin.y, accuracy: 1)
+        XCTAssertGreaterThan(viewport().minY, originalViewport.minY + SeatSidebarMetrics.titlebarHeight)
+        XCTAssertEqual(viewport().maxY, originalViewport.maxY, accuracy: 1)
         XCTAssertGreaterThan(displaced.picture.minY, displaced.toolbar.maxY)
         XCTAssertEqual(displaced.entry.minY, displaced.picture.minY, accuracy: 1,
                        "The banner below an error notice should be clickable from its first visible row")
         XCTAssertEqual(displaced.entry.maxY, displaced.picture.maxY, accuracy: 2)
+
+        model.errorMessage = nil
+        try await settleNavigationChange(host.controller.view)
+        let restored = try bounds()
+        XCTAssertEqual(viewport().minY, originalViewport.minY, accuracy: 1)
+        XCTAssertEqual(viewport().height, originalViewport.height, accuracy: 1)
+        XCTAssertEqual(restored.picture.minY, initial.picture.minY, accuracy: 1)
+        XCTAssertEqual(restored.entry.minY, initial.entry.minY, accuracy: 1)
     }
 
     @MainActor

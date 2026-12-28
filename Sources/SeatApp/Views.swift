@@ -429,7 +429,7 @@ struct SeatRootView: View {
                                 reduceMotion: reduceMotion, tone: sidebarTone) },
             onError: { navigationError = $0 }) {
             VStack(spacing: 0) {
-                if let error = model.errorMessage { errorBanner(error).padding(.top, SeatSidebarMetrics.titlebarHeight) }
+                if let error = model.presentedError { errorBanner(error).padding(.top, SeatSidebarMetrics.titlebarHeight) }
                 ZStack {
                     // Keep the browse surfaces mounted while a detail is open. Their scroll
                     // views, focus and local presentation state belong to the browse route.
@@ -514,7 +514,7 @@ struct SeatRootView: View {
     }
 
     private func pageInsets(immersive: Bool = false) -> EdgeInsets {
-        EdgeInsets(top: immersive || model.errorMessage != nil ? 0 : SeatSidebarMetrics.titlebarHeight,
+        EdgeInsets(top: immersive || model.presentedError != nil ? 0 : SeatSidebarMetrics.titlebarHeight,
                    leading: 0, bottom: immersive ? 0 : 12, trailing: immersive ? 0 : 12)
     }
 
@@ -1239,7 +1239,7 @@ struct SeatRootView: View {
     private var homeReadingGradient: some View {
         let shade = SeatStyle.background.opacity(0.72)
         return VStack(spacing: 0) {
-            if model.errorMessage == nil {
+            if model.presentedError == nil {
                 LinearGradient(colors: [.clear, shade], startPoint: .top, endPoint: .bottom)
                     .frame(height: SeatSidebarMetrics.titlebarHeight)
             }
@@ -1734,7 +1734,7 @@ struct SeatRootView: View {
                     if server, let error = model.serverBrowseError {
                         Text(error).foregroundStyle(browseAppearance.warningText).textSelection(.enabled)
                         Button("重新读取") { model.refreshServerBrowse() }
-                    } else if !server && model.catalogFailed && (!preview || model.errorMessage != nil) {
+                    } else if !server && model.catalogFailed && (!preview || model.presentedError != nil) {
                         Button(preview ? "重新读取片库" : "片库未读完，重新读取") { model.refreshFromToolbar() }
                     }
                     if query.isEmpty, !model.recentSearches.isEmpty {
@@ -1874,7 +1874,7 @@ struct SeatRootView: View {
         let local = destination == .libraryRecent
         let loading = local ? libraryRecentPending : model.serverBrowseContentPending
         let complete = local ? model.catalogComplete || model.canOpenHomeLibraryRail : model.serverBrowseComplete
-        let error = local ? (model.catalogFailed ? model.errorMessage ?? "片库未读完，当前结果可能有遗漏。" : nil) : model.serverBrowseError
+        let error = local ? (model.catalogFailed ? model.presentedError ?? "片库未读完，当前结果可能有遗漏。" : nil) : model.serverBrowseError
         let scope = serverBrowseScope(destination)
         let overview = destination == .favorites && model.browseLevel.category == nil
         // The first page and the last page must reserve the same vertical space.
@@ -2140,7 +2140,7 @@ struct SeatRootView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("library-catalog-status")
             Spacer(minLength: 8)
-            if model.catalogFailed && (!preview || model.errorMessage != nil) {
+            if model.catalogFailed && (!preview || model.presentedError != nil) {
                 Button("重新读取片库") { model.refreshFromToolbar() }
                     .buttonStyle(.link).font(.system(size: 11))
                     .disabled(model.catalogLoading)

@@ -9,6 +9,7 @@ import SeatCore
     var artworkOwnership: UInt = 0
     var cardArtwork: UInt = 0
     var searchDraft = ""
+    var noticeVersion: UInt = 0
 
     // The picker may finish discovery before either media request. Views
     // already showing that catalog need no new layout for this phase alone.
@@ -401,7 +402,17 @@ final class ApplicationModel: ObservableObject {
     @Published var total = 0
     private var automaticHomeError = false
     @Published var errorMessage: String? {
-        didSet { automaticHomeError = false }
+        didSet {
+            automaticHomeError = false
+            // A pending scroll layout can synchronously read the old value
+            // inside @Published's willChange. Invalidate just the notice and
+            // its inset readers after storage, keeping Combine's contract.
+            if oldValue != errorMessage { windowChanges.noticeVersion &+= 1 }
+        }
+    }
+    var presentedError: String? {
+        _ = windowChanges.noticeVersion
+        return errorMessage
     }
     var detail: MediaItem? {
         get { windowChanges.detail }

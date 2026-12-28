@@ -165,7 +165,7 @@ struct MediaDetailView: View {
             .opacity(model.isToolbarRefreshing ? 0 : 1)
         GeometryReader { viewport in
             let inset: CGFloat = viewport.size.width >= 760 ? 32 : 20
-            let topInset = model.errorMessage == nil ? SeatSidebarMetrics.titlebarHeight : 0
+            let topInset = model.presentedError == nil ? SeatSidebarMetrics.titlebarHeight : 0
             let showsPreview = model.previewEpisode != nil && !model.seriesPresentation.showsAll
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
