@@ -242,9 +242,9 @@ struct ShelfRefreshSkeleton: View {
                         .padding(12).hidden().frame(maxWidth: .infinity)
                         .overlay { shape(12) }
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
+                    HomeLibraryTiles { height in
                         ForEach(0..<max(0, count), id: \.self) { _ in
-                            shape(12).frame(height: 56)
+                            shape(12).frame(height: height)
                         }
                     }
                 }

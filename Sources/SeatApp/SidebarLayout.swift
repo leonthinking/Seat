@@ -49,7 +49,7 @@ enum SidebarPreferenceUpdate {
 /// split item owns the divider and its collapse animation, while environment,
 /// focus and content preferences still cross the column boundary.
 struct SeatSidebarSplit<Detail: View>: View {
-    @ObservedObject var model: ApplicationModel
+    let model: ApplicationModel
     let availableWidth: CGFloat
     let reduceMotion: Bool
     let appearance: () -> SeatSidebarAppearancePolicy

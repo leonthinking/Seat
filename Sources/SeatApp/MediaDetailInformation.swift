@@ -374,23 +374,71 @@ private enum CreditLayout {
     static var shape: RoundedRectangle { RoundedRectangle(cornerRadius: radius, style: .continuous) }
 }
 
-private struct CreditPortrait: View {
+/// A departing detail can still create lazy children. Bind them to the
+/// rail's original session and access grant, including before Views returns.
+private struct CreditRail: View {
     @Environment(\.detailArtworkAppearance) private var appearance
-    @ObservedObject var model: ApplicationModel
-    let credit: MediaDetailInformation.Credit
+    let model: ApplicationModel
+    let people: [MediaCredit]
     let cache: PosterCache
-    @State private var image: NSImage?
-    @State private var loadedKey: String?
+    @State private var scope: HomeArtworkScope?
+    @State private var revision: UUID
 
-    private var key: String {
-        String(reflecting: [model.connection?.id.uuidString, model.connection?.baseURL.absoluteString,
-                            model.connection?.serverID, model.connection?.userID, model.posterRevision.uuidString]
-               + (credit.person.portraitSource?.cacheComponents ?? []))
+    init(model: ApplicationModel, people: [MediaCredit], cache: PosterCache) {
+        self.model = model
+        self.people = people
+        self.cache = cache
+        _scope = State(initialValue: HomeArtworkScope.presentation(model: model))
+        _revision = State(initialValue: model.windowArtworkRevision)
     }
 
     var body: some View {
+        LazyHStack(alignment: .top, spacing: 12) {
+            ForEach(Array(MediaDetailInformation.credits(people).enumerated()), id: \.offset) { _, credit in
+                let role = credit.roles.joined(separator: " · ")
+                let label = ([credit.name] + credit.roles).joined(separator: " · ")
+                VStack(spacing: 5) {
+                    CreditPortrait(model: model, credit: credit, cache: cache,
+                                   scope: scope, revision: revision)
+                        .shelfRefreshRegion(cornerRadius: CreditLayout.radius)
+                    Text(credit.name).font(.callout.weight(.medium)).shelfRefreshRegion()
+                    if !role.isEmpty {
+                        Text(role).font(.caption).foregroundStyle(appearance.secondaryText).shelfRefreshRegion()
+                    }
+                }
+                .multilineTextAlignment(.center).lineLimit(2)
+                .frame(width: CreditLayout.columnWidth)
+                .accessibilityElement(children: .ignore).accessibilityLabel(label)
+                .help(label)
+            }
+        }
+        .shelfRefreshGrid()
+    }
+}
+
+private struct CreditPortrait: View {
+    @Environment(\.detailArtworkAppearance) private var appearance
+    let model: ApplicationModel
+    let credit: MediaDetailInformation.Credit
+    let cache: PosterCache
+    let scope: HomeArtworkScope?
+    let revision: UUID
+    @State private var image: NSImage?
+    @State private var loadedKey: String?
+
+    private var key: String? {
+        guard let scope, revision == model.windowArtworkRevision, model.canBrowseCurrentMedia,
+              scope == HomeArtworkScope.presentation(model: model),
+              let source = credit.person.portraitSource else { return nil }
+        return String(reflecting: [scope.connectionID.uuidString, scope.baseURL, scope.serverID, scope.userID,
+                                   scope.posterRevision.uuidString, revision.uuidString] + source.cacheComponents)
+    }
+
+    var body: some View {
+        let _ = model.cardArtworkRevision
+        let requestKey = key
         ZStack {
-            if loadedKey == key, let image {
+            if let requestKey, loadedKey == requestKey, let image {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
                 Text(credit.initials).font(.system(size: 24, weight: .medium))
@@ -401,12 +449,10 @@ private struct CreditPortrait: View {
         .background(appearance.secondaryText.opacity(0.12))
         .clipShape(CreditLayout.shape)
         .accessibilityHidden(true)
-        .task(id: key) {
-            image = nil
-            loadedKey = nil
-            guard let source = credit.person.portraitSource, let connection = model.connection,
+        .task(id: requestKey) {
+            guard !Task.isCancelled, let requestKey, requestKey == key,
+                  let source = credit.person.portraitSource, let connection = model.connection,
                   let client = try? model.client(for: connection) else { return }
-            let requestKey = key
             let result = await cache.load(key: requestKey, sources: [source], client: client,
                                           role: .poster, requestWidth: Int(CreditLayout.side * 2))
             guard !Task.isCancelled, key == requestKey else { return }
@@ -417,7 +463,7 @@ private struct CreditPortrait: View {
 }
 
 struct MediaDetailInformationView: View {
-    @ObservedObject var model: ApplicationModel
+    let model: ApplicationModel
     @Environment(\.detailArtworkAppearance) private var appearance
     let people: [MediaCredit]
     let streams: [MediaStream]
@@ -434,23 +480,18 @@ struct MediaDetailInformationView: View {
                 Text("演职人员").font(.title3.bold()).accessibilityAddTraits(.isHeader)
                     .background(SeatSidebarGeometry(id: "detail-credits")).shelfRefreshRegion()
                 ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 12) {
-                        ForEach(Array(MediaDetailInformation.credits(people).enumerated()), id: \.offset) { _, credit in
-                            let role = credit.roles.joined(separator: " · ")
-                            let label = ([credit.name] + credit.roles).joined(separator: " · ")
-                            VStack(spacing: 5) {
-                                CreditPortrait(model: model, credit: credit, cache: portraitCache)
-                                    .shelfRefreshRegion(cornerRadius: CreditLayout.radius)
-                                Text(credit.name).font(.callout.weight(.medium)).shelfRefreshRegion()
-                                if !role.isEmpty {
-                                    Text(role).font(.caption).foregroundStyle(appearance.secondaryText).shelfRefreshRegion()
-                                }
-                            }
-                            .multilineTextAlignment(.center).lineLimit(2)
-                            .frame(width: CreditLayout.columnWidth)
-                            .accessibilityElement(children: .ignore).accessibilityLabel(label)
-                            .help(label)
+                    // A lazy horizontal stack otherwise takes the height of its first
+                    // child, which may have a short name and no role. Reserve the
+                    // two-line captions once, without pushing short roles downward.
+                    ZStack(alignment: .topLeading) {
+                        VStack(spacing: 5) {
+                            Color.clear.frame(height: CreditLayout.side)
+                            Text(verbatim: "\n").font(.callout.weight(.medium))
+                            Text(verbatim: "\n").font(.caption)
                         }
+                        .fixedSize()
+                        .hidden().accessibilityHidden(true)
+                        CreditRail(model: model, people: people, cache: portraitCache)
                     }
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)

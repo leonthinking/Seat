@@ -30,10 +30,13 @@ final class SeatApplicationDelegate: NSObject, NSApplicationDelegate {
 #endif
 struct SeatApp: App {
     @NSApplicationDelegateAdaptor(SeatApplicationDelegate.self) private var delegate
+    // Own one reference for the lifetime of the scenes. The main and settings
+    // views observe its contents. Observing them again here replaces the
+    // window's root view during the very navigation it is already rendering.
     #if SEAT_OFFLINE_DEMO
-    @StateObject private var model = OfflineLibrary.makeModel()
+    @State private var model = OfflineLibrary.makeModel()
     #else
-    @StateObject private var model = ApplicationModel()
+    @State private var model = ApplicationModel()
     #endif
 
     var body: some Scene {

@@ -6405,6 +6405,15 @@ final class BrowseViewLayoutTests: XCTestCase {
         let replacement = NSRange(location: NSNotFound, length: 0)
         editor.setMarkedText("dian", selectedRange: .init(location: 4, length: 0), replacementRange: replacement)
         XCTAssertTrue(editor.hasMarkedText())
+        let marked = editor.markedRange()
+        let caret = editor.selectedRange()
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        try await settle(view)
+        XCTAssertNil(navigation.searchRequest)
+        XCTAssertTrue(field.currentEditor() === editor)
+        XCTAssertTrue(editor.hasMarkedText())
+        XCTAssertEqual(editor.markedRange(), marked)
+        XCTAssertEqual(editor.selectedRange(), caret, "Repeating Find must not select or commit an active composition")
         model.total += 1
         try await settle(view)
         XCTAssertTrue(editor.hasMarkedText())
@@ -6473,8 +6482,8 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertTrue(host.controller.view.bounds.intersects(field.convert(field.bounds, to: host.controller.view)),
                       "The requested search field must occupy the actual visible host, not only exist in the view tree")
         XCTAssertEqual(field.stringValue, "", "Home search must not inherit the library filter")
-        XCTAssertTrue(host.window.makeFirstResponder(field))
         let textEditor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertTrue(host.window.firstResponder === textEditor, "The initial Find command alone must make the field editable")
         textEditor.insertText("未提交草稿", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await settleNavigationChange(host.controller.view)
         XCTAssertEqual(model.searchDraft, "未提交草稿")
@@ -6515,6 +6524,12 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertTrue(model.searchTerm.isEmpty)
         let activeResponder = try XCTUnwrap(host.window.firstResponder)
         XCTAssertTrue(activeResponder === field || field.currentEditor() === activeResponder)
+        let refocused = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        refocused.setSelectedRange(NSRange(location: 1, length: 0))
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        try await settleNavigationChange(host.controller.view)
+        XCTAssertEqual(refocused.selectedRange(), NSRange(location: 0, length: field.stringValue.utf16.count))
+        XCTAssertTrue(model.searchTerm.isEmpty)
         await model.shutdown()
     }
 

@@ -78,24 +78,24 @@ struct DetailEntryButton<Label: View>: View {
     var appearance: Appearance = .card
     @ViewBuilder var label: Label
     @Environment(\.detailInteractionActions) private var actions
-    @Environment(\.detailFocusContext) private var focusContext
-    @Environment(\.isEnabled) private var isEnabled
     @FocusState private var focused: Bool
-    @State private var pendingKeySource: String?
+
     private var sourceID: String { DetailSourceKey(kind: kind, itemID: item.id).id }
 
     var body: some View {
-        // A conditional view here would replace the whole button (including
-        // its loaded poster) when the library relinquishes keyboard input.
-        control.onMoveCommand(perform: moveCommand)
-    }
-
-    private var moveCommand: ((MoveCommandDirection) -> Void)? {
-        guard let keyboardMove else { return nil }
-        return { direction in
-            guard focused, isEnabled else { return }
-            keyboardMove(direction)
-        }
+        let sourceID = self.sourceID
+        let request = keyboardFocusRequest?.itemID == item.id ? keyboardFocusRequest?.id : nil
+        styledButton
+            .accessibilityLabel(accessibilityName ?? "查看 \(BrowsePresentation.detailName(item)) 详情")
+            .accessibilityValue(accessibilityName == nil ? BrowsePresentation.accessibilityStatus(item) : "")
+            .accessibilityIdentifier(accessibilityID ?? "detail-entry-\(sourceID)")
+            .focusable()
+            .focused($focused)
+            .detailSource(id: sourceID)
+            .modifier(DetailEntryKeyboard(sourceID: sourceID, library: kind == "library",
+                focused: $focused, focusChanged: focusChanged, request: request,
+                consume: consumeKeyboardFocus, keyboardMove: keyboardMove,
+                activationAllowed: activationAllowed, activate: activate))
     }
 
     @ViewBuilder private var styledButton: some View {
@@ -108,50 +108,6 @@ struct DetailEntryButton<Label: View>: View {
         }
     }
 
-    private var control: some View {
-        let sourceID = self.sourceID
-        // A new focus request should start work only on its target card.
-        let keyboardID = keyboardFocusRequest?.itemID == item.id ? keyboardFocusRequest?.id : nil
-        let returnID = focusContext.request?.sourceID == sourceID ? focusContext.request?.id : nil
-        return styledButton
-        .accessibilityLabel(accessibilityName ?? "查看 \(BrowsePresentation.detailName(item)) 详情")
-        .accessibilityValue(accessibilityName == nil ? BrowsePresentation.accessibilityStatus(item) : "")
-        .accessibilityIdentifier(accessibilityID ?? "detail-entry-\(sourceID)")
-        .focusable()
-        .focused($focused)
-        .onKeyPress(keys: [.return, .space], phases: .down) { _ in
-            guard focused, isEnabled, activationAllowed else { return .ignored }
-            // AppKit can deliver Return while SwiftUI is updating its focus
-            // graph. Publish navigation only after that update has settled.
-            pendingKeySource = sourceID
-            return .handled
-        }
-        .onChange(of: pendingKeySource) { _, target in
-            guard let target else { return }
-            pendingKeySource = nil
-            guard focused, isEnabled, target == sourceID else { return }
-            activate()
-        }
-        .detailSource(id: sourceID)
-        .onChange(of: focused) { _, value in
-            focusChanged?(value)
-            if value { focusContext.cancel() }
-        }
-        .task(id: keyboardID) {
-            guard let keyboardID, !Task.isCancelled, isEnabled else { return }
-            if consumeKeyboardFocus?(keyboardID) == true { focused = true }
-        }
-        .task(id: returnID) {
-            guard returnID != nil, isEnabled else { return }
-            let responder = NSApp.keyWindow?.firstResponder
-            // Let the existing scroll-restoration bridge settle first. A user
-            // who has already focused another control takes precedence.
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, isEnabled, NSApp.keyWindow?.firstResponder === responder else { return }
-            if focusContext.consume(sourceID) { focused = true }
-        }
-    }
-
     private func activate() {
         guard activationAllowed else { return }
         beforeOpen?()
@@ -161,6 +117,72 @@ struct DetailEntryButton<Label: View>: View {
         } else {
             if let action = actions.open { action(item, sourceID, focused) }
             else { model.showDetail(item) }
+        }
+    }
+}
+
+/// Covering a page suspends keyboard input. Limit that environment read to
+/// the handlers, keeping the card, accessibility label and source anchor intact.
+private struct DetailEntryKeyboard: ViewModifier {
+    let sourceID: String
+    let library: Bool
+    let focused: FocusState<Bool>.Binding
+    let focusChanged: ((Bool) -> Void)?
+    let request: UUID?
+    let consume: ((UUID) -> Bool)?
+    let keyboardMove: ((MoveCommandDirection) -> Void)?
+    let activationAllowed: Bool
+    let activate: () -> Void
+    @Environment(\.detailFocusContext) private var focusContext
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var pendingKeySource: String?
+
+    func body(content: Content) -> some View {
+        let returnID = focusContext.request?.sourceID == sourceID ? focusContext.request?.id : nil
+        let control = content
+            .onKeyPress(keys: [.return, .space], phases: .down) { _ in
+                guard focused.wrappedValue, isEnabled, activationAllowed else { return .ignored }
+                // AppKit can deliver Return while SwiftUI is updating its focus
+                // graph. Publish navigation only after that update has settled.
+                pendingKeySource = sourceID
+                return .handled
+            }
+            .onChange(of: pendingKeySource) { _, target in
+                guard let target else { return }
+                pendingKeySource = nil
+                guard focused.wrappedValue, isEnabled, target == sourceID else { return }
+                activate()
+            }
+            .onChange(of: focused.wrappedValue) { _, value in
+                focusChanged?(value)
+                if value { focusContext.cancel() }
+            }
+            .task(id: returnID) {
+                guard returnID != nil, isEnabled else { return }
+                let responder = NSApp.keyWindow?.firstResponder
+                // A user who focused another control during restoration takes precedence.
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, isEnabled, NSApp.keyWindow?.firstResponder === responder else { return }
+                if focusContext.consume(sourceID) { focused.wrappedValue = true }
+            }
+        // Choose by permanent source, not by whether a handler is temporarily
+        // suspended. Replacing this branch would also replace the poster.
+        if library {
+            control.onMoveCommand(perform: moveCommand)
+                .task(id: request) {
+                    guard let request, !Task.isCancelled, isEnabled else { return }
+                    if consume?(request) == true { focused.wrappedValue = true }
+                }
+        } else {
+            control
+        }
+    }
+
+    private var moveCommand: ((MoveCommandDirection) -> Void)? {
+        guard let keyboardMove else { return nil }
+        return { direction in
+            guard focused.wrappedValue, isEnabled else { return }
+            keyboardMove(direction)
         }
     }
 }

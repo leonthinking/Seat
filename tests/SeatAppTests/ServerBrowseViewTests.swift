@@ -1872,6 +1872,14 @@ final class ServerBrowseViewTests: XCTestCase {
         XCTAssertEqual(model.page, "searchList")
         XCTAssertEqual(model.recentSearches, ["movies 合成"])
         XCTAssertEqual(model.searchResults(), visible)
+        func destinationField(in node: NSView) -> NSSearchField? {
+            if let field = node as? NSSearchField, field.isEditable { return field }
+            return node.subviews.lazy.compactMap { destinationField(in: $0) }.first
+        }
+        let destination = try XCTUnwrap(destinationField(in: view))
+        XCTAssertEqual(destination.stringValue, "movies 合成")
+        XCTAssertTrue(try XCTUnwrap(destination.currentEditor()) === host.window.firstResponder)
+        XCTAssertNil(field.currentEditor())
         XCTAssertNotNil(probe(in: view, identifier: "search-results-grid"))
         model.cancelSearch()
         XCTAssertEqual(model.query, "movies 合成")
@@ -1892,6 +1900,368 @@ final class ServerBrowseViewTests: XCTestCase {
         let restored = try XCTUnwrap(routeScroll(in: view, route: "libraryRecent"))
         XCTAssertEqual(restored.contentView.bounds.origin.y, offset, accuracy: 2)
         XCTAssertEqual(fixture.server.unexpectedPaths, [])
+    }
+
+    func testHomeDefersOffscreenPostersAndKeepsTheirPositionOnReturn() async throws {
+        var profile = viewProfile()
+        profile.applicationPreferences.showHomeRecommendations = true
+        profile.applicationPreferences.autoRotateHomeRecommendations = false
+        profile.applicationPreferences.showRecentlyAdded = true
+        let fixture = makeFixture(countPerLibrary: 18, storage: ServerBrowseViewStorage(profile))
+        defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
+        let model = fixture.model
+        ServerBrowseViewProtocol.handler = { request in
+            let reply = fixture.server.reply(to: request)
+            guard request.url?.path.hasSuffix("/Items") == true,
+                  var rows = reply.body["Items"] as? [[String: Any]], !rows.isEmpty else { return reply }
+            rows[0]["BackdropImageTags"] = ["synthetic-hero"]
+            var body = reply.body
+            body["Items"] = rows
+            return .init(body: body)
+        }
+        try await loadHome(model)
+        XCTAssertFalse(model.homeRecommendations.isEmpty)
+        let (view, close) = openAccessibleWindow(model, size: NSSize(width: 1170, height: 820))
+        defer { close() }
+        try await settle(view)
+        XCTAssertFalse(model.displayedContinuing.isEmpty)
+        let first = try XCTUnwrap(model.browseItems(for: .libraryRecent).first)
+        let id = "detail-entry-" + DetailSourceKey(kind: "home-recent", itemID: first.id).id
+        func carousel(_ node: NSView) -> HomeCarouselScrollInput.Probe? {
+            (node as? HomeCarouselScrollInput.Probe) ?? node.subviews.lazy.compactMap(carousel).first
+        }
+        let scroll = try XCTUnwrap(carousel(view)?.enclosingScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        let originalHeight = document.bounds.height
+        XCTAssertEqual(scroll.contentView.bounds.minY, 0, accuracy: 1)
+        if NSWorkspace.shared.isVoiceOverEnabled || NSWorkspace.shared.isSwitchControlEnabled || NSApp.isFullKeyboardAccessEnabled {
+            XCTAssertNotNil(browseControl(id, in: view), "Assistive navigation must not wait for a scroll")
+        } else {
+            XCTAssertNil(browseControl(id, in: view), "The next shelf lies below the visible resume cards")
+        }
+        let offset = try await scrollToFraction(1, scroll: scroll, in: view)
+        let card = try XCTUnwrap(browseControl(id, in: view))
+        let frame = try XCTUnwrap((card as AnyObject).accessibilityFrame?())
+        XCTAssertTrue(try XCTUnwrap(view.window).frame.contains(frame) && !frame.isEmpty)
+        XCTAssertEqual(document.bounds.height, originalHeight, accuracy: 2, "Mounting the row must not change the scroll range")
+        try press(id, in: view)
+        try await waitUntil("The first recent poster must open its own detail") { model.detail?.id == first.id }
+        try await settle(view)
+        try press("toolbar-back", in: view)
+        try await settle(view)
+        XCTAssertNil(model.detail)
+        XCTAssertNotNil(browseControl(id, in: view))
+        XCTAssertEqual(scroll.contentView.bounds.minY, offset, accuracy: 2)
+        await model.shutdown()
+    }
+
+    func testPreparedFavoritesLayOutOnlySmallAuthorizedRowsAndWaitForSelectionBeforeLoadingPictures() async throws {
+        try await checkPreparedFavorites(select: false)
+        try await checkPreparedFavorites(select: true)
+    }
+
+    private func checkPreparedFavorites(select: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ContinuingCache(directory: directory)
+        let fixture = makeFixture(countPerLibrary: 3, cache: cache)
+        defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
+        let model = fixture.model
+        let connection = try XCTUnwrap(model.connection)
+        let data = try JSONSerialization.data(withJSONObject: ["Id": "preview", "Type": "Movie", "Name": "合成电影",
+            "ImageTags": ["Primary": "v1"], "UserData": ["IsFavorite": true]])
+        let item = try JSONDecoder().decode(MediaItem.self, from: data)
+        cache.saveBrowse(.init(libraryIDs: ["movies", "series"], items: [item]), scope: .favorites, for: connection)
+        let saved = await cache.loadBrowse(.favorites, for: connection)
+        XCTAssertEqual(saved?.items.map(\.id), ["preview"])
+        let (view, close) = openAccessibleWindow(model)
+        defer { close() }
+        try await loadHome(model)
+        try await waitUntil("Small authorized preview") { model.preparedFavorites != nil }
+        try await settle(view)
+        XCTAssertEqual(model.page, "home")
+        XCTAssertTrue(model.serverBrowseCatalogItems.isEmpty)
+        let scroll = try XCTUnwrap(routeScroll(in: view, route: "favorites"))
+        let id = "detail-entry-" + DetailSourceKey(kind: "server-favorites", itemID: item.id).id
+        XCTAssertNil(browseControl(id, in: view))
+        XCTAssertNil(browseControl("favorites-all-movies", in: view))
+        XCTAssertTrue(fixture.server.unexpectedPaths.isEmpty, "A background layout must not request a poster")
+        if !select {
+            XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+            try await settle(view)
+            XCTAssertNil(routeScroll(in: view, route: "favorites"))
+            model.cancelSearch()
+            try await settle(view)
+            XCTAssertNil(routeScroll(in: view, route: "favorites"))
+            XCTAssertFalse(fixture.server.unexpectedPaths.contains { $0.hasSuffix("/preview/Images/Primary") })
+            await model.shutdown()
+            return
+        }
+        fixture.server.configure(delay: 0.25)
+        model.navigate(to: "favorites")
+        try await settle(view)
+        XCTAssertTrue(routeScroll(in: view, route: "favorites") === scroll)
+        XCTAssertNotNil(browseControl(id, in: view))
+        try await waitUntil("The visible card may request its image") {
+            fixture.server.unexpectedPaths.contains { $0.hasSuffix("/preview/Images/Primary") }
+        }
+        try await waitUntil("Fresh response replaces the local preview") { !model.serverBrowseLoading && model.serverBrowseComplete }
+        try await settle(view)
+        XCTAssertNil(browseControl(id, in: view))
+        XCTAssertNotNil(browseControl("favorites-all-movies", in: view))
+        await model.shutdown()
+    }
+
+    func testFavoritesLayoutBudgetSeparatesPreparedRowsFromVisitedOverviews() async throws {
+        for (previewCount, liveCount) in [(8, 24), (9, 26)] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let cache = ContinuingCache(directory: directory)
+            let fixture = makeFixture(countPerLibrary: liveCount, cache: cache)
+            defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
+            let model = fixture.model
+            let connection = try XCTUnwrap(model.connection)
+            let items = try (0..<previewCount).map { index in
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "Id": "preview-\(index)", "Type": "Movie", "Name": "合成电影 \(index)",
+                    "UserData": ["IsFavorite": true]
+                ])
+                return try JSONDecoder().decode(MediaItem.self, from: data)
+            }
+            cache.saveBrowse(.init(libraryIDs: ["movies", "series"], items: items), scope: .favorites, for: connection)
+            try await loadHome(model)
+            try await waitUntil("Even a larger preview can supply data") { model.preparedFavorites != nil }
+            XCTAssertEqual(model.preparedFavorites?.items.count, previewCount)
+            XCTAssertEqual(model.retainedFavorites?.entry.items.count, previewCount == 8 ? 8 : nil)
+            model.navigate(to: "favorites")
+            try await waitUntil("The full response must replace all preview items") {
+                model.serverBrowseComplete && !model.serverBrowseLoading
+            }
+            XCTAssertEqual(Set(model.serverBrowseCatalogItems.map(\.id)), fixture.server.expectedIDs(route: "favorites"))
+            XCTAssertEqual(model.serverBrowseCatalogItems.count, liveCount)
+            model.navigate(to: "home")
+            XCTAssertEqual(model.retainedFavorites?.entry.items.count, liveCount == 24 ? 24 : nil)
+            await model.shutdown()
+        }
+    }
+
+    func testSmallFavoritesStayMountedOnlyAcrossPeerTabsAndRecheckPermissions() async throws {
+        let fixture = makeFixture(countPerLibrary: 3)
+        defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
+        let model = fixture.model
+        try await loadHome(model)
+        let (view, close) = openAccessibleWindow(model)
+        defer { close() }
+        try await settle(view)
+        XCTAssertNil(routeScroll(in: view, route: "favorites"))
+        let id = "detail-entry-" + DetailSourceKey(kind: "server-favorites", itemID: "movies-0").id
+        try press("navigation-favorites", in: view)
+        try await waitUntil("Verified favorites") { model.serverBrowseComplete && !model.serverBrowseLoading }
+        try await settle(view)
+        let grid = try XCTUnwrap(routeScroll(in: view, route: "favorites"))
+        XCTAssertNotNil(browseControl(id, in: view))
+        try press("navigation-home", in: view)
+        try await settle(view)
+        XCTAssertTrue(routeScroll(in: view, route: "favorites") === grid)
+        XCTAssertNil(browseControl(id, in: view))
+        XCTAssertNil(browseControl("favorites-all-movies", in: view))
+        let center = CGPoint(x: grid.bounds.midX, y: grid.bounds.midY)
+        let hit = view.hitTest(grid.convert(center, to: view.superview))
+        XCTAssertFalse(hit === grid || hit?.isDescendant(of: grid) == true)
+        let responder = view.window?.firstResponder as? NSView
+        XCTAssertFalse(responder === grid || responder?.isDescendant(of: grid) == true)
+        try press("navigation-favorites", in: view)
+        try await settle(view)
+        XCTAssertTrue(routeScroll(in: view, route: "favorites") === grid)
+        XCTAssertNotNil(browseControl(id, in: view))
+        try await waitUntil("The second selection still verifies the feed") { !model.serverBrowseLoading && model.serverBrowseComplete }
+        try press("navigation-home", in: view)
+        try await settle(view)
+        XCTAssertTrue(routeScroll(in: view, route: "favorites") === grid)
+        model.refreshFromToolbar()
+        XCTAssertTrue(model.isToolbarRefreshing)
+        try await waitUntil("The explicit Home refresh has finished") { !model.isToolbarRefreshing }
+        try await settle(view)
+        XCTAssertNil(model.retainedFavorites, "A completed Home refresh must not resurrect the hidden grid")
+        XCTAssertNil(routeScroll(in: view, route: "favorites"))
+        try press("navigation-favorites", in: view)
+        try await waitUntil("Refresh did not disable favorites") { model.serverBrowseComplete && !model.serverBrowseLoading }
+        try await settle(view)
+        let next = try XCTUnwrap(routeScroll(in: view, route: "favorites"))
+        XCTAssertFalse(next === grid)
+        try press("navigation-home", in: view)
+        try await settle(view)
+        XCTAssertTrue(routeScroll(in: view, route: "favorites") === next)
+        XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+        try await settle(view)
+        XCTAssertNil(routeScroll(in: view, route: "favorites"))
+        model.cancelSearch()
+        try await settle(view)
+        XCTAssertNil(routeScroll(in: view, route: "favorites"))
+        ServerBrowseViewProtocol.handler = { request in
+            if request.url?.lastPathComponent == "Views" { return .init(body: ["Items": []]) }
+            return fixture.server.reply(to: request)
+        }
+        model.navigate(to: "favorites")
+        try await waitUntil("The NAS can revoke all previously visible libraries") { !model.serverBrowseLoading && model.libraries.isEmpty }
+        try await settle(view)
+        XCTAssertNil(browseControl(id, in: view))
+        model.navigate(to: "home")
+        try await settle(view)
+        XCTAssertNil(routeScroll(in: view, route: "favorites"))
+        XCTAssertNil(browseControl(id, in: view))
+        await model.shutdown()
+    }
+
+    func testLeavingFavoritesCategoryOrDetailDoesNotBuildAnInvisibleOverview() async throws {
+        let fixture = makeFixture(countPerLibrary: 3)
+        defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
+        let model = fixture.model
+        try await loadHome(model)
+        let (view, close) = openAccessibleWindow(model)
+        defer { close() }
+        for fromCategory in [true, false] {
+            model.navigate(to: "favorites")
+            try await waitUntil("Verified favorites") { model.serverBrowseComplete && !model.serverBrowseLoading }
+            try await settle(view)
+            if fromCategory {
+                try press("favorites-all-movies", in: view)
+                try await settle(view)
+                XCTAssertEqual(model.browseLevel, .favorites(.movies))
+            } else {
+                try press("detail-entry-" + DetailSourceKey(kind: "server-favorites", itemID: "movies-0").id, in: view)
+                try await waitUntil("Detail reached") { model.detail?.id == "movies-0" }
+                try await settle(view)
+            }
+            model.navigate(to: "home")
+            try await settle(view)
+            XCTAssertEqual(model.browseLevel, .root)
+            XCTAssertNil(model.detail)
+            XCTAssertNil(model.retainedFavorites)
+            XCTAssertNil(routeScroll(in: view, route: "favorites"))
+        }
+        await model.shutdown()
+    }
+
+    func testUnfilledRecommendationsAlreadyReserveTheirScrollRangeAndRefreshShapes() async throws {
+        let fixture = makeFixture(countPerLibrary: 30)
+        defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
+        let model = fixture.model
+        try await loadHome(model)
+        model.navigate(to: "searchLibrary")
+        let items = model.searchPresentation().items
+        XCTAssertEqual(items.count, 24)
+        let size = CGSize(width: 930, height: 650)
+        var shapes: [CGRect] = []
+        var hasTitles = false
+        func grid(paused: Bool) -> some View {
+            ScrollView {
+                RecommendationGrid(model: model, items: items, size: model.applicationPreferences.posterSize,
+                                   caption: .secondary, visit: model.searchVisitID, restoring: false)
+                    .disabled(paused)
+            }
+            .shelfRefreshViewport(size)
+            .onPreferenceChange(ShelfRefreshRegionsKey.self) { regions in
+                shapes = regions.filter { $0.cornerRadius == 9 }.map(\.frame)
+                // Only mounted cards publish a title region. The poster
+                // rectangles on their own cannot distinguish the two phases.
+                hasTitles = regions.contains { $0.cornerRadius == 6 }
+            }
+        }
+
+        // Freeze the opening layout before the first batch. A refresh can
+        // snapshot these exact regions even if the user hasn't seen artwork.
+        let host = NSHostingController(rootView: grid(paused: true))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        host.view.frame = CGRect(origin: .zero, size: size)
+        defer { window.contentViewController = nil; window.close() }
+        try await settle(host.view)
+        let scroll = try XCTUnwrap(probe(in: host.view, identifier: "search-results-grid")?.enclosingScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        let initial = shapes
+        let initialHeight = document.bounds.height
+        let immediate = NSWorkspace.shared.isVoiceOverEnabled || NSWorkspace.shared.isSwitchControlEnabled ||
+            NSApp.isFullKeyboardAccessEnabled
+        XCTAssertEqual(hasTitles, immediate, "Only assistive navigation should bypass the paused opening batch")
+        XCTAssertGreaterThan(initialHeight, size.height + 200)
+        XCTAssertGreaterThan(Set(initial.map(\.minY)).count, 1, "More than one visible row needs refresh coverage")
+        host.rootView = grid(paused: false)
+        try await waitUntil("The unpaused grid must replace its reservations with real cards") {
+            host.view.layoutSubtreeIfNeeded()
+            return hasTitles
+        }
+        try await settle(host.view)
+        XCTAssertTrue(probe(in: host.view, identifier: "search-results-grid")?.enclosingScrollView === scroll)
+        XCTAssertEqual(document.bounds.height, initialHeight, accuracy: 2)
+        XCTAssertEqual(initial.count, shapes.count)
+        for (before, after) in zip(initial, shapes) {
+            XCTAssertEqual(before.minX, after.minX, accuracy: 1)
+            XCTAssertEqual(before.minY, after.minY, accuracy: 1)
+            XCTAssertEqual(before.height, after.height, accuracy: 1)
+        }
+        await model.shutdown()
+    }
+
+    func testRecommendationGridKeepsLastCardReachableAcrossResizeReturnAndBatchChange() async throws {
+        let fixture = makeFixture(countPerLibrary: 30)
+        defer { fixture.session.invalidateAndCancel(); ServerBrowseViewProtocol.handler = nil }
+        let model = fixture.model
+        try await loadHome(model)
+        let (view, close) = openAccessibleWindow(model)
+        defer { close() }
+        let window = try XCTUnwrap(view.window)
+        model.navigate(to: "searchLibrary")
+        try await settle(view)
+        let first = model.searchPresentation().items
+        XCTAssertEqual(first.count, 24)
+        let scroll = try XCTUnwrap(probe(in: view, identifier: "search-results-grid")?.enclosingScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        let last = try XCTUnwrap(first.last)
+        func card(_ item: MediaItem) -> String {
+            "detail-entry-" + DetailSourceKey(kind: "search", itemID: item.id).id
+        }
+        for width in [1607.0, 930.0] {
+            window.setContentSize(NSSize(width: width, height: 650))
+            try await settle(view)
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: document.bounds.height - scroll.contentView.bounds.height))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            try await settle(view)
+            let button = try XCTUnwrap(browseControl(card(last), in: view))
+            let bounds = try XCTUnwrap(button.value(forKey: "accessibilityFrame") as? NSRect)
+            let viewport = window.convertToScreen(scroll.contentView.convert(scroll.contentView.bounds, to: nil))
+            XCTAssertGreaterThan(bounds.height, 140)
+            XCTAssertTrue(viewport.insetBy(dx: -1, dy: -1).contains(bounds), "\(viewport) should contain \(bounds)")
+        }
+        let offset = scroll.contentView.bounds.minY
+        XCTAssertGreaterThan(offset, 300)
+        try press(card(last), in: view)
+        try await waitUntil("Last recommendation must open its own detail") { model.detail?.id == last.id }
+        try await settle(view)
+        try press("toolbar-back", in: view)
+        try await settle(view)
+        XCTAssertNil(model.detail)
+        XCTAssertEqual(model.searchPresentation().items, first)
+        XCTAssertTrue(probe(in: view, identifier: "search-results-grid")?.enclosingScrollView === scroll)
+        XCTAssertEqual(scroll.contentView.bounds.minY, offset, accuracy: 2)
+
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await settle(view)
+        try press("search-recommendations-refresh", in: view)
+        try await settle(view)
+        let next = model.searchPresentation().items
+        XCTAssertEqual(next.count, 24)
+        XCTAssertEqual(next.prefix(6).map(\.id), model.searchDirectory.suffix(6).map(\.id))
+        let head = try XCTUnwrap(next.first)
+        try press(card(head), in: view)
+        try await waitUntil("A batch change must update the visible action") { model.detail?.id == head.id }
+        await model.shutdown()
     }
 
     func testDedicatedSearchFieldWaitsForReturnBeforeReplacingRecommendations() async throws {
@@ -2029,7 +2399,8 @@ final class ServerBrowseViewTests: XCTestCase {
         return saved
     }
 
-    private func makeFixture(countPerLibrary: Int = 36, storage: (any ApplicationPersisting)? = nil)
+    private func makeFixture(countPerLibrary: Int = 36, storage: (any ApplicationPersisting)? = nil,
+                             cache: ContinuingCache? = nil)
         -> (model: ApplicationModel, session: URLSession, server: ServerBrowseViewServer) {
         let server = ServerBrowseViewServer(countPerLibrary: countPerLibrary)
         ServerBrowseViewProtocol.handler = { server.reply(to: $0) }
@@ -2042,7 +2413,8 @@ final class ServerBrowseViewTests: XCTestCase {
         let model = ApplicationModel(storage: storage ?? ServerBrowseViewStorage(viewProfile()), credentials: credentials,
                                      clientFactory: { MediaServerClient(connection: $0, token: $1, deviceID: $2, session: session) },
                                      subtitleArchive: SubtitleArchive(directory: FileManager.default.temporaryDirectory
-                                        .appendingPathComponent("seat-server-browse-unused-\(UUID().uuidString)", isDirectory: true)))
+                                        .appendingPathComponent("seat-server-browse-unused-\(UUID().uuidString)", isDirectory: true)),
+                                     continuingCache: cache)
         return (model, session, server)
     }
 

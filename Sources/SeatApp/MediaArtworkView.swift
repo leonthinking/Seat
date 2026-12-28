@@ -428,6 +428,7 @@ struct MediaPoster: View {
     var landscapeContentMode: ContentMode = .fit
     var showsPlaceholder = true
     var previewKind: ContinuingCache.ArtworkKind? = nil
+    var deferLoad = false
     var reportsHomeArtwork = false
     var heroCanvasHeight: CGFloat? = nil
     // Preloaded and departing carousel slides keep the same request identity,
@@ -436,7 +437,8 @@ struct MediaPoster: View {
     var allowsManualRefresh = true
     @State private var retry = 0
     @State private var entry: PosterCache.Entry?
-    @State private var loadedKey: String?
+    @State private var displayed: (request: LoadID, complete: Bool)?
+    private var loadedKey: String? { displayed?.request.key }
     @State private var homeArtwork: HomeArtworkSnapshot?
     @MainActor static func requestKey(model: ApplicationModel, item: MediaItem, role: MediaArtworkRole,
                                       requestWidth: Int, libraryID: String = "") -> String {
@@ -470,14 +472,18 @@ struct MediaPoster: View {
 
     // Publish the sharp hero and the window palette together on both the
     // preview and live paths. A denied refresh withdraws both in the same frame.
-    private func display(_ result: PosterCache.Entry?, request: LoadID, scope: HomeArtworkScope?) {
+    private func display(_ result: PosterCache.Entry?, request: LoadID, scope: HomeArtworkScope?,
+                         complete: Bool = true) {
         guard !Task.isCancelled, request == loadID else { return }
-        if let preview = result?.previewKey, entry?.previewKey == preview, loadedKey == request.key { return }
+        // A transient failure can finish with the very same disk preview.
+        // Record completion even when there is no new bitmap to display.
+        let sameImage = result?.previewKey != nil && result?.previewKey == entry?.previewKey && loadedKey == request.key
+        displayed = (request, complete)
+        if sameImage { return }
         if result == nil, entry?.isPreview == true, let homeArtwork {
             model.withdrawHomePreview(homeArtwork)
         }
         entry = result
-        loadedKey = request.key
         if let access = request.homeAccess, role == .landscape {
             homeArtwork = result?.heroSnapshot(scope: scope, itemID: item.id,
                                                 requestKey: request.key, accessRevision: access)
@@ -501,6 +507,10 @@ struct MediaPoster: View {
 
     private func poster(for request: LoadID) -> some View {
         let mayLoad = !reportsHomeArtwork || request.homeAccess != nil
+        // Suspend pending reads when the retained grid leaves the screen.
+        // A finished request (including a failed one) keeps its task identity
+        // across tab changes, so toggling a tab never acts as a retry.
+        let suspended = deferLoad && (displayed?.request != request || displayed?.complete != true)
         return MediaPosterContent(image: mayLoad && loadedKey == request.key ? entry?.image : nil,
                            pending: mayLoad && loadedKey != request.key && model.connection != nil && !item.artworkSources(for: role).isEmpty,
                            item: item, role: role, landscapeContentMode: landscapeContentMode,
@@ -508,15 +518,15 @@ struct MediaPoster: View {
         .onChange(of: model.manualArtworkRefresh) { _, revision in
             // A retry is task state, not a new artwork identity. Don't wake
             // hidden neighbors or clear the visible preview while checking.
-            guard allowsManualRefresh, reportsHomeArtwork || previewKind != nil,
+            guard !deferLoad, allowsManualRefresh, reportsHomeArtwork || previewKind != nil,
                   entry == nil || entry?.isPreview == true else { return }
             retry = revision
         }
-        .task(id: request) {
-            guard !Task.isCancelled, request == loadID else { return }
+        .task(id: suspended ? nil : request) {
+            guard !deferLoad, !Task.isCancelled, request == loadID else { return }
             if loadedKey != request.key || !mayLoad || (entry?.isPreview == true && homeArtwork?.accessRevision != request.homeAccess) {
                 entry = nil
-                loadedKey = nil
+                displayed = nil
                 homeArtwork = nil
             }
             let requestScope = HomeArtworkScope(model: model)
@@ -534,7 +544,7 @@ struct MediaPoster: View {
             if let kind = reportsHomeArtwork ? .hero : previewKind, kind.role == role, let store = model.continuingCache {
                 loaded = await PosterCache.shared.loadBrowseEntry(key: request.key, sources: sources,
                     client: client, kind: kind, requestWidth: requestWidth, store: store) { preview in
-                        display(preview, request: request, scope: requestScope)
+                        display(preview, request: request, scope: requestScope, complete: false)
                     }
             } else {
                 loaded = await PosterCache.shared.loadEntry(key: request.key, sources: sources,
@@ -555,42 +565,51 @@ struct MediaPosterContent: View {
     var heroCanvasHeight: CGFloat? = nil
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                let base = LinearGradient(colors: [Color(red: 0.16, green: 0.20, blue: 0.23), SeatStyle.panel],
-                                          startPoint: .topLeading, endPoint: .bottomTrailing)
-                if heroCanvasHeight != nil && image == nil {
-                    // Only a missing recommendation needs the retained window
-                    // colour behind the toolbar. Never mask the photo itself.
-                    let height = max(1, geometry.size.height)
-                    base.mask {
-                        LinearGradient(stops: [
-                            .init(color: .clear, location: min(1, 10 / height)),
-                            .init(color: .white, location: min(1, SeatSidebarMetrics.titlebarHeight * 2 / height))
-                        ], startPoint: .top, endPoint: .bottom)
+        content.accessibilityLabel("\(item.name) 海报")
+    }
+
+    @ViewBuilder private var content: some View {
+        // Pending grid posters have no need for a gradient, image sizing
+        // or a separate geometry reader beneath the opaque loading colour.
+        if role == .poster, image == nil, showsPlaceholder, pending, heroCanvasHeight == nil {
+            ShelfRefreshSkeleton.fill
+        } else {
+            GeometryReader { geometry in
+                ZStack {
+                    let base = LinearGradient(colors: [Color(red: 0.16, green: 0.20, blue: 0.23), SeatStyle.panel],
+                                              startPoint: .topLeading, endPoint: .bottomTrailing)
+                    if heroCanvasHeight != nil && image == nil {
+                        // Only a missing recommendation needs the retained window
+                        // colour behind the toolbar. Never mask the photo itself.
+                        let height = max(1, geometry.size.height)
+                        base.mask {
+                            LinearGradient(stops: [
+                                .init(color: .clear, location: min(1, 10 / height)),
+                                .init(color: .white, location: min(1, SeatSidebarMetrics.titlebarHeight * 2 / height))
+                            ], startPoint: .top, endPoint: .bottom)
+                        }
+                    } else {
+                        base
                     }
-                } else {
-                    base
-                }
-                if let image, let heroCanvasHeight {
-                    FilmHeroImage(image: image, size: geometry.size, canvasHeight: heroCanvasHeight)
-                } else if let image {
-                    Image(nsImage: image).resizable()
-                        .aspectRatio(contentMode: role.isLandscape ? landscapeContentMode : .fill)
-                        .frame(width: geometry.size.width, height: geometry.size.height).clipped()
-                } else if showsPlaceholder, pending {
-                    ShelfRefreshSkeleton.fill
-                        .accessibilityHidden(true)
-                } else if showsPlaceholder {
-                    VStack(spacing: 12) {
-                        Image(systemName: "film").font(.system(size: 30, weight: .ultraLight))
-                            .foregroundStyle(Color.white.opacity(0.5))
-                        Text(role == .landscape ? "暂无横版海报" : "暂无海报").font(.system(size: 10))
-                            .foregroundStyle(SeatChrome.tertiaryText)
+                    if let image, let heroCanvasHeight {
+                        FilmHeroImage(image: image, size: geometry.size, canvasHeight: heroCanvasHeight)
+                    } else if let image {
+                        Image(nsImage: image).resizable()
+                            .aspectRatio(contentMode: role.isLandscape ? landscapeContentMode : .fill)
+                            .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                    } else if showsPlaceholder, pending {
+                        ShelfRefreshSkeleton.fill
+                            .accessibilityHidden(true)
+                    } else if showsPlaceholder {
+                        VStack(spacing: 12) {
+                            Image(systemName: "film").font(.system(size: 30, weight: .ultraLight))
+                                .foregroundStyle(Color.white.opacity(0.5))
+                            Text(role == .landscape ? "暂无横版海报" : "暂无海报").font(.system(size: 10))
+                                .foregroundStyle(SeatChrome.tertiaryText)
+                        }
                     }
                 }
             }
         }
-        .accessibilityLabel("\(item.name) 海报")
     }
 }

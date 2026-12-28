@@ -156,19 +156,22 @@ extension View {
 private struct BrowseVisibility: ViewModifier {
     let visible: Bool
     let keepOpaque: Bool
-    @State private var hiddenWidth: CGFloat?
+    // No layout pass is needed when recording the size of a visible page.
+    // Only the transition to hidden reads the most recent usable width.
+    private final class Viewport {
+        var width: CGFloat?
+    }
+    @State private var viewport = Viewport()
 
     func body(content: Content) -> some View {
         // Pin an inactive grid to its last viewport. The outer frame still
         // follows the native divider, whose trailing edge stays stationary.
-        content.frame(width: visible ? nil : hiddenWidth)
+        content.frame(width: visible ? nil : viewport.width)
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
-            .background {
-                GeometryReader { pane in
-                    Color.clear.onChange(of: !visible && pane.size.width > 0, initial: true) { _, freeze in
-                        hiddenWidth = freeze ? pane.size.width : nil
-                    }
-                }
+            .onGeometryChange(for: CGFloat?.self) { pane in
+                visible ? pane.size.width : nil
+            } action: { width in
+                if let width, width > 0 { viewport.width = width }
             }
             // With the detail fading in above this same picture, fading the
             // base too would expose the darker window between the two layers.

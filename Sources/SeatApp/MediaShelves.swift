@@ -149,6 +149,86 @@ enum MediaDisplayMode: String {
     }
 }
 
+/// The unloaded card has the same aspect ratio and caption metrics as the
+/// poster. Only visible placeholders belong in the refresh snapshot.
+private struct PosterReservation: View {
+    let visible: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if visible {
+                RoundedRectangle(cornerRadius: 9).fill(ShelfRefreshSkeleton.fill)
+                    .aspectRatio(2 / 3, contentMode: .fit)
+                    .shelfRefreshRegion(cornerRadius: 9)
+            } else {
+                Color.clear.aspectRatio(2 / 3, contentMode: .fit)
+            }
+            VStack(spacing: 3) {
+                Text(verbatim: " ").font(.system(size: 12, weight: .semibold))
+                Text(verbatim: " ").font(.system(size: 11))
+            }
+        }
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Use the same column breakpoints and row height before and after scrolling.
+struct HomeLibraryTiles<Content: View>: View {
+    @ViewBuilder let content: (CGFloat) -> Content
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
+            content(56)
+        }
+    }
+}
+
+/// Keep the original document height while a shelf is far below the fold.
+/// Once visited, keep its actual scroll view, images and keyboard targets.
+struct HomeShelf<Content: View>: View {
+    enum Section {
+        case posters(width: CGFloat)
+        case libraries(count: Int)
+    }
+
+    let section: Section
+    @ViewBuilder let content: () -> Content
+    @State private var reached = false
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
+
+    var body: some View {
+        if reached || voiceOver || switchControl || NSApp.isFullKeyboardAccessEnabled {
+            content().onAppear { reached = true }
+        } else {
+            reservation
+                .hidden()
+                .frame(maxWidth: .infinity)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .onGeometryChange(for: Bool.self) { pane in
+                    guard let viewport = pane.bounds(of: .scrollView(axis: .vertical)) else { return true }
+                    // Prepare the next row as the user approaches its heading.
+                    return viewport.maxY >= -80
+                } action: { nearby in
+                    if nearby { reached = true }
+                }
+        }
+    }
+
+    @ViewBuilder private var reservation: some View {
+        switch section {
+        case .posters(let width):
+            PosterReservation(visible: false).frame(width: width).padding(.bottom, 6)
+        case .libraries(let count):
+            HomeLibraryTiles { height in
+                ForEach(0..<count, id: \.self) { _ in Color.clear.frame(height: height) }
+            }
+        }
+    }
+}
+
 /// One page advances to the first clipped item. The final page may be
 /// right-aligned by the native scroll view and need not start on a whole cell.
 struct ShelfPage {
@@ -201,6 +281,9 @@ struct MediaShelf<Card: View>: View {
                 // absorb that rounding instead of shrinking a 16:9 thumbnail.
                 .fixedSize(horizontal: false, vertical: continuing)
                 .padding(.bottom, continuing ? 4 : 6)
+                // All cards in this rail share the same horizontal and vertical
+                // scroll clips. Resolve their refresh anchors together.
+                .shelfRefreshGrid()
                 .anchorPreference(key: ShelfBoundsKey.self, value: .bounds) { $0 }
             }
             .scrollIndicators(.hidden)
@@ -319,6 +402,66 @@ private struct ArtworkEdge: ViewModifier {
     }
 }
 
+/// Mount the native search editor before the grid fills the window. Only
+/// the opening recommendations of a new visit need this work. Submissions,
+/// shared lists and an existing scroll position always have their real rows.
+struct RecommendationGrid: View {
+    let model: ApplicationModel
+    let items: [MediaItem]
+    let size: PosterSize
+    let caption: Color
+    let visit: UUID
+    let restoring: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
+    @Environment(\.isEnabled) private var enabled
+    @State private var firstVisit: UUID?
+    @State private var limit = 0
+
+    private struct Pass: Equatable {
+        let visit: UUID
+        let count: Int
+        let limit: Int
+        let enabled: Bool
+        let immediate: Bool
+    }
+
+    var body: some View {
+        let mode = MediaDisplayMode.posters
+        let immediate = voiceOver || switchControl || NSApp.isFullKeyboardAccessEnabled || model.isToolbarRefreshing
+            || (firstVisit == nil ? restoring : firstVisit != visit)
+        let pass = Pass(visit: visit, count: items.count, limit: limit, enabled: enabled, immediate: immediate)
+        LazyVGrid(columns: mode.columns(size), alignment: .leading, spacing: mode.rowSpacing) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                if immediate || index < limit {
+                    DetailEntryButton(model: model, item: item, kind: "search") {
+                        MovieCard(model: model, item: item, caption: caption)
+                    }
+                } else {
+                    PosterReservation(visible: true)
+                }
+            }
+        }
+        .shelfRefreshGrid()
+        .background(BrowseViewProbe(identifier: "search-results-grid"))
+        .task(id: pass) {
+            guard !Task.isCancelled, pass.limit != .max else { return }
+            if pass.immediate || pass.limit >= pass.count {
+                limit = .max
+                return
+            }
+            guard pass.enabled else { return }
+            if firstVisit == nil { firstVisit = visit }
+            // Schedule from the previous layout, never queue several batches
+            // while the editor or the first frame is still busy.
+            try? await Task.sleep(for: .milliseconds(12))
+            guard !Task.isCancelled else { return }
+            let next = pass.limit + 4
+            limit = next >= pass.count ? .max : next
+        }
+    }
+}
+
 struct MovieCard: View {
     // Artwork invalidation belongs to MediaPoster. The current item already
     // carries the title, rating, progress and favorite state for this card.
@@ -327,6 +470,7 @@ struct MovieCard: View {
     var mode: MediaDisplayMode = .posters
     var caption: Color
     var seasons: SeriesPosterGrid.Seasons?
+    var deferArtwork = false
     @State private var hovered = false
 
     var body: some View {
@@ -334,7 +478,7 @@ struct MovieCard: View {
         let layout = list ? AnyLayout(HStackLayout(spacing: 15))
                           : AnyLayout(VStackLayout(alignment: .leading, spacing: 7))
         layout {
-            MediaPoster(model: model, item: item, previewKind: .poster)
+            MediaPoster(model: model, item: item, previewKind: .poster, deferLoad: deferArtwork)
                 .aspectRatio(2 / 3, contentMode: .fit)
                 .frame(width: list ? 74 : nil)
                 .overlay(alignment: .bottomTrailing) {

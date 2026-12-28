@@ -247,7 +247,18 @@ final class DetailPresentationTests: XCTestCase {
     func testRecommendationDissolvesSymmetricallyWithoutChangingCardMotion() {
         let hero = DetailTransitionMotion(sourceFrame: bounds, bounds: bounds, reduceMotion: false, stationary: true)
         XCTAssertTrue((0.32...0.38).contains(hero.duration), "Give hero copy time to dissolve between layouts")
-        XCTAssertEqual(hero.animation, .timingCurve(SeatMotion.posterCurve, duration: hero.duration))
+        let curve = DetailTransitionMotion.heroCurve
+        XCTAssertEqual(hero.animation, .timingCurve(curve, duration: hero.duration))
+        // The shared picture stays pinned. The first display interval should
+        // already move its copy. Both directions settle without overshoot.
+        let interval = 1 / (60 * hero.duration)
+        XCTAssertGreaterThan(curve.value(at: interval), 0.06)
+        XCTAssertGreaterThan(curve.value(at: 1 - interval), 0.99)
+        for step in 0..<100 {
+            let t = Double(step) / 100
+            let delta = curve.value(at: min(1, t + interval)) - curve.value(at: t)
+            XCTAssertTrue((0...0.09).contains(delta))
+        }
         XCTAssertEqual(hero.offset, .zero)
         XCTAssertEqual(hero.scale, 1)
         let reduced = DetailTransitionMotion(sourceFrame: bounds, bounds: bounds, reduceMotion: true, stationary: true)

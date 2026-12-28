@@ -2497,6 +2497,43 @@ final class ServerBrowseFeedTests: XCTestCase {
         }
     }
 
+    func testLateFavoritesPreviewKeepsDataWithoutMountingAGridDuringSearchReturn() async throws {
+        let directory = try await singleBrowseProfile(.favorites)
+        let model = try reopenFeed(in: directory).model
+        let cache = try XCTUnwrap(model.continuingCache)
+        let views = ServerFeedRequestLog(), gate = DispatchGroup()
+        ServerFeedProtocol.handler = { request in
+            if request.url?.lastPathComponent == "Views" {
+                views.append(request)
+                return .init(body: ServerFeedFixture.views, gate: gate)
+            }
+            return Self.browseReply(request, version: "new")
+        }
+        gate.enter()
+        do {
+            defer { gate.leave() }
+            model.refresh()
+            try await wait { !views.requests.isEmpty }
+            cache.queue.suspend()
+        }
+        do {
+            defer { cache.queue.resume() }
+            try await wait { model.triedFavoritesPreview }
+            XCTAssertNil(model.preparedFavorites)
+            XCTAssertTrue(SeatNavigation().requestSearch(model: model))
+            XCTAssertEqual(model.page, "searchLibrary")
+            model.cancelSearch()
+            XCTAssertEqual(model.page, "home")
+        }
+        try await wait { model.preparedFavorites != nil }
+        let preview = try XCTUnwrap(model.preparedFavorites)
+        XCTAssertTrue((1...8).contains(preview.items.count))
+        XCTAssertNil(model.retainedFavorites)
+        model.navigate(to: "favorites")
+        XCTAssertEqual(model.serverBrowseCatalogItems.map(\.id), preview.items.map(\.id))
+        XCTAssertTrue(model.serverBrowseLoading)
+    }
+
     func testFirstFavoritesDuringHomePreviewRejectsStaleGrantAndChecksViewsOnce() async throws {
         for revokeDuringRead in [false, true] {
             let directory = try await singleBrowseProfile(.favorites)

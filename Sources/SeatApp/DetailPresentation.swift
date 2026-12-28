@@ -111,9 +111,15 @@ struct DetailTransitionMotion: Equatable {
         scale = 0.985; anchor = UnitPoint(x: x, y: y); duration = 0.22
     }
 
+    // Both halves already share the picture. A deliberate click should
+    // start moving the title on the first frame. Use the same curve in
+    // either direction without changing the time budget or the card path.
+    static let heroCurve = UnitCurve.bezier(startControlPoint: UnitPoint(x: 0.20, y: 0.32),
+                                            endControlPoint: UnitPoint(x: 0.52, y: 1))
+
     var animation: Animation? {
         guard duration > 0 else { return nil }
-        return stationary ? .timingCurve(SeatMotion.posterCurve, duration: duration) : .easeOut(duration: duration)
+        return stationary ? .timingCurve(Self.heroCurve, duration: duration) : .easeOut(duration: duration)
     }
     var transition: AnyTransition {
         guard duration > 0 else { return .identity }

@@ -26,6 +26,7 @@ import SeatCore
     var serverBrowseComplete = false
     var serverBrowseLibraryIDs: [String] = []
     var activeCatalog: ServerBrowseFeed.Catalog?
+    var preparedOverview: ServerBrowseFeed.Catalog?
     // A response may enrich the current item without navigating. The controls
     // that wait for metadata also distinguish resolving an episode's series.
     var detail: MediaItem?
@@ -105,7 +106,7 @@ final class ApplicationModel: ObservableObject {
     private var aggregateSnapshots: [ContinuingCache.BrowseScope: ServerBrowseFeed.Catalog] = [:]
     // Until the first visit this is only a local preview, never evidence of
     // library membership for search, playback or changes to the collection.
-    private(set) var preparedFavorites: ContinuingCache.BrowseEntry?
+    var preparedFavorites: ContinuingCache.BrowseEntry? { windowChanges.preparedOverview?.entry }
     private(set) var triedFavoritesPreview = false
     // The saved sidebar and its grid can be displayed while Views is in
     // flight. Neither is a grant for search, playback, or restoring a detail.
@@ -353,6 +354,7 @@ final class ApplicationModel: ObservableObject {
         willSet { if newValue != page { recordBrowserDeparture() } }
         didSet {
             if page != oldValue {
+                if page != "home" { lastFavoritesTab = nil }
                 settledHomeRefresh?.cancel()
                 settledHomeRefresh = nil
                 // Switching search scope doesn't leave the original visit. A
@@ -410,6 +412,7 @@ final class ApplicationModel: ObservableObject {
             if oldValue?.id != newValue?.id || oldValue?.type != newValue?.type {
                 objectWillChange.send()
             }
+            if newValue != nil, windowChanges.preparedOverview == nil { lastFavoritesTab = nil }
             windowChanges.detail = newValue
             // A definitive rejection belongs to its detail. An unresolved
             // write, including failed local cleanup, still blocks the account.
@@ -1126,6 +1129,9 @@ final class ApplicationModel: ObservableObject {
 
     func refreshFromToolbar() {
         guard let connection, browserNavigationAllowed, !userStateBusy else { return }
+        // Dismiss a retained grid once. A refresh of Home must not remount
+        // it behind the toolbar cover or retry its posters when the cover lifts.
+        lastFavoritesTab = nil
         manualArtworkRefresh &+= 1
         refresh(preservingHomeRecommendations: true, automatic: false)
         let session = ToolbarRefreshSession(generation: generation, connection: connection, page: page,
@@ -1697,7 +1703,7 @@ final class ApplicationModel: ObservableObject {
         guard connection?.serverID == affected.serverID, connection?.userID == affected.userID else { return }
         continuingRevision &+= 1
         browseRevision &+= 1
-        preparedFavorites = nil
+        windowChanges.preparedOverview = nil
         bypassContinuingSnapshot = false
     }
 
@@ -1908,8 +1914,26 @@ final class ApplicationModel: ObservableObject {
         provisionalLibraries = []
         recentLibraries.removeAll()
         aggregateSnapshots.removeAll()
-        preparedFavorites = nil
+        windowChanges.preparedOverview = nil
         triedFavoritesPreview = false
+    }
+
+    // Keep only a small, complete overview behind Home. After startup a
+    // same-grant disk hit can prepare its layout, but not start poster I/O.
+    // A route change or retired snapshot invalidates this weak reference.
+    private weak var lastFavoritesTab: ServerBrowseFeed.Catalog?
+    var retainedFavorites: ServerBrowseFeed.Catalog? {
+        guard page == "home" else { return nil }
+        let prepared = windowChanges.preparedOverview
+        guard let catalog = lastFavoritesTab, catalog === aggregateSnapshots[.favorites] || catalog === prepared,
+              canPresentSnapshots, canBrowseCurrentMedia, connection?.kind.supportsFavorites == true,
+              !userStateBusy, !userStateNeedsRefresh, toolbarRefreshSession == nil,
+              (1...24).contains(catalog.entry.items.count) else { return nil }
+        let ids = catalog.entry.libraryIDs
+        guard !ids.isEmpty, ids == libraries.map(\.id), ids == latestLibraryResponse?.map(\.id),
+              accessibleHistoryLibraries == Set(ids),
+              !ids.contains(where: { deniedCatalogScopes.contains(.library($0)) }) else { return nil }
+        return catalog
     }
 
     // Only after Home has finished, use the normal cache queue and bounded
@@ -1922,13 +1946,18 @@ final class ApplicationModel: ObservableObject {
         guard !ids.isEmpty, latestLibraryResponse?.map(\.id) == ids, accessibleHistoryLibraries == Set(ids),
               !ids.contains(where: { deniedCatalogScopes.contains(.library($0)) }) else { return }
         let revision = browseRevision, access = homeAccessRevision, feed = serverBrowseGeneration
+        let visit = detailGeneration
         triedFavoritesPreview = true
         guard let entry = await continuingCache.loadBrowse(.favorites, for: connection, maximumBytes: 512 * 1024),
               !Task.isCancelled, generation == requestID, serverBrowseGeneration == feed,
               browseRevision == revision, homeAccessRevision == access, self.connection == connection,
               page == "home", detail == nil, hasReusableHomeCatalog, entry.libraryIDs == ids,
               latestLibraryResponse?.map(\.id) == ids, libraries.map(\.id) == ids else { return }
-        preparedFavorites = entry
+        let catalog = ServerBrowseFeed.Catalog(entry)
+        // A quick search or detail round trip can keep the same Home feed.
+        // Keep its data but don't create a hidden grid during the return.
+        if visit == detailGeneration, (1...8).contains(entry.items.count) { lastFavoritesTab = catalog }
+        windowChanges.preparedOverview = catalog
     }
 
     private func showAggregateSnapshot(_ scope: ContinuingCache.BrowseScope, page: String,
@@ -1999,11 +2028,12 @@ final class ApplicationModel: ObservableObject {
         // Restore the last complete, still-authorized scope in the navigation
         // turn, including a confirmed empty result. Always recheck it below.
         let scope = ServerBrowseFeed.browseScope(for: requestedPage)
-        if scope == .favorites, let entry = preparedFavorites {
-            preparedFavorites = nil
+        if scope == .favorites, let catalog = windowChanges.preparedOverview {
+            windowChanges.preparedOverview = nil
+            let ids = catalog.entry.libraryIDs
             if reuseSnapshot, canPresentSnapshots, aggregateSnapshots[.favorites] == nil,
-               entry.libraryIDs == libraries.map(\.id), entry.libraryIDs == latestLibraryResponse?.map(\.id) {
-                aggregateSnapshots[.favorites] = ServerBrowseFeed.Catalog(entry)
+               ids == libraries.map(\.id), ids == latestLibraryResponse?.map(\.id) {
+                aggregateSnapshots[.favorites] = catalog
             }
         }
         if reuseSnapshot {
@@ -2280,7 +2310,7 @@ final class ApplicationModel: ObservableObject {
         recentLibraries.removeAll { $0.libraryIDs != ids }
         if let libraryPreview, libraryPreview.libraryIDs != ids { self.libraryPreview = nil }
         aggregateSnapshots = aggregateSnapshots.filter { $0.value.entry.libraryIDs == ids }
-        if preparedFavorites?.libraryIDs != ids { preparedFavorites = nil }
+        if let preparedFavorites, preparedFavorites.libraryIDs != ids { windowChanges.preparedOverview = nil }
         if let homeSnapshot, homeSnapshot.libraryIDs != ids {
             self.homeSnapshot = nil
             if !catalogComplete { clearHomeRecommendations() }
@@ -2489,6 +2519,11 @@ final class ApplicationModel: ObservableObject {
             guard choices.contains(where: { $0.id == libraryID }) else { return }
         }
         let nextLevel = target.isSearch ? browseLevel : level
+        // Capture before dismissDetail or resetting the category. Only an
+        // already visible overview can be reused by the other tab.
+        if origin == .favorites, target == .home, level == .root, browseLevel == .root, detail == nil {
+            lastFavoritesTab = activeCatalog
+        }
         if page != destination || detail != nil || (libraryID ?? libraryDisplayID) != libraryDisplayID || nextLevel != browseLevel {
             recordBrowserDeparture()
         }

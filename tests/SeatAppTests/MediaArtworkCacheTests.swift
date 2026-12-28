@@ -123,6 +123,78 @@ final class MediaArtworkCacheTests: XCTestCase {
         await model.shutdown()
     }
 
+    func testRetainedPostersSuspendPendingReadsWithoutRetryingFinishedOfflinePreviews() async throws {
+        let fixture = makeClient(), connection = fixture.client.connection
+        let store = ContinuingCache(directory: try thumbnailDirectory())
+        let model = ApplicationModel(storage: CreditFixtureStorage(connection),
+            credentials: CredentialAccess(read: { _ in "fixture" }, save: { _, _ in }, remove: { _ in }),
+            clientFactory: { _, _, _ in fixture.client }, continuingCache: store)
+        model.libraries = [MediaLibrary(id: "library", name: "Fixture")]
+        model.selectedLibraryID = "library"
+        let cached = try media(["Id": "cached", "ImageTags": ["Primary": "a"]])
+        let missing = try media(["Id": "missing", "ImageTags": ["Primary": "b"]])
+        let key = try XCTUnwrap(ContinuingCache.ArtworkKey(connection: connection,
+            sources: cached.artworkSources(for: .poster), width: 600, kind: .poster))
+        let data = try png(width: 120, height: 180)
+        store.saveArtwork(try XCTUnwrap(NSBitmapImageRep(data: data)?.cgImage), sourceIndex: 0, key: key)
+        let disk = await store.loadArtwork(key)
+        XCTAssertNotNil(disk)
+        let requests = CacheRequests()
+        ArtworkCacheURLProtocol.handler = { request in
+            guard let path = request.url?.path, path.contains("/Images/") else {
+                throw ArtworkCacheURLProtocol.Delay.untilCancelled
+            }
+            requests.append(request)
+            switch requests.values.filter({ $0.url?.path == path }).count {
+            case 1: return (503, Data())
+            case 2: throw ArtworkCacheURLProtocol.Delay.untilCancelled
+            default: return (200, data)
+            }
+        }
+        func cards(hidden: Bool) -> some View {
+            HStack {
+                MediaPoster(model: model, item: cached, previewKind: .poster, deferLoad: hidden)
+                MediaPoster(model: model, item: missing, previewKind: .poster, deferLoad: hidden)
+            }.frame(width: 240, height: 180)
+        }
+        let host = NSHostingController(rootView: cards(hidden: false))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 180), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        defer {
+            window.contentViewController = nil
+            window.close()
+            fixture.session.invalidateAndCancel()
+            ArtworkCacheURLProtocol.handler = nil
+        }
+        func check(requested: Int, pending: Int) async throws {
+            let limit = ContinuousClock.now + .seconds(3)
+            var active = 0
+            repeat {
+                host.view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(35))
+                active = await fixture.session.allTasks.filter {
+                    $0.originalRequest?.url?.path.contains("/Images/") == true
+                }.count
+            } while (requests.values.count < requested || active != pending) && ContinuousClock.now < limit
+            XCTAssertEqual(requests.values.count, requested)
+            XCTAssertEqual(active, pending)
+        }
+        try await check(requested: 2, pending: 0)
+        host.rootView = cards(hidden: true)
+        try await check(requested: 2, pending: 0)
+        host.rootView = cards(hidden: false)
+        try await check(requested: 2, pending: 0)
+        model.refreshFromToolbar()
+        try await check(requested: 4, pending: 2)
+        host.rootView = cards(hidden: true)
+        try await check(requested: 4, pending: 0)
+        host.rootView = cards(hidden: false)
+        try await check(requested: 6, pending: 0)
+        await model.shutdown()
+    }
+
     func testMountedCardPostersRetryFailedBrowseArtworkWithoutObservingTheWholeWindow() async throws {
         let fixture = makeClient()
         let model = ApplicationModel(storage: CreditFixtureStorage(fixture.client.connection),
@@ -242,6 +314,150 @@ final class MediaArtworkCacheTests: XCTestCase {
         XCTAssertEqual(host.view.bounds.size, size)
     }
 
+    func testCreditRailOnlyRequestsNearbyPortraitsAndReachesLastMultilineCredit() async throws {
+        let fixture = makeClient()
+        let model = ApplicationModel(storage: CreditFixtureStorage(fixture.client.connection),
+            credentials: CredentialAccess(read: { _ in "fixture-token" }, save: { _, _ in }, remove: { _ in }),
+            clientFactory: { _, _, _ in fixture.client })
+        let requests = CacheRequests()
+        ArtworkCacheURLProtocol.handler = { request in
+            requests.append(request)
+            return (404, Data())
+        }
+        defer {
+            fixture.session.invalidateAndCancel()
+            ArtworkCacheURLProtocol.handler = nil
+        }
+        var credits = (0..<100).map { ["Id": "credit-\($0)", "Name": "演员 \($0)", "PrimaryImageTag": "v1"] }
+        credits[99]["Name"] = "演职员表最后一位名字很长的演员"
+        credits[99]["Role"] = "角色名也需要换行显示"
+        let item = try media(["People": credits])
+        var regions: [ShelfRefreshRegion] = []
+        let root = MediaDetailInformationView(model: model, people: item.people, streams: [], portraitCache: PosterCache())
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: 600, height: 320, alignment: .topLeading)
+            .shelfRefreshViewport(CGSize(width: 600, height: 320))
+            .onPreferenceChange(ShelfRefreshRegionsKey.self) { regions = $0 }
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 320),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        defer { window.contentViewController = nil; window.close() }
+        func rail(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { rail(in: $0) }.first
+        }
+        func waitForPortrait(_ index: Int) async throws {
+            let expected = "/emby/Items/credit-\(index)/Images/Primary"
+            let deadline = Date().addingTimeInterval(4)
+            while !requests.values.contains(where: { $0.url?.path == expected }), Date() < deadline {
+                host.view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(requests.values.contains { $0.url?.path == expected })
+        }
+        try await waitForPortrait(0)
+        try await Task.sleep(for: .milliseconds(180))
+        let scroll = try XCTUnwrap(rail(in: host.view))
+        let document = try XCTUnwrap(scroll.documentView)
+        let height = scroll.contentView.bounds.height
+        let captions = NSHostingView(rootView: VStack(spacing: 5) {
+            Text("姓名\n换行").font(.callout.weight(.medium))
+            Text("角色\n换行").font(.caption)
+        }.fixedSize())
+        XCTAssertGreaterThanOrEqual(height + 1, 80 + 5 + captions.fittingSize.height)
+        XCTAssertLessThan(requests.values.count, 50, "Opening one detail must not request the whole cast")
+        XCTAssertFalse(requests.values.contains { $0.url?.path.contains("credit-99/") == true })
+        func visiblePortraits() -> [CGRect] {
+            regions.filter { $0.cornerRadius == 14 && $0.visibleFrame.width > 70 }.map(\.frame)
+        }
+        let firstRow = visiblePortraits()
+        XCTAssertTrue((4...6).contains(firstRow.count))
+        XCTAssertTrue(firstRow.contains { $0.midX < 100 })
+        XCTAssertFalse(firstRow.contains { $0.midX > 540 })
+        XCTAssertGreaterThan(document.bounds.width, 10_000)
+        scroll.contentView.scroll(to: CGPoint(x: document.bounds.width - scroll.contentView.bounds.width, y: 0))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await waitForPortrait(99)
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue((4...6).contains(visiblePortraits().count))
+        XCTAssertTrue(visiblePortraits().contains { $0.midX > 540 }, "Refresh must cover the last visible portrait")
+        XCTAssertEqual(scroll.contentView.bounds.height, height, accuracy: 1)
+        XCTAssertLessThanOrEqual(document.bounds.height, height + 1, "The last person's name and role must fit")
+        await model.shutdown()
+    }
+
+    func testDepartingCreditRailRejectsLateRowsAfterAccountChangeOrLibraryRevocation() async throws {
+        let first = makeClient()
+        let second = makeClient(userID: "other", connectionID: first.client.connection.id)
+        let requests = CacheRequests()
+        ArtworkCacheURLProtocol.handler = { request in
+            requests.append(request)
+            return (404, Data())
+        }
+        defer {
+            first.session.invalidateAndCancel()
+            second.session.invalidateAndCancel()
+            ArtworkCacheURLProtocol.handler = nil
+        }
+        var users: [String] = []
+        let model = ApplicationModel(storage: CreditFixtureStorage(first.client.connection),
+            credentials: CredentialAccess(read: { _ in "fixture-token" }, save: { _, _ in }, remove: { _ in }),
+            clientFactory: { connection, _, _ in
+                users.append(connection.userID)
+                return connection.userID == "other" ? second.client : first.client
+            })
+        let cache = PosterCache()
+        func view(_ visit: Int, _ names: [String]) throws -> some View {
+            let people = names.map { ["Id": $0, "Name": $0, "PrimaryImageTag": "v1"] }
+            let item = try media(["People": people])
+            return MediaDetailInformationView(model: model, people: item.people, streams: [], portraitCache: cache)
+                .frame(width: 600, height: 240).id(visit)
+        }
+        let host = NSHostingController(rootView: try view(0, ["first"]))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 240),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = host
+        defer { window.contentViewController = nil; window.close() }
+        func waitFor(_ person: String) async throws {
+            let path = "/emby/Items/\(person)/Images/Primary"
+            let deadline = ContinuousClock.now + .seconds(4)
+            while !requests.values.contains(where: { $0.url?.path == path }), ContinuousClock.now < deadline {
+                host.view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertTrue(requests.values.contains { $0.url?.path == path })
+        }
+        try await waitFor("first")
+        // A row may become visible while the old detail is still fading out.
+        model.saved.connections = [second.client.connection]
+        host.rootView = try view(0, ["first", "late-account"])
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(users, ["viewer"])
+        let library = MediaLibrary(id: "library", name: "Fixture")
+        model.libraries = [library, MediaLibrary(id: "other", name: "Other")]
+        host.rootView = try view(1, ["second"])
+        try await waitFor("second")
+
+        let grant = model.windowArtworkRevision
+        model.libraries = [library]
+        XCTAssertNotEqual(grant, model.windowArtworkRevision)
+        XCTAssertTrue(model.canBrowseCurrentMedia)
+        host.rootView = try view(1, ["second", "late-grant"])
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(users, ["viewer", "other"])
+        host.rootView = try view(2, ["third"])
+        try await waitFor("third")
+        XCTAssertEqual(users, ["viewer", "other", "other"])
+        XCTAssertEqual(requests.values.count, 3)
+        await model.shutdown()
+    }
+
     func testRealCreditPortraitsRejectMissingIdentitiesAndReplaceSameNameAndStaleImages() async throws {
         let fixture = makeClient()
         let connection = fixture.client.connection
@@ -315,7 +531,10 @@ final class MediaArtworkCacheTests: XCTestCase {
             var colors: [Int] = []
             for x in stride(from: 0, to: bitmap.pixelsWide, by: 8) {
                 for y in stride(from: 0, to: bitmap.pixelsHigh, by: 8) {
-                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    // At alpha 1/255, rounding an antialiased placeholder corner
+                    // can produce fully saturated, but invisible, blue pixels.
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                          color.alphaComponent > 0.9 else { continue }
                     let components = [color.redComponent, color.greenComponent, color.blueComponent]
                     // ColorSync converts the device-RGB fixture to the window's
                     // display profile. Match the dominant hue, including wide gamut.
@@ -339,6 +558,7 @@ final class MediaArtworkCacheTests: XCTestCase {
         try await expect([0, 1])
         host.rootView = try view([second, updated] + invalid)
         try await expect([1, 2])
+        XCTAssertTrue(recorder.values.map(requestKey).contains(updatedKey))
         host.rootView = try view([first, second] + invalid)
         try await expect([0, 1])
         XCTAssertEqual(recorder.values.map(requestKey).sorted(), [firstKey, otherKey, updatedKey].sorted())

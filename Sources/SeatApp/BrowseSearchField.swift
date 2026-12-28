@@ -28,8 +28,11 @@ struct BrowseSearchField: NSViewRepresentable {
                 guard !Task.isCancelled, let self, let window, isEnabled,
                       let configuration, configuration.focusRequest == id,
                       configuration.consumeRequest(id) else { return }
-                if currentEditor() == nil { window.makeFirstResponder(self) }
-                selectText(nil)
+                if let editor = currentEditor() {
+                    if !composing { editor.selectAll(nil) }
+                } else {
+                    window.makeFirstResponder(self)
+                }
             }
         }
 
@@ -107,7 +110,13 @@ struct BrowseSearchField: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: Field, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? 240, height: nsView.intrinsicContentSize.height)
+        let width = proposal.width ?? 240
+        // The toolbar already reserves the large search field's exact height.
+        // Asking AppKit to size its text cell also lays out the field editor.
+        if #available(macOS 26, *), proposal.height == 36, nsView.controlSize == .extraLarge {
+            return CGSize(width: width, height: 36)
+        }
+        return CGSize(width: width, height: nsView.intrinsicContentSize.height)
     }
 }
 

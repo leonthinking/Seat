@@ -351,7 +351,8 @@ struct SeatRootView: View {
         // source visible underneath until the transition has actually ended.
         let coveringDetail = detailPresentation.keepsBrowseSourceVisible && !detailPresentation.motion.stationary
         let searchCoversHome = searchPage != nil && model.searchSource == nil && model.detail == nil
-        let list = coveredList ?? BrowseDestination(rawValue: model.page)
+        let retained = model.retainedFavorites
+        let list: BrowseDestination? = retained != nil ? .favorites : coveredList ?? BrowseDestination(rawValue: model.page)
         return ZStack {
             ZStack {
                 HomeInkReader(ink: windowInk) { artwork in homeContent(artwork) }
@@ -383,16 +384,18 @@ struct SeatRootView: View {
                 .transition(libraryShelf ? .move(edge: .trailing) : .opacity)
                 .zIndex(libraryShelf ? 1 : 0)
                 if let list, !list.isSearch && (list.isServerBrowse || list == .libraryRecent) {
-                    ServerBrowseReader { serverBrowseContent(list) }
+                    ServerBrowseReader { serverBrowseContent(list, retained: retained) }
                         .browseViewport(pageInsets())
                         .background { if secondary { panelBackground } }
-                        .browseVisibility(model.detail == nil && searchPage == nil,
-                                          keepOpaque: coversList || (coveringDetail && searchPage == nil))
+                        .environment(\.colorScheme, hasBrowsePoster && browseAppearance.isLight ? .light : .dark)
+                        .tint(hasBrowsePoster ? browseAppearance.accentText : SeatStyle.accent)
+                        .browseVisibility(retained == nil && model.detail == nil && searchPage == nil,
+                                          keepOpaque: retained == nil && (coversList || (coveringDetail && searchPage == nil)))
                         .shelfRefreshPage()
                         .geometryGroup()
                         .id("\(connection.id)|\(list.rawValue)|\(model.browseLevel.category?.rawValue ?? "")")
                         .transition(secondary ? .move(edge: .trailing) : .opacity)
-                        .zIndex(secondary ? 1 : 0)
+                        .zIndex(retained != nil ? -1 : secondary ? 1 : 0)
                 }
             }
             .animation(animation, value: shelfSlide)
@@ -1129,26 +1132,19 @@ struct SeatRootView: View {
     private var librarySearchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            SearchRequestReader(navigation: navigation) { requestID in
-                TextField("在此列表查找", text: $model.query)
-                    .textFieldStyle(.plain).font(.system(size: 12)).onChange(of: model.query) { _, _ in model.searchChanged() }
-                    .accessibilityLabel("在当前片库的筛选结果中查找")
-                    .accessibilityIdentifier("library-search")
-                    .focused($searchFocused)
-                    .task(id: requestID) {
-                        guard let requestID else { return }
-                        await Task.yield()
-                        guard !Task.isCancelled else { return }
-                        if navigation.consumeSearchRequest(model: model, requestID: requestID) { searchFocused = true }
+            // Only the destination field consumes a search focus request.
+            TextField("在此列表查找", text: $model.query)
+                .textFieldStyle(.plain).font(.system(size: 12)).onChange(of: model.query) { _, _ in model.searchChanged() }
+                .accessibilityLabel("在当前片库的筛选结果中查找")
+                .accessibilityIdentifier("library-search")
+                .focused($searchFocused)
+                .onSubmit {
+                    requestSearch()
+                    if model.page == "searchList", model.searchSource == .library {
+                        model.submitSearchDraft()
                     }
-                    .onSubmit {
-                        requestSearch()
-                        if model.page == "searchList", model.searchSource == .library {
-                            model.submitSearchDraft()
-                        }
-                    }
-                    .help("按片名逐词查找，回车或 ⌘F 保留当前筛选和排序")
-            }
+                }
+                .help("按片名逐词查找，回车或 ⌘F 保留当前筛选和排序")
             if !model.query.isEmpty {
                 Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
@@ -1259,7 +1255,9 @@ struct SeatRootView: View {
         let appearance = validHomeArtwork(artwork)?.homeAppearance ?? .neutral
         // A moving divider changes insets and the banner size. Keep shelf
         // construction outside that callback.
-        let shelves = homeShelves(appearance).modifier(FilmHeroSupportingCopy(detail: false))
+        let shelves = VStack(alignment: .leading, spacing: HomeHeroCarousel.shelfGap) {
+            homeShelves(appearance)
+        }.modifier(FilmHeroSupportingCopy(detail: false))
         let libraryName = selectedLibraryTitle
         return GeometryReader { geometry in
             let contentInset: CGFloat = geometry.size.width < 760 ? 24 : 40
@@ -1394,7 +1392,9 @@ struct SeatRootView: View {
         }
         if homeHasLibrarySection {
             let libraries = model.homeDisplayLibraries
-            if model.applicationPreferences.showRecentlyAdded { homeLibraryRail(appearance) }
+            if model.applicationPreferences.showRecentlyAdded {
+                ServerBrowseReader { homeLibraryRail(appearance) }
+            }
             VStack(alignment: .leading, spacing: 14) {
                 sectionTitle("我的片库", caption: caption, subtitle: libraries.count > 1 ? "\(libraries.count) 个" : "")
                 if libraries.isEmpty {
@@ -1416,23 +1416,28 @@ struct SeatRootView: View {
                     .buttonStyle(.plain).help("打开片库 \(library.name)")
                     .accessibilityIdentifier("home-library-\(library.id)")
                 } else {
-                    let titles = model.homeLibraryTitles
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
-                        ForEach(libraries) { library in
-                            let title = titles[library.id] ?? library.name
-                            Button {
-                                openShelf(.library, libraryID: library.id)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: library.collectionType == "tvshows" ? "tv" : "film")
-                                        .font(.system(size: 20)).foregroundStyle(appearance.accentText)
-                                    Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                                    Spacer(minLength: 0)
-                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(appearance.secondaryText)
-                                }.padding(17).background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 12)).shelfRefreshRegion(cornerRadius: 12)
-                            }.buttonStyle(.plain).help("浏览 \(title)")
-                            .accessibilityIdentifier("home-library-\(library.id)")
+                    HomeShelf(section: .libraries(count: libraries.count)) {
+                        let titles = model.homeLibraryTitles
+                        HomeLibraryTiles { height in
+                            ForEach(libraries) { library in
+                                let title = titles[library.id] ?? library.name
+                                Button {
+                                    openShelf(.library, libraryID: library.id)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: library.collectionType == "tvshows" ? "tv" : "film")
+                                            .font(.system(size: 20)).foregroundStyle(appearance.accentText)
+                                        Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(appearance.secondaryText)
+                                    }.padding(.horizontal, 17).frame(height: height)
+                                        .background(appearance.panelFill, in: RoundedRectangle(cornerRadius: 12))
+                                        .shelfRefreshRegion(cornerRadius: 12)
+                                }.buttonStyle(.plain).help("浏览 \(title)")
+                                .accessibilityIdentifier("home-library-\(library.id)")
+                            }
                         }
+                        .shelfRefreshGrid()
                     }
                 }
             }
@@ -1476,9 +1481,11 @@ struct SeatRootView: View {
                 Text("此片库暂无可展示的内容。")
                     .font(.system(size: 13)).foregroundStyle(caption).padding(.vertical, 20)
             } else if !rail.isEmpty {
-                MediaShelf(items: rail, cardWidth: model.applicationPreferences.posterSize.homeWidth, continuing: false) { item in
-                    DetailEntryButton(model: model, item: item, kind: "home-recent") {
-                        MovieCard(model: model, item: item, caption: caption)
+                HomeShelf(section: .posters(width: model.applicationPreferences.posterSize.homeWidth)) {
+                    MediaShelf(items: rail, cardWidth: model.applicationPreferences.posterSize.homeWidth, continuing: false) { item in
+                        DetailEntryButton(model: model, item: item, kind: "home-recent") {
+                            MovieCard(model: model, item: item, caption: caption)
+                        }
                     }
                 }
             }
@@ -1770,6 +1777,10 @@ struct SeatRootView: View {
                             .frame(maxWidth: .infinity).padding(.vertical, 62)
                             .background(BrowseViewProbe(identifier: "search-complete-empty"))
                         }
+                    } else if !list && query.isEmpty && displayMode(for: destination.rawValue) == .posters {
+                        RecommendationGrid(model: model, items: results, size: model.applicationPreferences.posterSize,
+                                           caption: browseCaption, visit: model.searchVisitID,
+                                           restoring: scrollMemory.position(for: scrollScope) != nil)
                     } else if list || query.isEmpty {
                         searchGrid(results, groups: batch.groups)
                     } else {
@@ -1855,8 +1866,8 @@ struct SeatRootView: View {
         model.catalogContentPending && !model.canOpenHomeLibraryRail
     }
 
-    private func serverBrowseContent(_ destination: BrowseDestination) -> some View {
-        let items = model.browseItems(for: destination)
+    private func serverBrowseContent(_ destination: BrowseDestination, retained: ServerBrowseFeed.Catalog?) -> some View {
+        let items = retained?.entry.items ?? model.browseItems(for: destination)
         let isContinuing = destination == .continuing
         let mode = displayMode(for: destination.rawValue)
         let seriesGrid = destination == .series && mode == .posters ? model.seriesListGrid : nil
@@ -1930,7 +1941,8 @@ struct SeatRootView: View {
                     LazyVGrid(columns: mode.columns(model.applicationPreferences.posterSize, continuing: isContinuing),
                               alignment: .leading, spacing: mode.rowSpacing) {
                         if overview {
-                            favoriteSections(model.favoriteGroups, mode: mode, kind: "server-favorites")
+                            favoriteSections(retained?.favoriteGroups ?? model.favoriteGroups, mode: mode,
+                                             kind: "server-favorites", deferArtwork: retained != nil)
                         } else {
                             browseCards(seriesGrid?.posters ?? items, destination: destination, mode: mode, seriesGrid: seriesGrid)
                         }
@@ -1951,10 +1963,11 @@ struct SeatRootView: View {
         }.accessibilityIdentifier("server-\(destination.rawValue)-scroll")
     }
 
-    private func favoriteSections(_ groups: [SearchPresentation.Group], mode: MediaDisplayMode, kind: String) -> some View {
+    private func favoriteSections(_ groups: [SearchPresentation.Group], mode: MediaDisplayMode, kind: String,
+                                  deferArtwork: Bool = false) -> some View {
         ForEach(groups, id: \.title) { group in
             Section {
-                browseCards(group.items, destination: .favorites, mode: mode, kind: kind)
+                browseCards(group.items, destination: .favorites, mode: mode, kind: kind, deferArtwork: deferArtwork)
             } header: {
                 HStack(spacing: 12) {
                     let title = "收藏的" + group.title
@@ -1988,7 +2001,7 @@ struct SeatRootView: View {
     }
 
     private func browseCards(_ items: [MediaItem], destination: BrowseDestination, mode: MediaDisplayMode,
-                             kind: String? = nil, seriesGrid: SeriesPosterGrid? = nil) -> some View {
+                             kind: String? = nil, seriesGrid: SeriesPosterGrid? = nil, deferArtwork: Bool = false) -> some View {
         ForEach(items) { item in
             Group {
                 if let seriesGrid, let seasons = seriesGrid.seasonsByPosterID[item.id] {
@@ -1999,7 +2012,7 @@ struct SeatRootView: View {
                                  appearance: browseAppearance)
                 } else {
                     DetailEntryButton(model: model, item: item, kind: kind ?? "server-\(destination.rawValue)") {
-                        MovieCard(model: model, item: item, mode: mode, caption: browseCaption)
+                        MovieCard(model: model, item: item, mode: mode, caption: browseCaption, deferArtwork: deferArtwork)
                     }
                 }
             }
