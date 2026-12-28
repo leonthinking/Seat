@@ -3,6 +3,7 @@ import SwiftUI
 /// A draft belongs to the field until Return. In particular, the input method
 /// can update its marked range without triggering a lookup or saving a term.
 struct BrowseSearchField: NSViewRepresentable {
+    static let height: CGFloat = 36
     @Binding var text: String
     let focusRequest: UUID?
     let consumeRequest: (UUID) -> Bool
@@ -113,8 +114,8 @@ struct BrowseSearchField: NSViewRepresentable {
         let width = proposal.width ?? 240
         // The toolbar already reserves the large search field's exact height.
         // Asking AppKit to size its text cell also lays out the field editor.
-        if #available(macOS 26, *), proposal.height == 36, nsView.controlSize == .extraLarge {
-            return CGSize(width: width, height: 36)
+        if #available(macOS 26, *) {
+            return CGSize(width: width, height: Self.height)
         }
         return CGSize(width: width, height: nsView.intrinsicContentSize.height)
     }

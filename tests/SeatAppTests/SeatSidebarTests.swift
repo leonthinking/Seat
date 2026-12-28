@@ -547,7 +547,7 @@ final class SeatSidebarTests: XCTestCase {
         let root = AnyView(content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(backdrop).preferredColorScheme(.dark).tint(SeatStyle.accent)
             .background(SeatSidebarGeometry(id: "test-root"))
-            .onPreferenceChange(SeatSidebarFrameKey.self) { measured in
+            .onControlFramesChange { measured in
                 // AppKit offscreen hosts can place SwiftUI's global origin
                 // outside the content bitmap. Compare local layout and pixels
                 // relative to a separately measured root, never a fixed offset.

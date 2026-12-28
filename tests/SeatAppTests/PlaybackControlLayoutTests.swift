@@ -150,7 +150,7 @@ final class PlaybackControlLayoutTests: XCTestCase {
             let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(),
                                              availableWidth: width)
                 .frame(width: width, height: 240)
-                .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+                .onControlFramesChange { frames = $0 }
             let host = NSHostingController(rootView: root)
             let window = NSWindow(contentViewController: host)
             window.isReleasedWhenClosed = false

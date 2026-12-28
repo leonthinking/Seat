@@ -1,11 +1,58 @@
 import Combine
 import Foundation
+import Observation
 import XCTest
 import SeatCore
 @testable import SeatApp
 
 @MainActor
 final class SeatNavigationTests: XCTestCase {
+    func testTabAndEmptySearchNotifyRouteReadersWithoutInvalidatingMediaRows() async throws {
+        let model = fixture().model
+        let navigation = SeatNavigation()
+        var pages: [String] = []
+        var broadcasts = 0
+        let page = model.$page.dropFirst().sink { pages.append($0) }
+        let all = model.objectWillChange.sink { broadcasts += 1 }
+        defer { page.cancel(); all.cancel() }
+
+        let route = expectation(description: "The foreground route sees the tab selection")
+        withObservationTracking {
+            _ = model.page
+        } onChange: { route.fulfill() }
+        model.navigate(to: "favorites")
+        model.navigate(to: "home")
+        let visit = expectation(description: "The recommendation grid sees a new visit")
+        withObservationTracking {
+            _ = model.searchVisitID
+        } onChange: { visit.fulfill() }
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        XCTAssertEqual(pages, ["favorites", "home", "searchLibrary"])
+        XCTAssertEqual(broadcasts, 0)
+        XCTAssertTrue(navigation.consumeSearchRequest(model: model))
+        await fulfillment(of: [route, visit], timeout: 1)
+        await model.shutdown()
+    }
+
+    func testEmptySearchReplacesAnUnsubmittedDraftButRestoresItOnBack() {
+        let model = fixture().model
+        let navigation = SeatNavigation()
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        model.editSearchDraft("未提交的草稿")
+        model.navigate(to: "home")
+        XCTAssertTrue(model.searchTerm.isEmpty)
+        XCTAssertFalse(model.searchDraft.isEmpty)
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        XCTAssertTrue(model.searchTerm.isEmpty)
+        XCTAssertTrue(model.searchDraft.isEmpty)
+        model.navigateBack()
+        XCTAssertEqual(model.page, "home")
+        model.navigateBack()
+        XCTAssertEqual(model.page, "searchLibrary")
+        XCTAssertEqual(model.searchDraft, "未提交的草稿")
+        XCTAssertTrue(model.recentSearches.isEmpty)
+    }
+
     func testExplicitSearchPreservesScopeFiltersAndCatalogWithoutRefresh() async throws {
         let fixture = fixture()
         let model = fixture.model

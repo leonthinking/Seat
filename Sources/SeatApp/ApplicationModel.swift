@@ -1,6 +1,29 @@
 import SwiftUI
 import SeatCore
 
+/// The route is a window input. A selection must reach every reader of
+/// `page` and every subscriber of `$page`, without waking all of the media
+/// rows that observe the application for unrelated artwork changes.
+@propertyWrapper
+final class BrowsePageSelection: Observable {
+    private let observation = ObservationRegistrar()
+    @Published private var page: String
+
+    init(wrappedValue: String) { page = wrappedValue }
+
+    var wrappedValue: String {
+        get {
+            observation.access(self, keyPath: \.wrappedValue)
+            return page
+        }
+        set {
+            observation.withMutation(of: self, keyPath: \.wrappedValue) { page = newValue }
+        }
+    }
+
+    var projectedValue: Published<String>.Publisher { $page }
+}
+
 // Window-only changes must not rebuild every observed media row.
 // Keep these signals separate so dragging a divider never invalidates artwork.
 @Observable private final class WindowChanges {
@@ -9,6 +32,8 @@ import SeatCore
     var artworkOwnership: UInt = 0
     var cardArtwork: UInt = 0
     var searchDraft = ""
+    var browseHistory = BrowseHistory()
+    var searchPosition = BrowseVisit.SearchPosition()
     var noticeVersion: UInt = 0
 
     // The picker may finish discovery before either media request. Views
@@ -206,7 +231,10 @@ final class ApplicationModel: ObservableObject {
         get { windowChanges.searchDraft }
         set { windowChanges.searchDraft = newValue }
     }
-    @Published private var searchPosition = BrowseVisit.SearchPosition()
+    private var searchPosition: BrowseVisit.SearchPosition {
+        get { windowChanges.searchPosition }
+        set { windowChanges.searchPosition = newValue }
+    }
     var searchVisitID: UUID { searchPosition.id }
     var searchRecommendationOffset: Int { searchPosition.recommendationOffset }
     @Published private(set) var searchSource: BrowseDestination?
@@ -351,7 +379,7 @@ final class ApplicationModel: ObservableObject {
         hasBackDestination && (detail != nil || (browseLevel != .root && BrowseDestination(rawValue: page)?.isSearch != true))
     }
 
-    @Published var page = "home" {
+    @BrowsePageSelection var page = "home" {
         willSet { if newValue != page { recordBrowserDeparture() } }
         didSet {
             if page != oldValue {
@@ -466,7 +494,12 @@ final class ApplicationModel: ObservableObject {
     // Home has independently authorized hero, catalog and Resume entries.
     // Keep the root entry's scope through nested details and back/forward.
     private var detailFromHomeResume = false
-    @Published private var browseHistory = BrowseHistory()
+    // The route itself already publishes the navigation. Keep history writes
+    // local to readers of Back, Forward, sort order and recent search terms.
+    private var browseHistory: BrowseHistory {
+        get { windowChanges.browseHistory }
+        set { windowChanges.browseHistory = newValue }
+    }
     private var applyingBrowserNavigation = false
     private var reusingSearchOriginCatalog = false
     private var accessibleHistoryLibraries: Set<String> = []
@@ -708,7 +741,7 @@ final class ApplicationModel: ObservableObject {
                    let destination = BrowseDestination(rawValue: location.page), destination.isRestorable,
                    destination.isAvailable(on: connection),
                    destination.isServerBrowse || location.libraryID.map(connection.libraryIDs.contains) == true {
-                    _page = Published(initialValue: location.page)
+                    _page = BrowsePageSelection(wrappedValue: location.page)
                     if destination == .library { _pendingLibraryID = Published(initialValue: location.libraryID) }
                 }
             }

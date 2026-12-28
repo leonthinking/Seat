@@ -48,10 +48,11 @@ private final class BrowseNavigationGeometry {
 
 /// Keep menu state current without rebuilding all browse routes on a toggle.
 private struct NavigationCommandsModifier: ViewModifier {
-    let actions: @MainActor () -> SeatNavigationActions
+    let actions: @MainActor (SeatNavigationActions.Target) -> SeatNavigationActions
+    @State private var target = SeatNavigationActions.Target()
 
     func body(content: Content) -> some View {
-        content.focusedSceneValue(\.seatNavigationActions, actions())
+        content.focusedSceneValue(\.seatNavigationActions, actions(target))
     }
 }
 
@@ -339,7 +340,7 @@ struct SeatRootView: View {
         }
     }
 
-    private func browseSurfaces(connection: ServerConnection, keepHomeOpaque: Bool) -> some View {
+    private func browseSurfaces(connection: ServerConnection, keepHomeOpaque: Bool, link: FilmHeroLink?) -> some View {
         let secondary = model.browseLevel != .root
         let libraryShelf = secondary && (model.page == "library" || model.searchSource == .library)
         let animation: Animation? = reduceMotion ? nil : .timingCurve(0.24, 0.75, 0.18, 1, duration: 0.28)
@@ -361,6 +362,7 @@ struct SeatRootView: View {
                         if !homeHasHero && hasBrowsePoster { homeReadingGradient }
                     }
                     .id(connection.id)
+                    .environment(\.filmHeroLink, link)
                     // Home derives its ink from the selected recommendation.
                     // Changing the list appearance must not restyle a hidden carousel.
                     .environment(\.colorScheme, .dark)
@@ -408,7 +410,10 @@ struct SeatRootView: View {
                         .shelfRefreshPage()
                         .geometryGroup()
                         .id("\(connection.id)|\(searchPage.rawValue)")
-                        .transition(.move(edge: .trailing))
+                        // The first commit precedes activation of the native
+                        // input method. Put the scope and suggestions in that
+                        // frame, with just one content inset left to travel.
+                        .transition(.asymmetric(insertion: .offset(x: 24, y: 0), removal: .move(edge: .trailing)))
                 }
             }
             .animation(animation, value: searchSlide)
@@ -434,47 +439,51 @@ struct SeatRootView: View {
                     // Keep the browse surfaces mounted while a detail is open. Their scroll
                     // views, focus and local presentation state belong to the browse route.
                     if let connection = model.connection {
-                        browseSurfaces(connection: connection, keepHomeOpaque: keepHomeOpaque)
+                        browseSurfaces(connection: connection, keepHomeOpaque: keepHomeOpaque, link: link)
                     } else {
                         welcome.padding(pageInsets()).browseVisibility(model.page != "servers")
                     }
                     if model.page == "servers" { servers.browseViewport(pageInsets()) }
-                    if model.page != "servers", let item = model.detail {
-                        DetailArtworkHost(model: model, item: item, preview: preview, policyOverride: HomeAtmospherePolicy(
-                            reduceTransparency: reduceTransparency, increasedContrast: contrast == .increased,
-                            reduceMotion: reduceMotion)) { loaded in
-                            let artwork = loaded.reading(on: browseAppearance)
-                            let titleOverPicture = scrolledDetailID != item.id && !model.seriesPresentation.showsAll
-                            MediaDetailView(model: model, item: item, artwork: artwork, scrollMemory: scrollMemory,
-                                            presentationScope: HomeArtworkScope(model: model))
-                                .environment(\.detailArtworkAppearance, artwork.appearance)
-                                .environment(\.colorScheme, artwork.appearance.isLight ? .light : .dark)
-                                .tint(artwork.appearance.accentText)
-                                .background {
-                                    if loaded.appearance.hasArtwork || windowPalette == nil {
-                                        artwork.background
-                                    } else {
-                                        // Don't let the retained list bleed through a
-                                        // pending detail that has no artwork of its own.
-                                        panelBackground
+                    // Keep the environment outside the conditional so a
+                    // departing detail receives the reverse handoff.
+                    ZStack {
+                        if model.page != "servers", let item = model.detail {
+                            DetailArtworkHost(model: model, item: item, preview: preview, policyOverride: HomeAtmospherePolicy(
+                                reduceTransparency: reduceTransparency, increasedContrast: contrast == .increased,
+                                reduceMotion: reduceMotion)) { loaded in
+                                let artwork = loaded.reading(on: browseAppearance)
+                                let titleOverPicture = scrolledDetailID != item.id && !model.seriesPresentation.showsAll
+                                MediaDetailView(model: model, item: item, artwork: artwork, scrollMemory: scrollMemory,
+                                                presentationScope: HomeArtworkScope(model: model))
+                                    .environment(\.detailArtworkAppearance, artwork.appearance)
+                                    .environment(\.colorScheme, artwork.appearance.isLight ? .light : .dark)
+                                    .tint(artwork.appearance.accentText)
+                                    .background {
+                                        if loaded.appearance.hasArtwork || windowPalette == nil {
+                                            artwork.background
+                                        } else {
+                                            // Don't let the retained list bleed through a
+                                            // pending detail that has no artwork of its own.
+                                            panelBackground
+                                        }
                                     }
-                                }
-                                .preference(key: DetailToolbarStyleKey.self, value: model.detail?.id == item.id
-                                    ? artwork.toolbarStyle(itemID: item.id, overPicture: titleOverPicture) : nil)
+                                    .preference(key: DetailToolbarStyleKey.self, value: model.detail?.id == item.id
+                                        ? artwork.toolbarStyle(itemID: item.id, overPicture: titleOverPicture) : nil)
+                            }
+                                .shelfRefreshPage()
+                                .geometryGroup()
+                                .id(String(reflecting: HomeArtworkScope(model: model)) + "|" + item.id)
+                                .transition(detailPresentation.motion.transition)
                         }
-                            .shelfRefreshPage()
-                            .geometryGroup()
-                            .id(String(reflecting: HomeArtworkScope(model: model)) + "|" + item.id)
-                            .transition(detailPresentation.motion.transition)
-                            .zIndex(2)
                     }
+                    .environment(\.filmHeroLink, link)
+                    .zIndex(2)
                 }
                 .overlayPreferenceValue(FilmHeroBounds.self) { bounds in
                     FilmHeroOverlay(bounds: bounds, link: link)
                         .id(bounds.home?.itemID).id(HomeArtworkScope(model: model)).id(model.windowArtworkRevision)
                 }
                 .clipped()
-                .environment(\.filmHeroLink, link)
                 .background {
                     // Keep the whole reading surface in place while detail art is pending.
                     // A successful detail covers it with its own background.
@@ -490,7 +499,7 @@ struct SeatRootView: View {
             // refresh cover needs to know if it can reveal that background.
             .modifier(ToolbarRefreshCover(model: model, usesWindowPalette: model.isToolbarRefreshing && windowPalette != nil))
             .contentShape(.interaction, BrowseInteractionArea())
-            .background(SeatSidebarGeometry(id: "content"))
+            .background(BrowseNavigationFrame(id: "content"))
         }
         .overlayPreferenceValue(SidebarEdgeAnchor.self) { sidebar in
             GeometryReader { window in
@@ -522,7 +531,7 @@ struct SeatRootView: View {
         rootLayout
         .ignoresSafeArea(.container, edges: .top)
         .onPreferenceChange(NavigationLayoutKey.self) { rootBounds = $0 }
-        .onPreferenceChange(SeatSidebarFrameKey.self) { frames in
+        .onPreferenceChange(BrowseNavigationFrameKey.self) { frames in
             navigationGeometry.homeBanner = frames["home-hero-image"]
             navigationGeometry.hasCinematicDetail = frames["detail-hero-info"] != nil
             guard let frame = frames["content"], frame != navigationGeometry.contentFrame else { return }
@@ -545,7 +554,7 @@ struct SeatRootView: View {
                         context: detailContext, detailID: model.detail?.id, isVisible: navigationAllowed,
                         frame: navigationGeometry.sourceFrames[sourceID], viewport: presentationBounds)
                 }, cancel: { detailPresentation.cancelReturnFocus() })))
-        .modifier(NavigationCommandsModifier(actions: { navigationActions }))
+        .modifier(NavigationCommandsModifier(actions: navigationActions))
         .onChange(of: HomeArtworkScope(model: model)) { _, _ in navigation.invalidateIfObsolete(model: model); synchronizeDetail() }
         .onChange(of: libraryKeyboardState) { _, state in
             let hasSelection = libraryKeyboard.selectedID != nil && libraryKeyboard.currentScope == state.scope
@@ -678,13 +687,20 @@ struct SeatRootView: View {
         }
     }
 
-    private var navigationActions: SeatNavigationActions {
+    private func navigationActions(_ target: SeatNavigationActions.Target) -> SeatNavigationActions {
+        // Keep the latest geometry, selection and motion policy even if the
+        // menu items themselves haven't changed.
+        target.refresh = model.refreshFromToolbar
+        target.search = requestSearch
+        target.goBack = goBack
+        target.goForward = goForward
+        target.toggleSidebar = toggleSidebar
         let compact = rootBounds.width > 0 && rootBounds.width < SidebarLayout.rightContentMin + SidebarLayout.minWidth
         return .init(canRefresh: navigationAllowed && model.connection != nil && !model.userStateBusy && !model.isToolbarRefreshing,
-              refresh: model.refreshFromToolbar, canSearch: navigation.canSearch(model: model), canGoBack: navigationAllowed && model.canNavigateBack,
+              canSearch: navigation.canSearch(model: model), canGoBack: navigationAllowed && model.canNavigateBack,
               canGoForward: navigationAllowed && model.canNavigateForward,
               canToggleSidebar: navigationAllowed && !compact, sidebarVisible: !sidebarCollapsed && !compact,
-              search: requestSearch, goBack: goBack, goForward: goForward, toggleSidebar: toggleSidebar)
+              target: target)
     }
 
     private func requestSearch() {
@@ -907,25 +923,30 @@ struct SeatRootView: View {
                         }
                     }
                     .environment(\.colorScheme, toggleOverArtwork ? leadingScheme : (sidebarTone == .light ? .light : .dark))
-                    HStack(spacing: 8) {
-                        if model.connection != nil, separateSource {
-                            ToolbarSourcePicker(model: model, maxWidth: sourceLimit)
+                    // A fully open sidebar already owns these destinations.
+                    // Mount the menus as soon as the divider starts closing.
+                    if leading.sourceReveal > 0 || sidebarCollapsed {
+                        HStack(spacing: 8) {
+                            if model.connection != nil, separateSource {
+                                ToolbarSourcePicker(model: model, maxWidth: sourceLimit)
+                                    .focused($toolbarFocused)
+                                    .background {
+                                        if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-source") }
+                                    }
+                            }
+                            ToolbarGoMenu(model: model, includesServers: !separateSource)
                                 .focused($toolbarFocused)
                                 .background {
-                                    if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-source") }
+                                    if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-go") }
                                 }
                         }
-                        ToolbarGoMenu(model: model, includesServers: !separateSource)
-                            .focused($toolbarFocused)
-                            .background {
-                                if leading.sourceIsAvailable { SeatSidebarGeometry(id: "toolbar-go") }
-                            }
+                        .environment(\.colorScheme, leadingScheme)
+                        .opacity(leading.sourceReveal)
+                        .disabled(!leading.sourceIsAvailable)
+                        .allowsHitTesting(leading.sourceIsAvailable)
+                        .accessibilityHidden(!leading.sourceIsAvailable)
+                        .transition(.identity)
                     }
-                    .environment(\.colorScheme, leadingScheme)
-                    .opacity(leading.sourceReveal)
-                    .disabled(!leading.sourceIsAvailable)
-                    .allowsHitTesting(leading.sourceIsAvailable)
-                    .accessibilityHidden(!leading.sourceIsAvailable)
                 }
                 // Only the revealing menus need a trailing clip. Allow the
                 // pressed glass to expand outside its stationary 36 pt hit box.
@@ -1073,7 +1094,7 @@ struct SeatRootView: View {
                               consumeRequest: { navigation.consumeSearchRequest(model: model, requestID: $0) },
                               submit: { _ = model.submitSearchDraft() }, cancel: cancelSearch)
         }
-            .frame(width: layout.fieldWidth, height: 36)
+            .frame(width: layout.fieldWidth, height: BrowseSearchField.height)
             .background(SeatSidebarGeometry(id: "search-query"))
         // A window-wide cancel shortcut can intercept Escape before the
         // native field editor or the active input method has handled it.
@@ -1942,7 +1963,7 @@ struct SeatRootView: View {
                               alignment: .leading, spacing: mode.rowSpacing) {
                         if overview {
                             favoriteSections(retained?.favoriteGroups ?? model.favoriteGroups, mode: mode,
-                                             kind: "server-favorites", deferArtwork: retained != nil)
+                                             kind: "server-favorites", loadArtworkOn: .favorites)
                         } else {
                             browseCards(seriesGrid?.posters ?? items, destination: destination, mode: mode, seriesGrid: seriesGrid)
                         }
@@ -1964,10 +1985,10 @@ struct SeatRootView: View {
     }
 
     private func favoriteSections(_ groups: [SearchPresentation.Group], mode: MediaDisplayMode, kind: String,
-                                  deferArtwork: Bool = false) -> some View {
+                                  loadArtworkOn: BrowseDestination? = nil) -> some View {
         ForEach(groups, id: \.title) { group in
             Section {
-                browseCards(group.items, destination: .favorites, mode: mode, kind: kind, deferArtwork: deferArtwork)
+                browseCards(group.items, destination: .favorites, mode: mode, kind: kind, loadArtworkOn: loadArtworkOn)
             } header: {
                 HStack(spacing: 12) {
                     let title = "收藏的" + group.title
@@ -2001,7 +2022,7 @@ struct SeatRootView: View {
     }
 
     private func browseCards(_ items: [MediaItem], destination: BrowseDestination, mode: MediaDisplayMode,
-                             kind: String? = nil, seriesGrid: SeriesPosterGrid? = nil, deferArtwork: Bool = false) -> some View {
+                             kind: String? = nil, seriesGrid: SeriesPosterGrid? = nil, loadArtworkOn: BrowseDestination? = nil) -> some View {
         ForEach(items) { item in
             Group {
                 if let seriesGrid, let seasons = seriesGrid.seasonsByPosterID[item.id] {
@@ -2012,7 +2033,7 @@ struct SeatRootView: View {
                                  appearance: browseAppearance)
                 } else {
                     DetailEntryButton(model: model, item: item, kind: kind ?? "server-\(destination.rawValue)") {
-                        MovieCard(model: model, item: item, mode: mode, caption: browseCaption, deferArtwork: deferArtwork)
+                        MovieCard(model: model, item: item, mode: mode, caption: browseCaption, loadArtworkOn: loadArtworkOn)
                     }
                 }
             }

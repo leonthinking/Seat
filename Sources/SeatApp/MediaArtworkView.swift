@@ -428,7 +428,15 @@ struct MediaPoster: View {
     var landscapeContentMode: ContentMode = .fit
     var showsPlaceholder = true
     var previewKind: ContinuingCache.ArtworkKind? = nil
-    var deferLoad = false
+    /// Home retains a small favorites grid. Keep its cards stable and
+    /// observe the current page only while a poster has outstanding work.
+    var loadOn: BrowseDestination?
+    private var deferLoad: Bool {
+        guard let loadOn else { return false }
+        // A retained tab can leave the tree through a secondary page.
+        // That transition is not permission to start its queued requests.
+        return model.page != loadOn.rawValue && model.coveredSearchList != loadOn
+    }
     var reportsHomeArtwork = false
     var heroCanvasHeight: CGFloat? = nil
     // Preloaded and departing carousel slides keep the same request identity,
@@ -510,7 +518,8 @@ struct MediaPoster: View {
         // Suspend pending reads when the retained grid leaves the screen.
         // A finished request (including a failed one) keeps its task identity
         // across tab changes, so toggling a tab never acts as a retry.
-        let suspended = deferLoad && (displayed?.request != request || displayed?.complete != true)
+        let finished = displayed?.request == request && displayed?.complete == true
+        let activeRequest = !finished && deferLoad ? nil : request
         return MediaPosterContent(image: mayLoad && loadedKey == request.key ? entry?.image : nil,
                            pending: mayLoad && loadedKey != request.key && model.connection != nil && !item.artworkSources(for: role).isEmpty,
                            item: item, role: role, landscapeContentMode: landscapeContentMode,
@@ -522,8 +531,11 @@ struct MediaPoster: View {
                   entry == nil || entry?.isPreview == true else { return }
             retry = revision
         }
-        .task(id: suspended ? nil : request) {
-            guard !deferLoad, !Task.isCancelled, request == loadID else { return }
+        .task(id: activeRequest) {
+            // The task and its identifier must use the same visibility
+            // snapshot, even if a pair of tab changes coalesces into one frame.
+            guard let request = activeRequest, !Task.isCancelled, request == loadID else { return }
+            if finished && loadOn != nil { return }
             if loadedKey != request.key || !mayLoad || (entry?.isPreview == true && homeArtwork?.accessRevision != request.homeAccess) {
                 entry = nil
                 displayed = nil

@@ -2191,6 +2191,16 @@ final class ServerBrowseViewTests: XCTestCase {
         XCTAssertEqual(hasTitles, immediate, "Only assistive navigation should bypass the paused opening batch")
         XCTAssertGreaterThan(initialHeight, size.height + 200)
         XCTAssertGreaterThan(Set(initial.map(\.minY)).count, 1, "More than one visible row needs refresh coverage")
+        // A new first batch can be cancelled while the toolbar is taking
+        // focus. It must not fill a covered grid or consume the next opening.
+        host.rootView = grid(paused: false)
+        host.view.layoutSubtreeIfNeeded()
+        host.rootView = grid(paused: true)
+        host.view.layoutSubtreeIfNeeded()
+        try await settle(host.view)
+        XCTAssertEqual(hasTitles, immediate)
+        XCTAssertEqual(document.bounds.height, initialHeight, accuracy: 2)
+        XCTAssertEqual(initial.count, shapes.count)
         host.rootView = grid(paused: false)
         try await waitUntil("The unpaused grid must replace its reservations with real cards") {
             host.view.layoutSubtreeIfNeeded()
@@ -2445,7 +2455,7 @@ final class ServerBrowseViewTests: XCTestCase {
         _ = NSApplication.shared
         let root = AnyView(SeatRootView(model: model, libraryKeyboard: libraryKeyboard)
             .preferredColorScheme(.dark).tint(SeatStyle.accent)
-            .onPreferenceChange(SeatSidebarFrameKey.self) { sidebarReport?($0) }
+            .onControlFramesChange { sidebarReport?($0) }
             .transaction { $0.disablesAnimations = true })
         let controller = NSHostingController(rootView: root)
         controller.sizingOptions = []

@@ -108,7 +108,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
                                       availableWidth: size.size.width)
             }
             .preferredColorScheme(.dark)
-            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+            .onControlFramesChange { frames = $0 }
         }
         let host = NSHostingController(rootView: root)
         host.sizingOptions = []
@@ -241,7 +241,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         var frames: [String: CGRect] = [:]
         let root = GeometryReader { size in
             LocalPlaybackControls(controller: controller, interaction: interaction, availableWidth: size.size.width)
-                .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+                .onControlFramesChange { frames = $0 }
         }
         let host = NSHostingController(rootView: root)
         host.sizingOptions = []
@@ -300,7 +300,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             var frames: [String: CGRect] = [:]
             let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(), availableWidth: width)
                 .frame(width: width, height: 220)
-                .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+                .onControlFramesChange { frames = $0 }
             let host = NSHostingController(rootView: root)
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 220),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
@@ -361,7 +361,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(),
                                              availableWidth: width)
                 .frame(width: width, height: 220)
-                .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+                .onControlFramesChange { frames = $0 }
             let host = NSHostingController(rootView: root)
             let window = NSWindow(contentViewController: host)
             window.isReleasedWhenClosed = false
@@ -473,7 +473,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         controller.preparing = false
         var frames: [String: CGRect] = [:]
         let root = PlaybackContent(controller: controller, interaction: PlaybackInteractionController())
-            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+            .onControlFramesChange { frames = $0 }
         let host = NSHostingController(rootView: root)
         host.sizingOptions = []
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 205, height: 360),
@@ -530,7 +530,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             var actions: [String: CGRect] = [:]
             let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController())
                 .frame(width: 700)
-                .onPreferenceChange(SeatSidebarFrameKey.self) { actions = $0 }
+                .onControlFramesChange { actions = $0 }
             let host = NSHostingController(rootView: root)
             let window = NSWindow(contentViewController: host)
             window.isReleasedWhenClosed = false
@@ -644,7 +644,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             .background(Color.black)
             .background(SeatSidebarGeometry(id: "episode-stage"))
             .preferredColorScheme(.dark)
-            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+            .onControlFramesChange { frames = $0 }
         let host = NSHostingController(rootView: root)
         let window = NSWindow(contentViewController: host)
         window.isReleasedWhenClosed = false
@@ -857,7 +857,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         var frames: [String: CGRect] = [:]
         let root = PlaybackContent(controller: controller, interaction: interaction)
             .background(SeatSidebarGeometry(id: "content"))
-            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+            .onControlFramesChange { frames = $0 }
         let host = NSHostingController(rootView: root)
         host.sizingOptions = []
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 700, height: 460),
@@ -1041,7 +1041,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             }
             .background(SeatSidebarGeometry(id: "capture"))
             .preferredColorScheme(.dark)
-            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+            .onControlFramesChange { frames = $0 }
             let host = NSHostingController(rootView: root)
             host.sizingOptions = []
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
@@ -1139,7 +1139,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             }
         }
         .background(SeatSidebarGeometry(id: "capture")).preferredColorScheme(.dark)
-        .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+        .onControlFramesChange { frames = $0 }
         let host = NSHostingController(rootView: root)
         host.sizingOptions = []
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
@@ -1364,7 +1364,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             .background(Color(nsColor: .windowBackgroundColor))
             .background(SeatSidebarGeometry(id: "capture"))
             .preferredColorScheme(.dark)
-            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+            .onControlFramesChange { frames = $0 }
         let host = NSHostingController(rootView: root)
         let window = NSWindow(contentViewController: host)
         window.isReleasedWhenClosed = false

@@ -415,8 +415,30 @@ struct RecommendationGrid: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
     @Environment(\.isEnabled) private var enabled
-    @State private var firstVisit: UUID?
+    private final class Opening {
+        var visit: UUID?
+    }
+    @State private var opening = Opening()
     @State private var limit = 0
+
+    // Give the lazy grid exactly one child per item, even while a
+    // reservation is replaced. A new batch only changes its own tiles.
+    private struct Tile: View {
+        let model: ApplicationModel
+        let item: MediaItem
+        let caption: Color
+        let filled: Bool
+
+        var body: some View {
+            if filled {
+                DetailEntryButton(model: model, item: item, kind: "search") {
+                    MovieCard(model: model, item: item, caption: caption)
+                }
+            } else {
+                PosterReservation(visible: true)
+            }
+        }
+    }
 
     private struct Pass: Equatable {
         let visit: UUID
@@ -429,17 +451,11 @@ struct RecommendationGrid: View {
     var body: some View {
         let mode = MediaDisplayMode.posters
         let immediate = voiceOver || switchControl || NSApp.isFullKeyboardAccessEnabled || model.isToolbarRefreshing
-            || (firstVisit == nil ? restoring : firstVisit != visit)
+            || (opening.visit == nil ? restoring : opening.visit != visit)
         let pass = Pass(visit: visit, count: items.count, limit: limit, enabled: enabled, immediate: immediate)
         LazyVGrid(columns: mode.columns(size), alignment: .leading, spacing: mode.rowSpacing) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                if immediate || index < limit {
-                    DetailEntryButton(model: model, item: item, kind: "search") {
-                        MovieCard(model: model, item: item, caption: caption)
-                    }
-                } else {
-                    PosterReservation(visible: true)
-                }
+                Tile(model: model, item: item, caption: caption, filled: immediate || index < limit)
             }
         }
         .shelfRefreshGrid()
@@ -451,7 +467,14 @@ struct RecommendationGrid: View {
                 return
             }
             guard pass.enabled else { return }
-            if firstVisit == nil { firstVisit = visit }
+            if opening.visit == nil { opening.visit = visit }
+            // The grid can mount before the toolbar has installed its field
+            // editor. Give the pending focus work a turn before starting the
+            // first batch's timer. Don't add a delay to later batches.
+            if pass.limit == 0 {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+            }
             // Schedule from the previous layout, never queue several batches
             // while the editor or the first frame is still busy.
             try? await Task.sleep(for: .milliseconds(12))
@@ -470,7 +493,7 @@ struct MovieCard: View {
     var mode: MediaDisplayMode = .posters
     var caption: Color
     var seasons: SeriesPosterGrid.Seasons?
-    var deferArtwork = false
+    var loadArtworkOn: BrowseDestination?
     @State private var hovered = false
 
     var body: some View {
@@ -478,7 +501,7 @@ struct MovieCard: View {
         let layout = list ? AnyLayout(HStackLayout(spacing: 15))
                           : AnyLayout(VStackLayout(alignment: .leading, spacing: 7))
         layout {
-            MediaPoster(model: model, item: item, previewKind: .poster, deferLoad: deferArtwork)
+            MediaPoster(model: model, item: item, previewKind: .poster, loadOn: loadArtworkOn)
                 .aspectRatio(2 / 3, contentMode: .fit)
                 .frame(width: list ? 74 : nil)
                 .overlay(alignment: .bottomTrailing) {

@@ -444,7 +444,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             }.preferredColorScheme(.dark)
                 .resolveDetailSourceFrames()
                 .onPreferenceChange(DetailSourceFrameKey.self) { actions = $0 }
-                .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+                .onControlFramesChange { frames = $0 }
             let controller = NSHostingController(rootView: root)
             controller.sizingOptions = []
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
@@ -490,6 +490,39 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testRecommendationTimerRechecksLiveRoutePreferencesAndLibraryBeforeAdvancing() async throws {
+        let model = try makeFixture()
+        let original = try XCTUnwrap(HomeArtworkScope(model: model))
+        // Reuse the old subscription's scope without waiting for a real tick
+        // or allowing a new layout to replace its captured inputs.
+        func acceptsTick() -> Bool {
+            HomeHeroCarousel.acceptsRotationTick(model: model, scope: original)
+        }
+        XCTAssertTrue(acceptsTick())
+        model.detail = model.items[0]
+        XCTAssertFalse(acceptsTick(), "A covered carousel must not start another drive")
+        model.detail = nil
+        model.page = "library"
+        XCTAssertFalse(acceptsTick())
+        model.page = "home"
+        XCTAssertTrue(acceptsTick())
+
+        var preferences = model.applicationPreferences
+        preferences.autoRotateHomeRecommendations = false
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        XCTAssertFalse(acceptsTick())
+        preferences.autoRotateHomeRecommendations = true
+        XCTAssertTrue(model.updateApplicationPreferences(preferences))
+        XCTAssertTrue(acceptsTick())
+
+        model.selectedLibraryID = "series"
+        XCTAssertFalse(acceptsTick(), "An old tick cannot navigate the replacement library")
+        let current = try XCTUnwrap(HomeArtworkScope(model: model))
+        XCTAssertTrue(HomeHeroCarousel.acceptsRotationTick(model: model, scope: current))
+        await model.shutdown()
+    }
+
+    @MainActor
     func testRecommendationIndicatorHandlesPointerKeyboardAndAccessibility() async throws {
         let app = NSApplication.shared
         let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
@@ -512,7 +545,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                 .environment(\.detailInteractionActions, DetailInteractionActions(open: { movie, _, _ in
                     opened.append(movie.id)
                 }))
-                .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+                .onControlFramesChange { frames = $0 }
                 .resolveDetailSourceFrames()
                 .onPreferenceChange(DetailSourceFrameKey.self) { actions = $0 }
             let controller = NSHostingController(rootView: root)
@@ -809,7 +842,7 @@ final class BrowseViewLayoutTests: XCTestCase {
         defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
         let model = fixture.model
         var frames: [String: CGRect] = [:]
-        let root = SeatRootView(model: model).onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 }
+        let root = SeatRootView(model: model).onControlFramesChange { frames = $0 }
         let controller = NSHostingController(rootView: root)
         controller.sizingOptions = []
         let window = CarouselScrollTestWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 650),
@@ -3475,8 +3508,17 @@ final class BrowseViewLayoutTests: XCTestCase {
         try await settle(view)
         // Removing an unrelated connection empties NSCache. Both slides are
         // still mounted and must retain their own authorized title artwork.
+        model.navigate(to: "favorites")
+        try await settleNavigationChange(view)
+        XCTAssertEqual(model.page, "favorites")
         PosterCache.shared.remove(connectionID: UUID())
         returning = true
+        model.navigate(to: "home")
+        try await settleNavigationChange(view)
+        XCTAssertEqual(visible, second, "Opening a peer tab must not reset the active recommendation")
+        XCTAssertTrue(hasLogo)
+        XCTAssertEqual(fixture.server.artworkRequestCount(.logo, itemID: second), 1)
+        XCTAssertEqual(fixture.server.heroArtworkRequestsByItem[second], 1)
         try await advanceHero(in: view, step: -1)
         try await waitUntil("Return to the first recommendation") { visible == first }
         try await settle(view)
@@ -6114,14 +6156,25 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertFalse(accessibilityIdentifiers(in: view).contains("search-history-clear"))
         try pressAction("search-history-edit", in: view)
         try await settle(view)
+        let visit = model.searchVisitID
+        let batch = model.searchRecommendationOffset
+        let editor = try XCTUnwrap(nativeTextFields(in: view).first { $0 is NSSearchField })
+        XCTAssertTrue(accessibilityIdentifiers(in: view).contains("search-history-remove-1"))
         try pressAction("search-history-remove-0", in: view)
         try await settle(view)
         XCTAssertTrue(model.searchTerm.isEmpty)
         XCTAssertEqual(model.recentSearches, [movie.name])
+        let remaining = accessibilityIdentifiers(in: view)
+        XCTAssertTrue(remaining.contains("search-history-remove-0"))
+        XCTAssertFalse(remaining.contains("search-history-remove-1"))
         try pressAction("search-history-clear", in: view)
         try await settle(view)
         XCTAssertTrue(model.recentSearches.isEmpty)
-        XCTAssertFalse(accessibilityIdentifiers(in: view).contains("search-history-clear"))
+        XCTAssertFalse(accessibilityIdentifiers(in: view).contains { $0.hasPrefix("search-history-") })
+        XCTAssertEqual(model.searchVisitID, visit)
+        XCTAssertEqual(model.searchRecommendationOffset, batch)
+        XCTAssertTrue(model.searchDraft.isEmpty)
+        XCTAssertTrue(editor === nativeTextFields(in: view).first { $0 is NSSearchField })
 
         model.editSearchDraft("Missing-in-library")
         XCTAssertTrue(model.submitSearchDraft())
@@ -6256,6 +6309,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertNotNil(frames["toolbar-more"])
             XCTAssertNil(frames["toolbar-search"])
             XCTAssertEqual(frames["toolbar-source"] != nil, collapsed)
+            XCTAssertEqual(sourcePicker(in: view) != nil, collapsed, "Only mount the fallback picker while the sidebar is collapsed")
             XCTAssertNil(frames["toolbar-history"])
 
             XCTAssertTrue(navigation.requestSearch(model: model))
@@ -6275,6 +6329,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertTrue(model.canNavigateBack)
             XCTAssertFalse(model.canNavigateForward)
             XCTAssertEqual(frames["toolbar-source"] != nil, collapsed)
+            XCTAssertEqual(sourcePicker(in: view) != nil, collapsed, "Only mount the fallback picker while the sidebar is collapsed")
             XCTAssertEqual(frames["toolbar-go"] != nil, collapsed)
             XCTAssertNil(frames["toolbar-title"])
             XCTAssertNil(frames["toolbar-refresh"])
@@ -6288,6 +6343,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertNotNil(frames["toolbar-more"])
             XCTAssertNotNil(frames["toolbar-refresh"])
             XCTAssertEqual(frames["toolbar-source"] != nil, collapsed)
+            XCTAssertEqual(sourcePicker(in: view) != nil, collapsed, "Only mount the fallback picker while the sidebar is collapsed")
 
             model.navigateBack()
             try await settleNavigationChange(view)
@@ -6307,6 +6363,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertNotNil(frames["toolbar-more"])
             XCTAssertNil(frames["toolbar-search"])
             XCTAssertEqual(frames["toolbar-source"] != nil, collapsed)
+            XCTAssertEqual(sourcePicker(in: view) != nil, collapsed, "Only mount the fallback picker while the sidebar is collapsed")
         }
     }
 
@@ -6381,6 +6438,51 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstSearchLayoutKeepsResultsInTheViewportWithTheNativeEditor() async throws {
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+        let model = try makeFixture()
+        let host = makeHost(model: model, size: NSSize(width: 1220, height: 760), animateCarousel: true)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        host.window.orderFront(nil)
+        try await settleNavigationChange(view)
+        func results(in node: NSView) -> NSScrollView? {
+            if node.identifier?.rawValue == "server-browse-scroll-probe-searchLibrary" {
+                return node.enclosingScrollView
+            }
+            return node.subviews.lazy.compactMap { results(in: $0) }.first
+        }
+        try await chooseToolbarAction("搜索当前片库", in: view)
+        try await waitUntil("The search command should mount the native editor") {
+            view.layoutSubtreeIfNeeded()
+            return self.nativeTextFields(in: view).contains { $0 is NSSearchField }
+        }
+        if #available(macOS 26, *) {
+            let editor = try XCTUnwrap(nativeTextFields(in: view).first { $0 is NSSearchField })
+            XCTAssertEqual(editor.frame.height, BrowseSearchField.height, accuracy: 1)
+        }
+        let grid = try XCTUnwrap(results(in: view))
+        let initial = grid.convert(grid.bounds, to: view)
+        XCTAssertGreaterThan(initial.width, view.bounds.width / 2)
+        XCTAssertGreaterThan(initial.intersection(view.bounds).width, initial.width * 0.9)
+        try await settleNavigationChange(view)
+        XCTAssertTrue(grid === results(in: view))
+        XCTAssertLessThanOrEqual(abs(grid.convert(grid.bounds, to: view).minX - initial.minX), 25)
+        try pressAction("search-cancel", in: view)
+        try await waitUntil("The departing search grid must unmount after the slide") {
+            view.layoutSubtreeIfNeeded()
+            return results(in: view) == nil
+        }
+        XCTAssertEqual(model.page, "home")
+        XCTAssertFalse(accessibilityIdentifiers(in: view).contains("search-query"))
+        await model.shutdown()
+    }
+
+    @MainActor
     func testMoreMenuOpensNativeSearchAndCancelReturnsToTheSameTab() async throws {
         let app = NSApplication.shared
         let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
@@ -6399,6 +6501,8 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertTrue(accessibilityIdentifiers(in: view).contains("toolbar-more"))
         XCTAssertFalse(accessibilityIdentifiers(in: view).contains("toolbar-search"))
         XCTAssertFalse(accessibilityIdentifiers(in: view).contains("toolbar-back"))
+        let browser = try XCTUnwrap(tabs(in: view))
+        XCTAssertEqual(browser.choices.map(\.id), ["home", "favorites"])
         try await chooseToolbarAction("搜索当前片库", in: view)
         try await settleNavigationChange(view)
         XCTAssertEqual(model.page, "searchLibrary")
@@ -6408,6 +6512,9 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertNil(field.searchMenuTemplate)
         XCTAssertNil(field.recentsAutosaveName)
         let scopes = try XCTUnwrap(tabs(in: view))
+        XCTAssertEqual(scopes.choices.map(\.id), ["searchLibrary", "searchServer"])
+        XCTAssertTrue(accessibilityIdentifiers(in: view).contains("search-scope"))
+        XCTAssertEqual(scopes.selectedSegment, 0)
         XCTAssertEqual(scopes.label(forSegment: 1), "服务器")
         if #available(macOS 26, *) {
             XCTAssertEqual(scopes.bounds.height, scopes.intrinsicContentSize.height, accuracy: 0.5)
@@ -6435,6 +6542,67 @@ final class BrowseViewLayoutTests: XCTestCase {
         XCTAssertNil(frames["toolbar-history"])
         XCTAssertNotNil(frames["toolbar-tabs"])
         XCTAssertFalse(accessibilityIdentifiers(in: view).contains("search-query"))
+        let restored = try XCTUnwrap(tabs(in: view))
+        XCTAssertEqual(restored.choices.map(\.id), ["home", "favorites"])
+        XCTAssertTrue(accessibilityIdentifiers(in: view).contains("toolbar-tabs"))
+        XCTAssertEqual(restored.selectedSegment, 0)
+        await model.shutdown()
+    }
+
+    @MainActor
+    func testFavoritesReturnsFromThreeSearchScopesWithoutStaleAccessibilityActions() async throws {
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+        let model = try makeFixture()
+        let navigation = SeatNavigation()
+        model.navigate(to: "favorites")
+        let host = makeHost(model: model, size: .init(width: 1130, height: 690), navigation: navigation)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        try await settleNavigationChange(view)
+        func check(_ segments: [String], selected: Int) throws {
+            let control = try XCTUnwrap(tabs(in: view))
+            XCTAssertEqual(control.segmentCount, segments.count)
+            XCTAssertEqual(control.selectedSegment, selected)
+            XCTAssertEqual(control.choices.map(\.id), segments)
+            let ids = accessibilityIdentifiers(in: view)
+            for name in ["home", "favorites", "searchList", "searchLibrary", "searchServer"] {
+                XCTAssertEqual(ids.contains("toolbar-" + name), segments.contains(name), name)
+            }
+        }
+        try check(["home", "favorites"], selected: 1)
+        XCTAssertTrue(navigation.requestSearch(model: model))
+        try await settleNavigationChange(view)
+        let scopes = ["searchList", "searchLibrary", "searchServer"]
+        try check(scopes, selected: 0)
+        let control = try XCTUnwrap(tabs(in: view))
+        control.selectedSegment = 1
+        control.choose()
+        try await settleNavigationChange(view)
+        XCTAssertEqual(model.page, "searchLibrary")
+        try check(scopes, selected: 1)
+        model.cancelSearch()
+        try await settleNavigationChange(view)
+        XCTAssertEqual(model.page, "favorites")
+        try check(["home", "favorites"], selected: 1)
+        let restored = try XCTUnwrap(tabs(in: view))
+        XCTAssertFalse(restored === control)
+        control.selectedSegment = 2
+        control.choose()
+        XCTAssertEqual(model.page, "favorites", "A detached scope must not reopen the search")
+        XCTAssertTrue(host.window.makeFirstResponder(restored))
+        let left = "\u{f702}"
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: host.window.windowNumber, context: nil, characters: left,
+            charactersIgnoringModifiers: left, isARepeat: false, keyCode: 123))
+        restored.keyDown(with: event)
+        try await settleNavigationChange(view)
+        XCTAssertEqual(model.page, "home")
+        XCTAssertTrue(host.window.firstResponder === restored)
+        try check(["home", "favorites"], selected: 0)
         await model.shutdown()
     }
 
@@ -6638,6 +6806,16 @@ final class BrowseViewLayoutTests: XCTestCase {
             }
             XCTAssertLessThanOrEqual(segments[0].maxX, segments[1].minX)
         }
+        try checkLabels(0)
+        // Neither action originates in the native segmented control. It must
+        // still mirror route changes, including the values VoiceOver reads.
+        model.navigate(to: "favorites")
+        try await settleNavigationChange(view)
+        XCTAssertTrue(tabs(in: view) === control)
+        try checkLabels(1)
+        model.navigateBack()
+        try await settleNavigationChange(view)
+        XCTAssertTrue(tabs(in: view) === control)
         try checkLabels(0)
         let favorite = try XCTUnwrap(nodes(in: view).first {
             ($0 as AnyObject).accessibilityIdentifier?() == "toolbar-favorites"
@@ -9093,7 +9271,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                 SeatSidebarGeometry(id: "test-root")
                 if let coordinateAnchor { NativeCoordinateAnchor(report: coordinateAnchor) }
             }
-            .onPreferenceChange(SeatSidebarFrameKey.self) { measured in
+            .onControlFramesChange { measured in
                 rawSidebarReport?(measured)
                 guard let root = measured["test-root"] else { sidebarReport?([:]); return }
                 sidebarReport?(measured.mapValues { $0.offsetBy(dx: -root.minX, dy: -root.minY) })

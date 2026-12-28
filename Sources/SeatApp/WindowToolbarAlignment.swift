@@ -41,15 +41,24 @@ struct BrowseToolbarTabs: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> Tabs {
-        let tabs = Tabs(labels: segments.map(\.title), trackingMode: .selectOne,
-                        target: nil, action: #selector(Tabs.choose))
+        // updateNSView configures labels and accessibility together on
+        // the first pass, including when the selector returns from a detail.
+        let tabs = Tabs(frame: .zero)
+        tabs.trackingMode = .selectOne
         tabs.target = tabs
+        tabs.action = #selector(Tabs.choose)
         tabs.segmentDistribution = .fillEqually
         if #available(macOS 26, *) { tabs.borderShape = .capsule }
         #if compiler(>=6.4)
         if #available(macOS 27, *) { tabs.role = .tabs }
         #endif
         return tabs
+    }
+
+    static func dismantleNSView(_ tabs: Tabs, coordinator: ()) {
+        // A retained accessibility element must not be able to activate a
+        // search scope after its toolbar has been removed.
+        tabs.select = nil
     }
 
     private func configure(_ tabs: Tabs) {

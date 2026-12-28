@@ -424,7 +424,7 @@ final class SidebarLayoutTests: XCTestCase {
         _ = NSApplication.shared
         let size = CGSize(width: width, height: 650)
         let root = NSHostingController(rootView: SeatRootView(model: model)
-            .onPreferenceChange(SeatSidebarFrameKey.self, perform: sidebarReport)
+            .onControlFramesChange(sidebarReport)
             .transaction { if disablesAnimations { $0.disablesAnimations = true } })
         root.sizingOptions = []
         let frame = CGRect(origin: .zero, size: size)

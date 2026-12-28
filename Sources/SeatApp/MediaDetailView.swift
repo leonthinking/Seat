@@ -270,7 +270,7 @@ struct MediaDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(FilmHeroSupportingCopy(detail: true))
         }
-        .background(SeatSidebarGeometry(id: "detail-hero-info"))
+        .background(BrowseNavigationFrame(id: "detail-hero-info"))
     }
 
     private func compactHeader(width: CGFloat) -> some View {

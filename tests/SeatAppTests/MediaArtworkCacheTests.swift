@@ -151,13 +151,13 @@ final class MediaArtworkCacheTests: XCTestCase {
             default: return (200, data)
             }
         }
-        func cards(hidden: Bool) -> some View {
-            HStack {
-                MediaPoster(model: model, item: cached, previewKind: .poster, deferLoad: hidden)
-                MediaPoster(model: model, item: missing, previewKind: .poster, deferLoad: hidden)
-            }.frame(width: 240, height: 180)
-        }
-        let host = NSHostingController(rootView: cards(hidden: false))
+        // As in a retained favorites grid, the host never replaces its cards.
+        // Use the library as the foreground route to isolate poster requests.
+        model.page = "home"
+        let host = NSHostingController(rootView: HStack {
+            MediaPoster(model: model, item: cached, previewKind: .poster, loadOn: .library)
+            MediaPoster(model: model, item: missing, previewKind: .poster, loadOn: .library)
+        }.frame(width: 240, height: 180))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 180), styleMask: [.borderless],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -181,16 +181,26 @@ final class MediaArtworkCacheTests: XCTestCase {
             XCTAssertEqual(requests.values.count, requested)
             XCTAssertEqual(active, pending)
         }
+        try await check(requested: 0, pending: 0)
+        // A departure to a different page can leave the old cards mounted
+        // during the transition. It must not activate their network tasks.
+        model.page = "servers"
+        try await check(requested: 0, pending: 0)
+        model.page = "home"
+        try await check(requested: 0, pending: 0)
+        model.page = "library"
+        model.page = "home"
+        model.page = "library"
         try await check(requested: 2, pending: 0)
-        host.rootView = cards(hidden: true)
+        model.page = "home"
         try await check(requested: 2, pending: 0)
-        host.rootView = cards(hidden: false)
+        model.page = "library"
         try await check(requested: 2, pending: 0)
         model.refreshFromToolbar()
         try await check(requested: 4, pending: 2)
-        host.rootView = cards(hidden: true)
+        model.page = "home"
         try await check(requested: 4, pending: 0)
-        host.rootView = cards(hidden: false)
+        model.page = "library"
         try await check(requested: 6, pending: 0)
         await model.shutdown()
     }

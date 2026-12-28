@@ -34,21 +34,60 @@ struct SeatSidebarLibraryDestination: Identifiable, Equatable {
 
 /// Geometry is reported from the actual controls so layout checks do not depend
 /// on offscreen accessibility exposure or assume the old floating-card gutters.
-struct SeatSidebarFrameKey: PreferenceKey {
+private struct SeatSidebarFrameKey: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
 }
 
-struct SeatSidebarGeometry: View {
+private extension EnvironmentValues {
+    @Entry var reportsControlFrames = false
+}
+
+extension View {
+    /// Ordinary browsing has no consumers for individual control bounds.
+    /// Only mount these readers for a real subscriber, e.g. subtitle layout.
+    func onControlFramesChange(_ receive: @escaping ([String: CGRect]) -> Void) -> some View {
+        environment(\.reportsControlFrames, true)
+            .onPreferenceChange(SeatSidebarFrameKey.self, perform: receive)
+    }
+}
+
+/// Only these three frames drive browser navigation. Secondary geometry
+/// (toolbar probes, sidebar rows, captions) has independent consumers.
+struct BrowseNavigationFrameKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] { [:] }
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+struct BrowseNavigationFrame: View {
     let id: String
     var body: some View {
         GeometryReader { geometry in
-            Color.clear.preference(key: SeatSidebarFrameKey.self, value: [id: geometry.frame(in: .global)])
+            let frame = [id: geometry.frame(in: .global)]
+            Color.clear.preference(key: BrowseNavigationFrameKey.self, value: frame)
+                .preference(key: SeatSidebarFrameKey.self, value: frame)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+struct SeatSidebarGeometry: View {
+    let id: String
+    @Environment(\.reportsControlFrames) private var reportsControlFrames
+
+    var body: some View {
+        if reportsControlFrames {
+            GeometryReader { geometry in
+                Color.clear.preference(key: SeatSidebarFrameKey.self, value: [id: geometry.frame(in: .global)])
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
     }
 }
 
@@ -209,11 +248,6 @@ struct SeatSidebar: View {
     private let appearanceOverride: SeatSidebarAppearancePolicy?
     private let width: CGFloat
     @State private var disclosure: SidebarDisclosure
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.controlActiveState) private var controlActiveState
-    @FocusState private var focusedRow: String?
 
     init(model: ApplicationModel, appearanceOverride: SeatSidebarAppearancePolicy? = nil,
          width: CGFloat = SeatSidebarMetrics.width, disclosure: SidebarDisclosure = SidebarDisclosure()) {
@@ -222,6 +256,38 @@ struct SeatSidebar: View {
         self.appearanceOverride = appearanceOverride
         self.width = width.isFinite ? max(0, width) : SeatSidebarMetrics.width
     }
+
+    var libraryDestinations: [SeatSidebarLibraryDestination] {
+        let titles = model.libraryTitles
+        return model.libraryDisplayLibraries.map { SeatSidebarLibraryDestination($0, title: titles[$0.id] ?? $0.name) }
+    }
+
+    var body: some View {
+        SidebarContent(model: model, appearanceOverride: appearanceOverride, width: width,
+                       disclosure: disclosure, page: model.page, libraryID: model.libraryDisplayID,
+                       libraryDestinations: libraryDestinations, pending: model.libraryListPending,
+                       connection: model.connection, servers: model.saved.connections)
+    }
+}
+
+/// Only rebuild the navigation rows when their presentation changes. Keep the
+/// model for actions, including menu selections made after a server refresh.
+private struct SidebarContent: View {
+    let model: ApplicationModel
+    let appearanceOverride: SeatSidebarAppearancePolicy?
+    let width: CGFloat
+    let disclosure: SidebarDisclosure
+    let page: String
+    let libraryID: String
+    let libraryDestinations: [SeatSidebarLibraryDestination]
+    let pending: Bool
+    let connection: ServerConnection?
+    let servers: [ServerConnection]
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.controlActiveState) private var controlActiveState
+    @FocusState private var focusedRow: String?
 
     private var appearancePolicy: SeatSidebarAppearancePolicy {
         appearanceOverride ?? .init(reduceTransparency: reduceTransparency,
@@ -281,16 +347,11 @@ struct SeatSidebar: View {
         .accessibilityIdentifier("sidebar")
     }
 
-    var libraryDestinations: [SeatSidebarLibraryDestination] {
-        let titles = model.libraryTitles
-        return model.libraryDisplayLibraries.map { SeatSidebarLibraryDestination($0, title: titles[$0.id] ?? $0.name) }
-    }
-
     private var navigationAndSources: some View {
-        let pendingLibraryCount = model.libraryDisplayLibraries.isEmpty && model.libraryListPending
-            ? Set(model.connection?.libraryIDs ?? []).count : 0
+        let pendingLibraryCount = libraryDestinations.isEmpty && pending
+            ? Set(connection?.libraryIDs ?? []).count : 0
         return VStack(spacing: SeatSidebarMetrics.rowSpacing) {
-            if let current = model.connection {
+            if let current = connection {
                 serverMenu(current)
             } else {
                 Button {
@@ -309,14 +370,14 @@ struct SeatSidebar: View {
                 VStack(alignment: .leading, spacing: SeatSidebarMetrics.rowSpacing) {
                     groupHeading("常用", icon: "play.rectangle", id: "media-header", section: .common)
                     if disclosure.isExpanded(.common) {
-                        ForEach(SeatNavigationEntry.common(for: model.connection)) { entry in
-                            if entry.destination == .home || model.connection != nil {
+                        ForEach(SeatNavigationEntry.common(for: connection)) { entry in
+                            if entry.destination == .home || connection != nil {
                                 navigation(entry.destination.title, icon: entry.icon, destination: entry.id)
                             }
                         }
                     }
 
-                    if model.connection != nil {
+                    if connection != nil {
                         groupHeading("按类型浏览", icon: "square.grid.2x2", id: "types-header", section: .types)
                         if disclosure.isExpanded(.types) {
                             ForEach(SeatNavigationEntry.types) { entry in
@@ -326,7 +387,7 @@ struct SeatSidebar: View {
                         groupHeading("我的片库", icon: "folder", id: "libraries-header", section: .libraries)
                         if disclosure.isExpanded(.libraries) {
                             ForEach(libraryDestinations) { library($0) }
-                            if model.libraryDisplayLibraries.isEmpty && pendingLibraryCount == 0 {
+                            if libraryDestinations.isEmpty && pendingLibraryCount == 0 {
                                 Button {
                                     model.reauthenticate = model.connection
                                     model.showLogin = true
@@ -396,37 +457,30 @@ struct SeatSidebar: View {
     }
 
     private func navigation(_ title: String, icon: String, destination: String) -> some View {
-        let selected = model.page == destination
-        return Button {
-            model.navigate(to: destination)
-        } label: {
-            rowLabel(title, icon: icon, selected: selected,
-                     selectionID: "navigation-selection-\(destination)")
-        }
-        .buttonStyle(rowStyle(role: .destination, selected: selected, focusID: "navigation-\(destination)"))
-        .focused($focusedRow, equals: "navigation-\(destination)")
-        .focusEffectDisabled()
-        .accessibilityIdentifier("navigation-\(destination)")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .background(SeatSidebarGeometry(id: "navigation-\(destination)"))
+        let selected = page == destination
+        return SidebarDestinationRow(model: model, title: title, icon: icon, destination: destination, libraryID: nil,
+                                     style: rowStyle(role: .destination, selected: selected,
+                                                     focusID: "navigation-\(destination)"))
+            .focused($focusedRow, equals: "navigation-\(destination)")
+            .focusEffectDisabled()
+            .accessibilityIdentifier("navigation-\(destination)")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .background(SeatSidebarGeometry(id: "navigation-\(destination)"))
     }
 
     private func library(_ destination: SeatSidebarLibraryDestination) -> some View {
-        let selected = destination.isSelected(page: model.page, libraryID: model.libraryDisplayID)
-        return Button {
-            model.navigate(to: "library", libraryID: destination.id)
-        } label: {
-            rowLabel(destination.title, icon: destination.icon, selected: selected,
-                     selectionID: "library-selection-\(destination.id)")
-        }
-        .buttonStyle(rowStyle(role: .destination, selected: selected, focusID: "library-\(destination.id)"))
-        .focused($focusedRow, equals: "library-\(destination.id)")
-        .focusEffectDisabled()
-        .accessibilityIdentifier("sidebar-library-\(destination.id)")
-        .accessibilityLabel(destination.title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .help("浏览 \(destination.title)")
-        .background(SeatSidebarGeometry(id: "library-\(destination.id)"))
+        let selected = destination.isSelected(page: page, libraryID: libraryID)
+        return SidebarDestinationRow(model: model, title: destination.title, icon: destination.icon,
+                                     destination: "library", libraryID: destination.id,
+                                     style: rowStyle(role: .destination, selected: selected,
+                                                     focusID: "library-\(destination.id)"))
+            .focused($focusedRow, equals: "library-\(destination.id)")
+            .focusEffectDisabled()
+            .accessibilityIdentifier("sidebar-library-\(destination.id)")
+            .accessibilityLabel(destination.title)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .help("浏览 \(destination.title)")
+            .background(SeatSidebarGeometry(id: "library-\(destination.id)"))
     }
 
     private func serverMenu(_ connection: ServerConnection) -> some View {
@@ -434,7 +488,7 @@ struct SeatSidebar: View {
         let current = titles[connection.id] ?? connection.name
         return Menu {
             Picker("服务器", selection: Binding(get: { model.connection?.id ?? connection.id }, set: model.switchConnection)) {
-                ForEach(model.saved.connections) { item in
+                ForEach(servers) { item in
                     Text(titles[item.id] ?? item.name).tag(item.id)
                 }
             }
@@ -468,6 +522,43 @@ struct SeatSidebar: View {
 
     private func rowLabel(_ title: String, icon: String, selected: Bool = false,
                           role: SeatSidebarRowRole = .destination, selectionID: String? = nil) -> some View {
+        SidebarRowLabel(title: title, icon: icon, selected: selected, role: role, selectionID: selectionID,
+                        isActive: isActive, appearancePolicy: appearancePolicy)
+    }
+}
+
+/// Switching tabs changes only the affected rows. Keep the action local so
+/// unchanged buttons don't capture a new copy of the entire sidebar.
+private struct SidebarDestinationRow: View {
+    let model: ApplicationModel
+    let title: String
+    let icon: String
+    let destination: String
+    let libraryID: String?
+    let style: SeatSidebarRowStyle
+
+    var body: some View {
+        Button {
+            model.navigate(to: destination, libraryID: libraryID)
+        } label: {
+            SidebarRowLabel(title: title, icon: icon, selected: style.selected, role: style.role,
+                            selectionID: libraryID.map { "library-selection-\($0)" } ?? "navigation-selection-\(destination)",
+                            isActive: style.isActive, appearancePolicy: style.policy)
+        }
+        .buttonStyle(style)
+    }
+}
+
+private struct SidebarRowLabel: View {
+    let title: String
+    let icon: String
+    let selected: Bool
+    let role: SeatSidebarRowRole
+    let selectionID: String?
+    let isActive: Bool
+    let appearancePolicy: SeatSidebarAppearancePolicy
+
+    var body: some View {
         let presentation = SeatSidebarRowPresentation(role: role, selected: selected, hovered: false,
             pressed: false, focused: false, isActive: isActive, policy: appearancePolicy)
         return HStack(spacing: 10) {

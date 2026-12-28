@@ -77,7 +77,7 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
         var frames: [String: CGRect] = [:]
         let host = NSHostingController(rootView: PlaybackContent(controller: controller, interaction: interaction)
             .background(SeatSidebarGeometry(id: "stage"))
-            .onPreferenceChange(SeatSidebarFrameKey.self) { frames = $0 })
+            .onControlFramesChange { frames = $0 })
         host.sizingOptions = []
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 320, height: 460),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -101,6 +101,31 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
             XCTAssertGreaterThan(caption.minY, warning.maxY)
             if top { XCTAssertGreaterThan(caption.minY, dock.maxY) }
             else { XCTAssertLessThan(caption.maxY, dock.minY) }
+        }
+        // A normal playback window has no external frame observer. Its own
+        // subtitle measurement must still keep previews below the translation.
+        let stageBounds = try XCTUnwrap(frames["stage"])
+        let captionBottom = try XCTUnwrap(frames["ai-caption-block"]).maxY - stageBounds.minY
+        let plain = NSHostingController(rootView: PlaybackStage(controller: controller, interaction: interaction) {
+            Color.clear
+        })
+        plain.sizingOptions = []
+        window.contentViewController = plain
+        window.setContentSize(stageBounds.size)
+        func preview(in node: NSView) -> PlaybackPreviewSurface? {
+            if let surface = node as? PlaybackPreviewSurface { return surface }
+            for child in node.subviews {
+                if let surface = preview(in: child) { return surface }
+            }
+            return nil
+        }
+        try await waitFor {
+            let view = plain.view
+            view.layoutSubtreeIfNeeded()
+            guard let surface = preview(in: view) else { return false }
+            let bounds = surface.convert(surface.bounds, to: view)
+            let top = view.isFlipped ? bounds.minY : view.bounds.height - bounds.maxY
+            return bounds.height > 0 && abs(top - captionBottom) <= 1
         }
         if #available(macOS 26, *) {
             enabled.translate = false

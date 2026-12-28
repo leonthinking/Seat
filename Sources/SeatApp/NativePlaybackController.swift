@@ -1605,7 +1605,7 @@ struct PlaybackStage<Video: View>: View {
                         AISubtitleOverlay(session: controller.aiSubtitles, presentation: controller.subtitlePresentation,
                                           hasOriginal: controller.selectedSubtitleTrackID != nil,
                                           topInset: top + 8, bottomInset: bottom)
-                            .onPreferenceChange(SeatSidebarFrameKey.self) { frames in
+                            .onControlFramesChange { frames in
                                 aiCaptionHeight = frames["ai-caption-block"]?.height ?? 0
                             }
                             .opacity(controller.isInPictureInPicture ? 0 : 1)

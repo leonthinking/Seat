@@ -190,7 +190,7 @@ final class EpisodeApplicationTests: XCTestCase {
             .onPreferenceChange(ShelfRefreshRegionsKey.self) { regions in
                 cards = regions.filter { $0.isBackdrop && $0.cornerRadius == 8 }.map(\.frame)
             }
-            .onPreferenceChange(SeatSidebarFrameKey.self) { frames in
+            .onControlFramesChange { frames in
                 guard let root = frames["root"] else { return }
                 preview = frames["series-episode-preview"]?.offsetBy(dx: -root.minX, dy: -root.minY)
             }

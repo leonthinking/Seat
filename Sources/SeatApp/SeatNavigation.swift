@@ -45,7 +45,9 @@ final class SeatNavigation: ObservableObject {
             let target: BrowseDestination = origin?.isSearchableList == true ? .searchList : .searchLibrary
             model.navigate(to: target.rawValue)
             guard model.page == target.rawValue else { invalidate(); return false }
-            model.searchTerm = initialTerm
+            if model.searchTerm != initialTerm || model.searchDraft != initialTerm {
+                model.searchTerm = initialTerm
+            }
         } else if model.detail != nil {
             model.navigate(to: model.page)
         }
@@ -80,16 +82,23 @@ final class SeatNavigation: ObservableObject {
 /// must not navigate an unrelated background browser through global shortcuts.
 struct SeatNavigationActions {
     let canRefresh: Bool
-    let refresh: @MainActor () -> Void
     let canSearch: Bool
     let canGoBack: Bool
     let canGoForward: Bool
     let canToggleSidebar: Bool
     let sidebarVisible: Bool
-    let search: @MainActor () -> Void
-    let goBack: @MainActor () -> Void
-    let goForward: @MainActor () -> Void
-    let toggleSidebar: @MainActor () -> Void
+    let target: Target
+
+    // SwiftUI propagates the focused value to the scene's menu bar. Only a
+    // new window or a change of availability needs to invalidate that value.
+    @MainActor
+    final class Target {
+        var refresh: () -> Void = {}
+        var search: () -> Void = {}
+        var goBack: () -> Void = {}
+        var goForward: () -> Void = {}
+        var toggleSidebar: () -> Void = {}
+    }
 }
 
 private struct SeatNavigationActionsKey: FocusedValueKey {
@@ -109,22 +118,22 @@ struct SeatNavigationCommands: Commands {
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
-            Button("刷新媒体库") { actions?.refresh() }
+            Button("刷新媒体库") { actions?.target.refresh() }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(actions?.canRefresh != true)
         }
         CommandMenu("导航") {
-            Button("在当前列表或片库中查找") { actions?.search() }
+            Button("在当前列表或片库中查找") { actions?.target.search() }
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(actions?.canSearch != true)
-            Button("返回") { actions?.goBack() }
+            Button("返回") { actions?.target.goBack() }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(actions?.canGoBack != true)
-            Button("前进") { actions?.goForward() }
+            Button("前进") { actions?.target.goForward() }
                 .keyboardShortcut("]", modifiers: .command)
                 .disabled(actions?.canGoForward != true)
             Divider()
-            Button(actions?.sidebarVisible == false ? "显示侧栏" : "隐藏侧栏") { actions?.toggleSidebar() }
+            Button(actions?.sidebarVisible == false ? "显示侧栏" : "隐藏侧栏") { actions?.target.toggleSidebar() }
                 .keyboardShortcut("s", modifiers: [.control, .command])
                 .disabled(actions?.canToggleSidebar != true)
         }
