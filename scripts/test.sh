@@ -3,6 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLANG_MODULE_CACHE_PATH="$PWD/.build/ModuleCache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/ModuleCache"
+# Faster feedback is opt-in and cannot replace the no-argument full gate.
+if [[ ${1:-} == --changed ]]; then
+  shift
+  exec python3 -B scripts/test_changes.py "$@"
+fi
+if (( $# )); then
+  echo "Unknown test option: $1" >&2
+  exit 2
+fi
 swift test --disable-sandbox
 SEAT_CHECK_SWIFT_DISCOVERY=1 python3 -m unittest discover -s tests -v
 # The internal checkout also carries the historical browser prototype.
