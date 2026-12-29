@@ -44,6 +44,18 @@ shasum -a 256 /tmp/seat-mac-regression.log
 
 从含本机开发资料的旧仓库迁移时，在旧仓库运行 `python3 scripts/export-public-source.py /path/to/new/Seat`。目标目录必须尚未存在。该命令按清单从已提交的快照导出公开文件，并保留可执行权限。在新目录建立独立 Git 历史，以此为公开仓库的起点。常规贡献直接在公开仓库内提交。
 
+## 本地开发时的快速检查
+
+完整验收仍使用 `./scripts/test.sh`（无参数），发布与真机报告不使用缩减范围。仅在开发时，可明确选择基于 Git 差异的快速检查：
+
+```sh
+./scripts/test.sh --changed --plan
+./scripts/test.sh --changed
+./scripts/test.sh --changed --base main --plan
+```
+
+比较基线默认是 HEAD，包含暂存、工作区和未跟踪的改动；忽略规则不会隐藏其他潜在输入（仅排除明确根目录下的安全构建产物，以及普通非可执行的 .pyc/.pyo Python 缓存或 .DS_Store 文件；缓存目录内的其他文件仍视为潜在输入）。只有已列入公开清单的、已有的 README、Markdown 文档、文档截图和网站静态内容的普通修改，才执行完整 Python 与集成入口测试（不执行原生 Swift/UI，仍需对应的 macOS 依赖）。其他情况，包括原生代码、测试或脚本、网站部署配置、新增/删除/重命名、未知路径、无法确认或无改动，均回到完整入口；不存在的基线或执行失败返回错误。 `--plan` 只是计划，不代表测试通过。网站视觉交互仍需在本地静态站点上运行对应浏览器验收，不能用 Python 检查取代。
+
 ## Developer ID 签名和 Apple 公证
 
 持有 Developer ID Application 证书的维护者可从同一标签在 Mac 上制作公证版。私钥保存在签名机器的钥匙串内。先通过 `xcrun notarytool store-credentials` 在钥匙串创建公证配置，再执行以下命令。

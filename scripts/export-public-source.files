@@ -187,6 +187,7 @@ scripts/sign-app.py
 scripts/sync-version.py
 scripts/test-release-decoder.py
 scripts/test.sh
+scripts/test_changes.py
 scripts/verify-installed-app.swift
 scripts/verify-libmpv.swift
 scripts/website-release.json
@@ -305,6 +306,7 @@ tests/fixtures/two-audio-tracks.mkv
 tests/test_app_build.py
 tests/test_app_signing.py
 tests/test_bilingual_website.py
+tests/test_change_selection.py
 tests/test_decoder_sdk.py
 tests/test_decoder_sources.py
 tests/test_emby_api_audit.py
