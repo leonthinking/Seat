@@ -123,6 +123,7 @@ final class PlaybackRelayTests: XCTestCase {
         let (empty, unsatisfied) = try await URLSession.shared.data(for: ranged)
         XCTAssertTrue(empty.isEmpty)
         XCTAssertEqual((unsatisfied as? HTTPURLResponse)?.statusCode, 416)
+        XCTAssertEqual(relay.inputByteCount(), UInt64(data.count + entireData.count))
         await relay.stop()
 
         let playlistRelay = PinnedPlaybackRelay(sourceURL: fixture.url("master.m3u8"), serverURL: fixture.origin, certificatePin: try fixture.pin())
@@ -178,6 +179,12 @@ final class PlaybackRelayTests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 206)
         XCTAssertEqual((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range"), "bytes 42-99/2097152")
         XCTAssertEqual(data, Data((42...99).map { UInt8($0 % 251) }))
+        XCTAssertEqual(relay.inputByteCount(), 58)
+        request.setValue("bytes=100-199", forHTTPHeaderField: "Range")
+        request.setValue("1", forHTTPHeaderField: "X-Seat-Preview")
+        let (preview, _) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual(preview.count, 100)
+        XCTAssertEqual(relay.inputByteCount(), 58, "Timeline previews are separate from playback")
         await relay.stop()
         for path in ["redirect.mp4", "unsafe.m3u8"] {
             let refusedRelay = PinnedPlaybackRelay(sourceURL: fixture.url(path), serverURL: fixture.origin)
@@ -195,6 +202,7 @@ final class PlaybackRelayTests: XCTestCase {
         let (child, childResponse) = try await URLSession.shared.data(from: variant)
         XCTAssertEqual((childResponse as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertFalse(String(decoding: child, as: UTF8.self).contains("fixture-only-token"))
+        XCTAssertEqual(manifestRelay.inputByteCount(), 0, "Rewritten manifests are not media payload")
         await manifestRelay.stop()
     }
 

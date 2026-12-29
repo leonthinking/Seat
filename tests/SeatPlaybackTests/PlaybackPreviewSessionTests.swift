@@ -284,6 +284,8 @@ final class PlaybackPreviewRelay: @unchecked Sendable {
     var previewGETs: Int { queue.sync { markedGETs } }
     private var clients = [NWConnection]()
     private var tails = [(NWConnection, Data)]()
+    private var sent: UInt64 = 0
+    var sentMediaBytes: UInt64 { queue.sync { sent } }
     private var resumed = false
     private(set) var url: URL!
     var requests: [ClosedRange<Int>] { queue.sync { observed } }
@@ -320,6 +322,7 @@ final class PlaybackPreviewRelay: @unchecked Sendable {
         queue.sync {
             resumed = true
             for (client, tail) in tails {
+                sent += UInt64(tail.count)
                 client.send(content: tail, completion: .contentProcessed { _ in client.cancel() })
             }
             tails.removeAll()
@@ -341,6 +344,7 @@ final class PlaybackPreviewRelay: @unchecked Sendable {
                     + "Content-Range: bytes \(start)-\(body.count - 1)/\(body.count)\r\n"
                     + "Content-Length: \(body.count - start)\r\nConnection: close\r\n\r\n"
                 let end = self.resumed ? body.count : min(body.count, max(start, afterBytes))
+                self.sent += UInt64(end - start)
                 client.send(content: Data(response.utf8) + body[start..<end], completion: .contentProcessed { error in
                     if error != nil || end == body.count { client.cancel() }
                 })

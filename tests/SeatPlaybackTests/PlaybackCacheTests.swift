@@ -3,6 +3,27 @@ import XCTest
 @testable import SeatPlayback
 
 final class PlaybackCacheTests: XCTestCase {
+    func testPlaybackReadRateUsesRealTimeAndExpiresWithoutAnotherPacket() {
+        var rate = PlaybackInputRate()
+        rate.sample(at: 10) { 4_000_000 }
+        XCTAssertNil(rate.value)
+        rate.sample(at: 10.02) { XCTFail("Do not sample on every frame"); return 4_000_000 }
+        rate.sample(at: 10.5) { 7_000_000 }
+        XCTAssertEqual(rate.value, 6_000_000)
+        rate.sample(at: 11) { 7_000_000 }
+        XCTAssertEqual(rate.value, 0)
+        rate.sample(at: 20) { 7_000_000 }
+        XCTAssertEqual(rate.value, 0)
+        rate.sample(at: 20.5) { 10_000_000 }
+        XCTAssertEqual(rate.value, 6_000_000)
+        rate.sample(at: 21) { 25 }
+        XCTAssertNil(rate.value, "A reset counter must not wrap into a huge speed")
+        rate.sample(at: 5) { 30 }
+        XCTAssertNil(rate.value)
+        rate.sample(at: 6) { 40 }
+        XCTAssertEqual(rate.value, 10)
+    }
+
     func testSmartCacheTargetsPlaybackTimeAndBoundsMissingOrExtremeInputs() {
         var policy = PlaybackCachePolicy()
         func plan(_ bps: Double?, _ speed: Double = 1, packet: Double? = nil) -> PlaybackCachePlan {
@@ -21,6 +42,32 @@ final class PlaybackCacheTests: XCTestCase {
         XCTAssertEqual(plan(nil, packet: 80e6).mebibytes, 288)
         XCTAssertEqual(plan(nil, packet: 0).mebibytes, 288)
         XCTAssertEqual(plan(8e6, packet: 100e6).mebibytes, 64)
+    }
+
+    func testSmartAudioRecoveryReserveIsBoundedAndDoesNotReduceReadAhead() {
+        var policy = PlaybackCachePolicy()
+        var settings = PlaybackCacheSettings()
+        func plan(_ bps: Double?, _ pressure: PlaybackCachePolicy.Pressure = .normal,
+                  resync: Bool = true) -> PlaybackCachePlan {
+            policy.plan(settings: settings, speed: 1, pressure: pressure, averageBitrate: bps,
+                        packetBitrate: nil, now: 100, canResyncAudio: resync)
+        }
+        XCTAssertEqual(plan(nil).backMebibytes, 16)
+        XCTAssertEqual(plan(8e6).backMebibytes, 16)
+        XCTAssertEqual(plan(28e6, resync: false).backMebibytes, 16)
+        XCTAssertEqual(plan(28e6).mebibytes, 128)
+        XCTAssertEqual(plan(28e6).backMebibytes, 32)
+        XCTAssertEqual(plan(110e6).backMebibytes, 64)
+        XCTAssertEqual(plan(.greatestFiniteMagnitude).backMebibytes, 64)
+        policy.recordStall(at: 90)
+        XCTAssertTrue(plan(28e6).extended)
+        XCTAssertEqual(plan(28e6).backMebibytes, 32)
+        XCTAssertEqual(plan(28e6, .warning).backMebibytes, 16)
+        XCTAssertEqual(plan(28e6, .critical).backMebibytes, 16)
+        for mode in [PlaybackCacheSettings.Mode.economy, .custom, .large] {
+            settings.mode = mode
+            XCTAssertEqual(plan(28e6).backMebibytes, 16)
+        }
     }
 
     func testStallBoostExpiresAndPressureOverridesBothSmartAndManualBudgets() {
@@ -75,27 +122,36 @@ final class PlaybackCacheTests: XCTestCase {
         defer { relay.stop() }
         let engine = try LocalPlaybackEngine()
         defer { engine.shutdown() }
-        try await engine.load(url: relay.url)
+        try await engine.load(url: relay.url, inputByteCount: { relay.sentMediaBytes })
         engine.play()
         let stallDeadline = ContinuousClock.now + .seconds(10)
         while engine.snapshot.statistics?.extended != true && ContinuousClock.now < stallDeadline {
             try await Task.sleep(for: .milliseconds(30))
         }
         let stalled = engine.snapshot
-        relay.resumeInput()
         XCTAssertGreaterThan(stalled.seconds, 0.5)
         XCTAssertTrue(stalled.buffering)
         XCTAssertTrue(stalled.statistics?.extended == true)
+        XCTAssertEqual(stalled.statistics?.inputBytesPerSecond, 0)
+        XCTAssertEqual(stalled.inputBytesPerSecond, 0)
+        relay.resumeInput()
         let deadline = ContinuousClock.now + .seconds(6)
-        while (engine.snapshot.seconds < stalled.seconds + 0.5 || (engine.snapshot.statistics?.bufferedSeconds ?? 0) <= 32)
+        var recoveredRate = false
+        while (!recoveredRate || engine.snapshot.seconds < stalled.seconds + 0.5 || (engine.snapshot.statistics?.bufferedSeconds ?? 0) <= 32)
                 && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(30))
+            if let speed = engine.snapshot.statistics?.inputBytesPerSecond, speed > 0 {
+                XCTAssertEqual(speed, engine.snapshot.inputBytesPerSecond)
+                recoveredRate = true
+            }
         }
+        XCTAssertTrue(recoveredRate)
         XCTAssertNil(engine.snapshot.failure)
         XCTAssertFalse(engine.snapshot.buffering)
         XCTAssertGreaterThan(engine.snapshot.seconds, stalled.seconds + 0.4)
         XCTAssertGreaterThan(try XCTUnwrap(engine.snapshot.statistics?.bufferedSeconds), 32)
         try await engine.load(url: movie)
+        XCTAssertEqual(engine.snapshot.inputBytesPerSecond, 0)
         let restart = ContinuousClock.now + .seconds(3)
         while engine.snapshot.statistics == nil && ContinuousClock.now < restart {
             try await Task.sleep(for: .milliseconds(30))
@@ -103,20 +159,59 @@ final class PlaybackCacheTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.statistics?.extended, false)
     }
 
-    @MainActor
-    func testRealDecoderExpandsForwardBufferReportsActualLimitsAndResetsOnSeek() async throws {
-        _ = NSApplication.shared
+    private func constantBitrateFixture(withAudio: Bool) throws -> URL {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
-        defer { try? FileManager.default.removeItem(at: file) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        let audio = withAudio ? ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-c:a", "aac"] : []
         process.arguments = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
-                             "-i", "testsrc2=size=320x180:rate=25", "-t", "36", "-c:v", "libx264",
+                             "-i", "testsrc2=size=320x180:rate=25"] + audio +
+                            ["-t", withAudio ? "8" : "36", "-c:v", "libx264",
                              "-preset", "ultrafast", "-g", "25", "-b:v", "24M", "-maxrate", "24M",
                              "-bufsize", "2M", "-x264-params", "nal-hrd=cbr", file.path]
         try process.run()
         process.waitUntilExit()
         XCTAssertEqual(process.terminationStatus, 0)
+        return file
+    }
+
+    @MainActor
+    func testDecoderConfirmsAudioRecoveryReserveAndReleasesItUnderPressure() async throws {
+        _ = NSApplication.shared
+        let file = try constantBitrateFixture(withAudio: true)
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: file)
+        engine.play()
+        func expectLimits(_ forward: Double, _ back: Double) async throws {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while ContinuousClock.now < deadline {
+                if let stats = engine.snapshot.statistics, stats.capacityBytes == forward * 1_048_576,
+                   stats.backCapacityBytes == back * 1_048_576 { return }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            XCTFail("Missing readback from decoder. Last sample \(String(describing: engine.snapshot.statistics))")
+        }
+        try await expectLimits(96, 24)
+        engine.pause()
+        engine.updateMemoryPressure(.warning)
+        try await expectLimits(96, 16)
+        engine.updateMemoryPressure(.normal)
+        try await expectLimits(96, 24)
+        var fixed = PlaybackCacheSettings()
+        fixed.mode = .economy
+        engine.updateCacheSettings(fixed)
+        try await expectLimits(64, 16)
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertNil(engine.snapshot.failure)
+    }
+
+    @MainActor
+    func testRealDecoderExpandsForwardBufferReportsActualLimitsAndResetsOnSeek() async throws {
+        _ = NSApplication.shared
+        let file = try constantBitrateFixture(withAudio: false)
         let engine = try LocalPlaybackEngine()
         defer { engine.shutdown() }
         let mib = 1_048_576.0
@@ -140,6 +235,7 @@ final class PlaybackCacheTests: XCTestCase {
         }
         XCTAssertLessThan(try XCTUnwrap(filled.bufferedSeconds), 33)
         XCTAssertEqual(try XCTUnwrap(filled.mediaBitsPerSecond), 24e6, accuracy: 2e6)
+        XCTAssertNil(engine.snapshot.audioPTS, "A video-only source has no audio clock")
         XCTAssertNotNil(filled.inputBytesPerSecond)
         XCTAssertEqual(filled.decoderDrops, 0)
         XCTAssertEqual(filled.outputDrops, 0)

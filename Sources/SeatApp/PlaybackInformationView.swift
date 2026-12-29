@@ -216,7 +216,7 @@ private struct PlaybackStatisticsView: View, Equatable {
                        stats?.mediaBitsPerSecond.map { $0 / 1_000_000 }, unit: "Mbps")
                     .help("媒体码率按当前音视频包估算。暂时无法测量时，显示文件大小和时长推算的平均码率。")
                 metric("读取速度", stats?.inputBytesPerSecond.map { $0 * 8 / 1_000_000 }, unit: "Mbps")
-                    .help("播放器最近读取数据的速度。缓存已满或读到片尾时可能降至零。")
+                    .help("网络原画按最近收到的正片数据计算。缓存已满、读取中断或读到片尾时可能降至零。")
                 metric("已缓冲", stats?.bufferedSeconds, unit: "秒")
                     .help(bufferHelp)
             }

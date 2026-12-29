@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import XCTest
+import os
 import SeatCore
 import SeatPlayback
 @testable import SeatApp
@@ -783,7 +784,8 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0)
         let engine = try LocalPlaybackEngine()
         defer { engine.shutdown() }
-        try await engine.load(url: file)
+        let received = OSAllocatedUnfairLock(initialState: UInt64(0))
+        try await engine.load(url: file, inputByteCount: { received.withLock { $0 } })
         await controller.restorePreferences(engine: engine, mediaSourceID: "loaded")
         controller.playbackLabel = "本地解码 · 原画直放"
         controller.preparing = false
@@ -807,14 +809,29 @@ final class PlaybackChromeLayoutTests: XCTestCase {
             .compactMap(\.contentView).first { view in self.snapshot(view).contains { $0.name == "已缓冲" } })
         func value(_ label: String) -> String? { snapshot(view).first { $0.name == label }?.value }
         let deadline = ContinuousClock.now + .seconds(3)
-        while (value("智能缓存")?.contains("/ 64 MiB") != true || value("已缓冲")?.hasSuffix(" 秒") != true),
+        while (value("智能缓存")?.contains("/ 64 MiB") != true || value("已缓冲")?.hasSuffix(" 秒") != true
+               || value("读取速度") != "0.0 Mbps"),
               ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(40))
         }
         XCTAssertEqual(value("视频"), "H.264 · 8 bit · 320 × 180")
         XCTAssertNotEqual(try XCTUnwrap(value("解码器")), "—")
         XCTAssertTrue(value("智能缓存")?.contains("/ 64 MiB") == true)
-        XCTAssertTrue(value("读取速度")?.hasSuffix(" Mbps") == true)
+        XCTAssertEqual(value("读取速度"), "0.0 Mbps")
+        // Keep the window and playhead still. Only the incoming payload changes.
+        let reading = ContinuousClock.now + .seconds(2)
+        while value("读取速度") == "0.0 Mbps", ContinuousClock.now < reading {
+            received.withLock { $0 += 100_000 }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let live = try XCTUnwrap(value("读取速度"))
+        XCTAssertTrue(live.hasSuffix(" Mbps"))
+        XCTAssertNotEqual(live, "0.0 Mbps")
+        let stopped = ContinuousClock.now + .seconds(2)
+        while value("读取速度") != "0.0 Mbps", ContinuousClock.now < stopped {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(value("读取速度"), "0.0 Mbps")
         XCTAssertTrue(value("丢帧")?.contains("解码 0") == true)
         let first = try XCTUnwrap(value("已缓冲"))
         XCTAssertTrue(first.hasSuffix(" 秒"))

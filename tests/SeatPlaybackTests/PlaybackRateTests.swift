@@ -1,9 +1,229 @@
 import AppKit
+import AVFoundation
 import XCTest
 @testable import SeatPlayback
 
+/// Observe only a renderer belonging to this in-process fixture. No hardware
+/// route is changed and no notification is posted outside the test process.
+private final class TestAudioRenderer: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var renderer: AVSampleBufferAudioRenderer?
+    private var token: NSObjectProtocol?
+
+    init() {
+        token = NotificationCenter.default.addObserver(
+            forName: AVSampleBufferRenderSynchronizer.rateDidChangeNotification, object: nil, queue: nil
+        ) { [weak self] event in
+            guard let self, let owner = event.object as? AVSampleBufferRenderSynchronizer,
+                  let audio = owner.renderers.compactMap({ $0 as? AVSampleBufferAudioRenderer }).first else { return }
+            self.lock.withLock { self.renderer = audio }
+        }
+    }
+
+    func current() -> AVSampleBufferAudioRenderer? { lock.withLock { renderer } }
+
+    deinit { if let token { NotificationCenter.default.removeObserver(token) } }
+}
+
 @MainActor
 final class PlaybackRateTests: XCTestCase {
+    private func outputFixture() throws -> URL {
+        _ = NSApplication.shared
+        let movie = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        addTeardownBlock { try? FileManager.default.removeItem(at: movie) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                             "testsrc2=size=160x90:rate=60", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                             "-t", "22", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60",
+                             "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", movie.path]
+        try runFixtureProcess(process)
+        XCTAssertEqual(process.terminationStatus, 0)
+        return movie
+    }
+
+    private func waitForLiveOutput(_ engine: LocalPlaybackEngine) async throws {
+        // Observe at least one complete two-second device queue before
+        // triggering an output restart, separate from decoder startup.
+        let start = engine.snapshot.seconds
+        let deadline = ContinuousClock.now + .seconds(5)
+        while engine.snapshot.seconds < start + 2.5 || engine.snapshot.statistics == nil {
+            guard ContinuousClock.now < deadline else { throw LocalPlaybackError.timeout }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(engine.snapshot.paused || engine.snapshot.buffering || engine.snapshot.seeking)
+        XCTAssertEqual(engine.snapshot.audioOutput, "avfoundation")
+    }
+
+    func testUnavailableAudioClockIsNotReportedAsPlaybackAtZero() async throws {
+        _ = NSApplication.shared
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        // Poll repeatedly so an asynchronous property failure is delivered.
+        for _ in 0..<10 {
+            try await Task.sleep(for: .milliseconds(35))
+            XCTAssertNil(engine.snapshot.audioPTS)
+        }
+    }
+
+    func testAudioOutputRestartDoesNotSkipQueuedMediaOrAdvanceTheMovieClock() async throws {
+        let movie = try outputFixture()
+        let output = TestAudioRenderer()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: movie, startSeconds: 1)
+        engine.play()
+        try await waitForLiveOutput(engine)
+        for name in [Notification.Name.AVSampleBufferAudioRendererOutputConfigurationDidChange,
+                     .AVSampleBufferAudioRendererWasFlushedAutomatically] {
+            let renderer = try XCTUnwrap(output.current())
+            let start = ProcessInfo.processInfo.systemUptime
+            let position = engine.snapshot.seconds
+            let before = engine.renderedFrameCount
+            var peakLead = 0.0
+            var earliestAudio = position
+            engine.onChange = { [weak engine] in
+                guard let state = engine?.snapshot else { return }
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                if let audio = state.audioPTS { earliestAudio = min(earliestAudio, audio) }
+                peakLead = max(peakLead, max(state.seconds, state.audioPTS ?? 0) - position - elapsed)
+            }
+            NotificationCenter.default.post(name: name, object: renderer)
+            try await Task.sleep(for: .milliseconds(1500))
+            engine.onChange = nil
+            let state = engine.snapshot
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            XCTAssertLessThan(peakLead, 0.35, "A queued timestamp escaped to the playback UI")
+            XCTAssertGreaterThan(earliestAudio, position - 0.15, "An unavailable timestamp must not appear as zero")
+            XCTAssertEqual(state.seconds - position, elapsed, accuracy: 0.35)
+            XCTAssertEqual(try XCTUnwrap(state.audioPTS), state.seconds, accuracy: 0.15)
+            XCTAssertGreaterThan(Double(engine.renderedFrameCount - before) / elapsed, 45)
+            XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10)
+            XCTAssertFalse(state.paused || state.seeking || state.buffering || state.ended)
+            XCTAssertNil(state.failure)
+            XCTAssertEqual(engine.pendingTrackCommandCount, 0)
+        }
+    }
+
+    func testUnrelatedRendererAndUserSeekTakePrecedenceOverClockRecovery() async throws {
+        let movie = try outputFixture()
+        // Opening another renderer can itself change hardware latency. Do
+        // that before playback so the only test stimulus is its notification.
+        let other = AVSampleBufferAudioRenderer()
+        let output = TestAudioRenderer()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: movie)
+        try await engine.adjust(.audioDelay, to: -1)
+        try await engine.seek(to: 2)
+        engine.play()
+        try await waitForLiveOutput(engine)
+        let renderer = try XCTUnwrap(output.current())
+        let initial = engine.snapshot
+        XCTAssertGreaterThan(try XCTUnwrap(initial.audioPTS) - initial.seconds, 0.5)
+        var lostPosition = false
+        engine.onChange = { [weak engine] in
+            guard let state = engine?.snapshot else { return }
+            if state.seeking || state.statistics == nil { lostPosition = true }
+        }
+        NotificationCenter.default.post(name: .AVSampleBufferAudioRendererWasFlushedAutomatically, object: other)
+        try await Task.sleep(for: .milliseconds(600))
+        engine.onChange = nil
+        XCTAssertFalse(lostPosition, "Another window and a deliberate audio offset must not trigger a seek")
+        XCTAssertGreaterThan(engine.snapshot.seconds, initial.seconds + 0.4)
+        NotificationCenter.default.post(name: .AVSampleBufferAudioRendererOutputConfigurationDidChange, object: renderer)
+        engine.pause()
+        try await engine.seek(to: 12)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(engine.snapshot.seconds, 12, accuracy: 0.15)
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertFalse(engine.snapshot.seeking)
+        XCTAssertNil(engine.snapshot.failure)
+        XCTAssertEqual(engine.pendingTrackCommandCount, 0)
+    }
+
+    func testFlushDuringPauseOnlyResyncsARealJumpAfterResume() async throws {
+        let movie = try outputFixture()
+        let other = AVSampleBufferAudioRenderer()
+        let output = TestAudioRenderer()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: movie)
+        engine.play()
+        try await waitForLiveOutput(engine)
+        let renderer = try XCTUnwrap(output.current())
+        for target in [other, renderer] {
+            engine.pause()
+            try await Task.sleep(for: .milliseconds(250))
+            let position = engine.snapshot.seconds
+            var peakLead = 0.0
+            var sawReset = false
+            var resume: TimeInterval?
+            engine.onChange = { [weak engine] in
+                guard let state = engine?.snapshot else { return }
+                let elapsed = resume.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+                peakLead = max(peakLead, state.seconds - position - elapsed)
+                if state.seeking || state.statistics == nil { sawReset = true }
+            }
+            NotificationCenter.default.post(name: .AVSampleBufferAudioRendererWasFlushedAutomatically, object: target)
+            // Pausing can outlast the normal notification window.
+            try await Task.sleep(for: .milliseconds(1200))
+            XCTAssertTrue(engine.snapshot.paused)
+            XCTAssertEqual(engine.snapshot.seconds, position, accuracy: 0.05)
+            XCTAssertFalse(sawReset)
+            let start = ProcessInfo.processInfo.systemUptime
+            resume = start
+            engine.play()
+            try await Task.sleep(for: .milliseconds(1600))
+            engine.onChange = nil
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let state = engine.snapshot
+            if target === other { XCTAssertFalse(sawReset) }
+            XCTAssertLessThan(peakLead, 0.35)
+            XCTAssertEqual(state.seconds - position, elapsed, accuracy: 0.35)
+            XCTAssertEqual(try XCTUnwrap(state.audioPTS), state.seconds, accuracy: 0.15)
+            XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10)
+            XCTAssertFalse(state.paused || state.seeking || state.buffering || state.ended)
+            XCTAssertNil(state.failure)
+        }
+    }
+
+    func testDrainedAudioQueueDoesNotSkipVideoOnCacheResume() async throws {
+        let movie = try outputFixture()
+        let data = try Data(contentsOf: movie)
+        let relay = try PlaybackPreviewRelay(.interrupt(data, afterBytes: data.count / 4))
+        defer { relay.stop() }
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: relay.url, inputByteCount: { relay.sentMediaBytes })
+        engine.play()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while (!engine.snapshot.buffering || engine.snapshot.seconds < 1) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertTrue(engine.snapshot.buffering)
+        let anchor = engine.snapshot.seconds
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(engine.snapshot.seconds, anchor, accuracy: 0.1)
+        XCTAssertEqual(engine.snapshot.statistics?.inputBytesPerSecond, 0)
+        let start = ProcessInfo.processInfo.systemUptime
+        let firstFrame = engine.renderedFrameCount
+        relay.resumeInput()
+        try await Task.sleep(for: .seconds(2))
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        let state = engine.snapshot
+        XCTAssertEqual(state.seconds - anchor, elapsed, accuracy: 0.45)
+        XCTAssertEqual(try XCTUnwrap(state.audioPTS), state.seconds, accuracy: 0.15)
+        XCTAssertGreaterThan(Double(engine.renderedFrameCount - firstFrame) / elapsed, 40)
+        XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10)
+        XCTAssertFalse(state.paused || state.buffering || state.seeking)
+        XCTAssertNil(state.failure)
+    }
+
     func testRateValidationRejectsNonFiniteAndOutOfRangeValues() throws {
         for rate in [Double.nan, .infinity, -.infinity, 0, 0.4999, 2.0001, -1] {
             XCTAssertThrowsError(try PlaybackRate.validate(rate)) { error in

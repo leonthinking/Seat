@@ -30,12 +30,29 @@ public struct PlaybackCacheSettings: Codable, Equatable, Sendable {
     }
 }
 
-/// All fields come from the current decoder, never from an address or a server log.
+/// Sample actual payload on a monotonic clock, independent of the decoder's
+/// demux loop. A blocked read must still produce a fresh zero.
+struct PlaybackInputRate {
+    private var previous: (bytes: UInt64, time: TimeInterval)?
+    private(set) var value: Double?
+
+    mutating func sample(at now: TimeInterval, read: () -> UInt64) {
+        guard now.isFinite else { self = Self(); return }
+        if let previous, now >= previous.time, now - previous.time < 0.4 { return }
+        let bytes = read()
+        defer { previous = (bytes, now) }
+        guard let previous, bytes >= previous.bytes, now > previous.time else { value = nil; return }
+        value = Double(bytes - previous.bytes) / (now - previous.time)
+    }
+}
+
+/// Fields come from the current decoder and its playback relay.
 public struct PlaybackStatistics: Equatable, Sendable {
     public let bufferedSeconds: Double?
     public let forwardBytes: Double?
     public let capacityBytes: Double?
-    public let inputBytesPerSecond: Double?
+    let backCapacityBytes: Double?
+    public internal(set) var inputBytesPerSecond: Double?
     public let mediaBitsPerSecond: Double?
     public let isAverageBitrate: Bool
     public let decoderDrops: Int?
@@ -50,7 +67,8 @@ public struct PlaybackStatistics: Equatable, Sendable {
         bufferedSeconds = measurement(sample.buffered_seconds)
         forwardBytes = measurement(sample.forward_bytes)
         capacityBytes = sample.max_bytes > 0 ? measurement(sample.max_bytes) : nil
-        inputBytesPerSecond = measurement(sample.input_bytes_per_second)
+        backCapacityBytes = measurement(sample.max_back_bytes)
+        inputBytesPerSecond = sample.eof != 0 ? 0 : measurement(sample.input_bytes_per_second)
         if let video = measurement(sample.video_bps), video > 0 {
             mediaBitsPerSecond = video + (measurement(sample.audio_bps) ?? 0)
             isAverageBitrate = false
@@ -69,10 +87,12 @@ public struct PlaybackStatistics: Equatable, Sendable {
 
 struct PlaybackCachePlan: Equatable {
     var mebibytes: Int
+    var backMebibytes: Int
     var seconds: Double
     var memoryLimited: Bool
     var extended: Bool
     var bytes: Int64 { Int64(mebibytes) * 1_048_576 }
+    var backBytes: Int64 { Int64(backMebibytes) * 1_048_576 }
 }
 
 struct PlaybackCachePolicy {
@@ -87,7 +107,8 @@ struct PlaybackCachePolicy {
     // Only use media data to estimate consumption. A fast network can fill a
     // low-bitrate film's entire buffer in a burst, then correctly read nothing.
     mutating func plan(settings: PlaybackCacheSettings, speed: Double, pressure: Pressure,
-                       averageBitrate: Double?, packetBitrate: Double?, now: TimeInterval) -> PlaybackCachePlan {
+                       averageBitrate: Double?, packetBitrate: Double?, now: TimeInterval,
+                       canResyncAudio: Bool = false) -> PlaybackCachePlan {
         let smart = settings.mode == .smart
         if !smart || !settings.extendOnStalls { extendedUntil = -.infinity }
         let extend = now < extendedUntil && pressure == .normal
@@ -95,6 +116,7 @@ struct PlaybackCachePolicy {
         let seconds = (extend ? 60.0 : 30.0) * rate
         let range = PlaybackCacheSettings.range
         let requested: Int
+        var back = 16
         switch settings.mode {
         case .economy: requested = range.lowerBound
         case .large: requested = range.upperBound
@@ -109,10 +131,18 @@ struct PlaybackCachePolicy {
             let mib = (bps ?? 0) / 8 / 1_048_576 * seconds
             let bounded = min(Double(range.upperBound), max(Double(range.lowerBound), mib))
             requested = Int(ceil(bounded / 32)) * 32
+            if canResyncAudio && pressure == .normal {
+                // Keep compressed packets for the preceding keyframe and
+                // queued audio. Allow a quarter of normal read-ahead, in
+                // 8 MiB steps, independent of any temporary forward boost.
+                let reserve = mib / (extend ? 8 : 4)
+                back = Int(ceil(min(64, max(16, reserve)) / 8)) * 8
+            }
         }
         let ceiling = pressure == .critical ? 64 : pressure == .warning ? 128 : range.upperBound
         // Manual sizes use mpv's normal time ceiling, so bytes govern read-ahead.
-        return PlaybackCachePlan(mebibytes: min(requested, ceiling), seconds: smart ? seconds : 3_600_000,
+        return PlaybackCachePlan(mebibytes: min(requested, ceiling), backMebibytes: back,
+                                 seconds: smart ? seconds : 3_600_000,
                                  memoryLimited: requested > ceiling, extended: extend)
     }
 }

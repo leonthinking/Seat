@@ -608,7 +608,8 @@ final class NativePlaybackController: ObservableObject {
                 localEngine = engine
                 engine.onChange = { [weak self] in self?.sample() }
                 try await engine.load(url: streamURL, startSeconds: Double(negotiated.resumeTicks) / 10_000_000,
-                                      estimatedBitrate: item.initialPlaybackBitrate(for: negotiated.mediaSourceID))
+                                      estimatedBitrate: item.initialPlaybackBitrate(for: negotiated.mediaSourceID),
+                                      inputByteCount: playbackRelay?.inputByteCount)
                 guard !stopped else { engine.shutdown(); return }
                 engine.setVolume(volume)
                 await applyInitialPlaybackRate(engine: engine)

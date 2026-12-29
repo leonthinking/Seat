@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Security
+import os
 
 public enum PlaybackRelayError: Error, LocalizedError, Equatable {
     case invalidSource, failedToStart, invalidRequest, unsafeManifest, resourceLimit, stopped
@@ -20,6 +21,14 @@ public enum PlaybackRelayError: Error, LocalizedError, Equatable {
 /// Media engines only receive a scoped loopback URL. Upstream TLS uses either the
 /// explicitly approved leaf pin or the system trust policy; private HTTP is validated.
 public actor PinnedPlaybackRelay {
+    private let mediaBytes = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+    /// Cumulative media payload for this playback only. The reader retains
+    /// just the counter, never the relay, its URL or its credentials.
+    public nonisolated var inputByteCount: @Sendable () -> UInt64 {
+        { [mediaBytes] in mediaBytes.withLock { $0 } }
+    }
+
     private let sourceURL: URL
     private let serverURL: URL
     private let certificatePin: CertificatePin?
@@ -52,7 +61,7 @@ public actor PinnedPlaybackRelay {
         guard PlaybackRelayURL.isSameOrigin(sourceURL, serverURL) else { throw PlaybackRelayError.invalidSource }
         let candidate = try PlaybackRelayServer(sourceURL: sourceURL, serverURL: serverURL, pin: certificatePin,
                                                 headers: headers, allowsKinoFlowRedirect: allowsKinoFlowRedirect,
-                                                preload: preload, upstreamConfiguration: upstreamConfiguration)
+                                                preload: preload, mediaBytes: mediaBytes, upstreamConfiguration: upstreamConfiguration)
         preload = nil
         server = candidate
         do {
@@ -252,6 +261,7 @@ enum PlaybackRelayManifest {
 
 private final class PlaybackRelayServer: @unchecked Sendable {
     let queue = DispatchQueue(label: "com.seat.playback-relay")
+    let mediaBytes: OSAllocatedUnfairLock<UInt64>
     let sourceURL: URL
     let serverURL: URL
     let policy: CertificateTrustPolicy
@@ -272,7 +282,8 @@ private final class PlaybackRelayServer: @unchecked Sendable {
     private var stopped = false
 
     init(sourceURL: URL, serverURL: URL, pin: CertificatePin?, headers: [String: String], allowsKinoFlowRedirect: Bool,
-         preload: EpisodePreload?, upstreamConfiguration: @escaping @Sendable () -> URLSessionConfiguration) throws {
+         preload: EpisodePreload?, mediaBytes: OSAllocatedUnfairLock<UInt64>,
+         upstreamConfiguration: @escaping @Sendable () -> URLSessionConfiguration) throws {
         guard (try? ServerEndpoint(address: serverURL.absoluteString, allowInsecureHTTP: pin == nil)) != nil,
               PlaybackRelayURL.isSameOrigin(sourceURL, serverURL) else { throw PlaybackRelayError.invalidSource }
         if let pin {
@@ -282,6 +293,7 @@ private final class PlaybackRelayServer: @unchecked Sendable {
         self.sourceURL = sourceURL
         self.serverURL = serverURL
         self.preload = preload
+        self.mediaBytes = mediaBytes
         self.policy = CertificateTrustPolicy(pin: pin)
         self.upstreamConfiguration = upstreamConfiguration
         self.headers = headers
@@ -648,6 +660,9 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
             self.preload = nil
             resetTimeout()
             suspendInput(dataTask)
+            // Neither the preloaded prefix nor its validation overlap is new media.
+            let newBytes = UInt64(tail.count)
+            server?.mediaBytes.withLock { $0 &+= newBytes }
             pendingData = tail
             var fields = preload.fields
             if let type = dataTask.response?.mimeType, Self.safeField(type) { fields["Content-Type"] = type }
@@ -668,6 +683,9 @@ private final class PlaybackRelayConnection: NSObject, URLSessionDataDelegate, @
         } else {
             guard request?.method != "HEAD", pendingData.isEmpty, !suspended else { close(); return }
             suspendInput(dataTask)
+            if request?.isPreview == false {
+                server?.mediaBytes.withLock { $0 &+= UInt64(data.count) }
+            }
             pendingData = data
             drain()
         }

@@ -22,11 +22,11 @@ extern int mpv_stream_cb_add_ro(mpv_handle *, const char *, void *,
 #include <string.h>
 int seat_mpv_available(void) { return 1; }
 typedef struct { const char *name; mpv_format format; int valid; double number; int flag; char *string; } cached_property;
-#define PROPERTY_COUNT 28
+#define PROPERTY_COUNT 27
 #define AUDIO_LEVEL_REPLY UINT64_MAX
 #define CACHE_LIMIT_REPLY (UINT64_MAX - 1)
 #define STATISTICS_REPLY 1003
-#define RENDERER_MUTE_PROPERTY_ID 24
+#define RENDERER_MUTE_PROPERTY_ID 23
 #define TRACK_PROPERTY_ID 1001
 #define CHAPTER_PROPERTY_ID 1002
 #define TRACK_COMMAND_SLOTS 64
@@ -74,9 +74,9 @@ seat_mpv *seat_mpv_create(int *error) {
 int seat_mpv_initialize(seat_mpv *e) {
     int result=mpv_initialize(e->handle);
     if(result<0) return result;
-    const char *names[PROPERTY_COUNT]={"time-pos","duration","pause","paused-for-cache","seeking","eof-reached","video-params/w","video-params/h","video-format","audio-codec-name","hwdec-current","audio-out-params/samplerate","audio-out-params/channel-count","audio-pts","volume","idle-active","current-ao","aid","sid","sub-text","speed","audio-pitch-correction","cache-speed","ao-mute",
+    const char *names[PROPERTY_COUNT]={"time-pos","duration","pause","paused-for-cache","seeking","eof-reached","video-params/w","video-params/h","video-format","audio-codec-name","hwdec-current","audio-out-params/samplerate","audio-out-params/channel-count","audio-pts","volume","idle-active","current-ao","aid","sid","sub-text","speed","audio-pitch-correction","ao-mute",
                                       "video-out-params/aspect","video-out-params/rotate","seekable","partially-seekable"};
-    mpv_format formats[PROPERTY_COUNT]={MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,
+    mpv_format formats[PROPERTY_COUNT]={MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,
                                         MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG};
     for(int i=0;i<PROPERTY_COUNT;i++) {
         e->properties[i].name=names[i]; e->properties[i].format=formats[i];
@@ -204,6 +204,7 @@ static const struct { const char *name; size_t offset; } statistic_fields[] = {
     {"decoder-frame-drop-count", offsetof(seat_mpv_statistics, decoder_drops)},
     {"frame-drop-count", offsetof(seat_mpv_statistics, output_drops)},
     {"demuxer-max-bytes", offsetof(seat_mpv_statistics, max_bytes)},
+    {"demuxer-max-back-bytes", offsetof(seat_mpv_statistics, max_back_bytes)},
     {"cache-secs", offsetof(seat_mpv_statistics, max_seconds)},
 };
 #define STATISTIC_COUNT (sizeof(statistic_fields) / sizeof(statistic_fields[0]))
@@ -212,7 +213,7 @@ int seat_mpv_request_statistics(seat_mpv *e) {
     if (e->statistics_pending) return 0;
     e->statistics = (seat_mpv_statistics){
         .file_bytes = -1, .video_bps = -1, .audio_bps = -1, .decoder_drops = -1,
-        .output_drops = -1, .max_bytes = -1, .max_seconds = -1,
+        .output_drops = -1, .max_bytes = -1, .max_back_bytes = -1, .max_seconds = -1,
         .forward_bytes = -1, .buffered_seconds = -1, .input_bytes_per_second = -1,
     };
     for (size_t i = 0; i < STATISTIC_COUNT; i++) {
@@ -247,12 +248,15 @@ static void read_statistic(seat_mpv *e, size_t index, mpv_event_property *proper
 
 seat_mpv_statistics seat_mpv_last_statistics(seat_mpv *e) { return e->statistics; }
 
-void seat_mpv_set_cache_limits(seat_mpv *e, int64_t bytes, double seconds) {
+void seat_mpv_set_cache_limits(seat_mpv *e, int64_t bytes, int64_t back_bytes, double seconds) {
     // Serialize batches. The next sample reads back the effective options,
     // including after rapid preference changes or a rejected optional write.
     if (e->cache_writes_pending) return;
     if (mpv_set_property_async(e->handle, CACHE_LIMIT_REPLY, "demuxer-max-bytes",
                                MPV_FORMAT_INT64, &bytes) >= 0)
+        e->cache_writes_pending++;
+    if (mpv_set_property_async(e->handle, CACHE_LIMIT_REPLY, "demuxer-max-back-bytes",
+                               MPV_FORMAT_INT64, &back_bytes) >= 0)
         e->cache_writes_pending++;
     if (mpv_set_property_async(e->handle, CACHE_LIMIT_REPLY, "cache-secs",
                                MPV_FORMAT_DOUBLE, &seconds) >= 0)
@@ -360,6 +364,15 @@ seat_mpv_event seat_mpv_poll(seat_mpv *e) {
             }
             if(v->event_id==MPV_EVENT_GET_PROPERTY_REPLY && v->reply_userdata==14) e->audio_pts_pending=0;
             if(v->event_id==MPV_EVENT_GET_PROPERTY_REPLY && v->reply_userdata==RENDERER_MUTE_PROPERTY_ID) e->renderer_mute_read_pending=0;
+            // A failed async read in libmpv 0.41 can still contain a typed,
+            // zero-filled result. During an output restart this is missing
+            // audio timing, not a valid jump to the beginning of the movie.
+            if (v->event_id == MPV_EVENT_GET_PROPERTY_REPLY && v->error < 0) {
+                if (v->reply_userdata > 0 && v->reply_userdata <= PROPERTY_COUNT)
+                    e->properties[v->reply_userdata - 1].valid = 0;
+                r.kind = 7;
+                break;
+            }
             mpv_event_property *property=v->data;
             if(!property) { r.kind=7; break; }
             if (v->reply_userdata == CHAPTER_PROPERTY_ID) {

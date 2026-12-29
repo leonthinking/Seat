@@ -182,6 +182,8 @@ public final class LocalPlaybackEngine {
     private var pressureSource: DispatchSourceMemoryPressure?
     private var nextStatisticsTime = 0.0
     private var acceptsStatistics = false
+    private var inputByteCount: (@Sendable () -> UInt64)?
+    private var inputRate = PlaybackInputRate()
     private var generation: UInt64 = 0
     private var seekGeneration: UInt64 = 0
     private var restarts: UInt64 = 0
@@ -192,6 +194,12 @@ public final class LocalPlaybackEngine {
     private var pendingSubtitlePosition: (command: UInt64, position: Double)?
     private var playbackRateOperationInProgress = false
     private var rateClockReset: UInt64?
+    private let audioRestarts = AudioOutputRestarts()
+    private var outputRestartAt: TimeInterval?
+    private var lastTickTime = 0.0
+    private var audioBeforeBuffering: Double?
+    private var outputClockReset: UInt64?
+    private var resettingClock: Bool { rateClockReset == seekGeneration || outputClockReset == seekGeneration }
     private var loading = false
     private var externalSubtitleCount = 0
     private let subtitleReader: @Sendable (URL) throws -> Data
@@ -280,11 +288,13 @@ public final class LocalPlaybackEngine {
         nextStatisticsTime = 0
     }
 
-    private func invalidateStatistics() {
+    private func invalidateStatistics(keepInputRate: Bool = false) {
         // An old batch can finish after a seek or replacement. The bridge
         // refuses a second batch until every old reply has been consumed.
         acceptsStatistics = false
         snapshot.statistics = nil
+        snapshot.inputBytesPerSecond = 0
+        if !keepInputRate { inputRate = PlaybackInputRate() }
         nextStatisticsTime = 0
     }
 
@@ -305,9 +315,10 @@ public final class LocalPlaybackEngine {
         }
         let plan = cachePolicy.plan(settings: cacheSettings, speed: snapshot.playbackRate, pressure: memoryPressure,
                                     averageBitrate: average, packetBitrate: packetRate,
-                                    now: ProcessInfo.processInfo.systemUptime)
-        if sample.max_bytes != Double(plan.bytes) || abs(sample.max_seconds - plan.seconds) > 0.001 {
-            seat_mpv_set_cache_limits(handle, plan.bytes, plan.seconds)
+                                    now: ProcessInfo.processInfo.systemUptime, canResyncAudio: canResyncAudio)
+        if sample.max_bytes != Double(plan.bytes) || sample.max_back_bytes != Double(plan.backBytes)
+            || abs(sample.max_seconds - plan.seconds) > 0.001 {
+            seat_mpv_set_cache_limits(handle, plan.bytes, plan.backBytes, plan.seconds)
         }
         snapshot.statistics = PlaybackStatistics(sample, averageBitrate: average, plan: plan)
     }
@@ -328,7 +339,8 @@ public final class LocalPlaybackEngine {
         return min(seconds, max(0, duration - 0.05))
     }
 
-    public func load(url: URL, startSeconds: Double = 0, estimatedBitrate: Double? = nil) async throws {
+    public func load(url: URL, startSeconds: Double = 0, estimatedBitrate: Double? = nil,
+                     inputByteCount: (@Sendable () -> UInt64)? = nil) async throws {
         try Self.validate(url: url)
         _ = try Self.boundedTime(startSeconds, duration: nil)
         guard let handle = resources.handle else { throw LocalPlaybackError.closed }
@@ -336,6 +348,7 @@ public final class LocalPlaybackEngine {
         seekGeneration &+= 1
         let operation = generation
         loading = true
+        self.inputByteCount = inputByteCount
         invalidateStatistics()
         cachePolicy = PlaybackCachePolicy()
         defer {
@@ -371,7 +384,7 @@ public final class LocalPlaybackEngine {
         let initial = cachePolicy.plan(settings: cacheSettings, speed: playbackRate, pressure: memoryPressure,
                                        averageBitrate: nil, packetBitrate: estimatedBitrate,
                                        now: ProcessInfo.processInfo.systemUptime)
-        seat_mpv_set_cache_limits(handle, initial.bytes, initial.seconds)
+        seat_mpv_set_cache_limits(handle, initial.bytes, initial.backBytes, initial.seconds)
         snapshot = LocalPlaybackSnapshot()
         // mpv options belong to the engine and survive replacing its media.
         snapshot.subtitlePresentation = presentation
@@ -446,12 +459,80 @@ public final class LocalPlaybackEngine {
         try Task.checkCancellation()
     }
 
+    private var canResyncAudio: Bool {
+        snapshot.audioOutput == "avfoundation" && snapshot.selectedAudioTrackID != nil &&
+            flag("seekable") && !flag("partially-seekable")
+    }
+
     private func rateChangeAnchor(for rate: Double) -> Double? {
         guard snapshot.loaded, !snapshot.seeking, !snapshot.ended, snapshot.failure == nil,
-              snapshot.playbackRate != rate, snapshot.audioOutput == "avfoundation",
-              snapshot.selectedAudioTrackID != nil, flag("seekable"), !flag("partially-seekable"),
+              snapshot.playbackRate != rate, canResyncAudio,
               let duration = snapshot.duration, duration - snapshot.seconds > 0.15 else { return nil }
         return snapshot.seconds
+    }
+
+    private func checkOutputClock(previous: LocalPlaybackSnapshot, afterSeek: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastTickTime
+        defer { lastTickTime = now }
+        guard !loading, !afterSeek, !resettingClock, !playbackRateOperationInProgress, !trackOperationInProgress,
+              previous.loaded, !previous.seeking, !previous.ended,
+              snapshot.loaded, !snapshot.seeking, !snapshot.ended, snapshot.failure == nil,
+              snapshot.audioOutput == "avfoundation", snapshot.audioOutput == previous.audioOutput,
+              snapshot.selectedAudioTrackID != nil, snapshot.selectedAudioTrackID == previous.selectedAudioTrackID,
+              snapshot.playbackRate == previous.playbackRate else {
+            outputRestartAt = nil
+            audioBeforeBuffering = nil
+            return
+        }
+        // While paused audio-pts can advance even on an intact output.
+        // Keep only a hint, and check for an actual jump when video resumes.
+        if snapshot.paused && !previous.paused { outputRestartAt = nil }
+        if audioRestarts.latest > lastTickTime { outputRestartAt = now }
+        if snapshot.paused {
+            audioBeforeBuffering = nil
+            return
+        }
+        if previous.paused && outputRestartAt != nil { outputRestartAt = now }
+        if snapshot.buffering {
+            if !previous.buffering { audioBeforeBuffering = previous.audioPTS }
+            return
+        }
+        // Lost output latency looks like played audio to mpv. Restore the
+        // decoder at the last presented video position before it drops frames
+        // to catch up. After a cache pause, the audio queue can also drain
+        // while the video clock is stopped.
+        // Some output resets lose only a fraction of the device queue.
+        let allowance = elapsed * snapshot.playbackRate + 0.25
+        // Compare each clock to itself. A user-selected audio delay is not a jump.
+        let audioStart = previous.buffering ? audioBeforeBuffering : previous.audioPTS
+        audioBeforeBuffering = nil
+        let audioJumped: Bool
+        if !previous.paused, let audioStart, let audio = snapshot.audioPTS {
+            audioJumped = audio - audioStart > allowance
+        } else {
+            audioJumped = false
+        }
+        let videoJumped = snapshot.seconds - previous.seconds > allowance
+        let recentRestart = outputRestartAt.map { now - $0 < 1 } ?? false
+        guard (recentRestart || previous.buffering), audioJumped || videoJumped,
+              !flag("seeking"), flag("seekable"), !flag("partially-seekable"),
+              let duration = snapshot.duration, duration - previous.seconds > 0.15 else { return }
+        outputRestartAt = nil
+        let anchor = previous.seconds
+        let epoch = seekGeneration
+        outputClockReset = epoch
+        // tick() also runs while seeking. Never recurse into it, and yield to
+        // a new file, an explicit seek or a rate change from the user.
+        Task { @MainActor [weak self] in
+            guard let self, self.outputClockReset == epoch else { return }
+            self.outputClockReset = nil
+            guard self.seekGeneration == epoch, !self.playbackRateOperationInProgress,
+                  !self.trackOperationInProgress, !self.snapshot.ended, self.snapshot.failure == nil else { return }
+            self.outputClockReset = epoch &+ 1
+            defer { if self.outputClockReset == epoch &+ 1 { self.outputClockReset = nil } }
+            try? await self.seek(to: anchor)
+        }
     }
 
     public func seek(to seconds: Double) async throws {
@@ -463,13 +544,13 @@ public final class LocalPlaybackEngine {
         let operation = generation
         let restart = restarts
         defer { if seekGeneration == seekOperation { snapshot.seeking = false } }
-        invalidateStatistics()
+        invalidateStatistics(keepInputRate: resettingClock)
         snapshot.seeking = true
         snapshot.ended = false
         let command: UInt64?
         let start = ProcessInfo.processInfo.systemUptime
         let pausedAtStart = snapshot.paused
-        if rateClockReset == seekOperation {
+        if resettingClock {
             // A rejected internal re-sync must not mark the whole file as failed.
             command = seat_mpv_track_command(handle, "seek", String(target), "absolute+exact", nil)
         } else {
@@ -767,6 +848,7 @@ public final class LocalPlaybackEngine {
         seekGeneration &+= 1
         pressureSource?.cancel()
         pressureSource = nil
+        inputByteCount = nil
         invalidateStatistics()
         pollTask?.cancel(); pollTask = nil
         onChange = nil
@@ -945,6 +1027,14 @@ public final class LocalPlaybackEngine {
         snapshot.ended = (!afterSeek && snapshot.ended) || flag("eof-reached")
         if snapshot.loaded, !loading, !snapshot.seeking, !snapshot.ended, snapshot.failure == nil {
             let now = ProcessInfo.processInfo.systemUptime
+            if let inputByteCount {
+                inputRate.sample(at: now, read: inputByteCount)
+                snapshot.statistics?.inputBytesPerSecond = inputRate.value
+            } else if snapshot.buffering {
+                // Unmetered sources only have mpv's smoothed estimate.
+                snapshot.statistics?.inputBytesPerSecond = 0
+            }
+            snapshot.inputBytesPerSecond = snapshot.statistics?.inputBytesPerSecond ?? 0
             if snapshot.buffering, !old.buffering, !snapshot.paused, !afterSeek, !flag("seeking"),
                cacheSettings.mode == .smart, cacheSettings.extendOnStalls {
                 cachePolicy.recordStall(at: now)
@@ -954,6 +1044,9 @@ public final class LocalPlaybackEngine {
                 acceptsStatistics = true
                 nextStatisticsTime = now + 0.5
             }
+        } else if snapshot.ended || snapshot.failure != nil {
+            snapshot.statistics?.inputBytesPerSecond = 0
+            snapshot.inputBytesPerSecond = 0
         }
         snapshot.videoWidth = Int(min(32768, max(0, number("video-params/w"))))
         snapshot.videoHeight = Int(min(32768, max(0, number("video-params/h"))))
@@ -974,7 +1067,6 @@ public final class LocalPlaybackEngine {
         let audioPTS = number("audio-pts", fallback: -1)
         snapshot.audioPTS = audioPTS >= 0 ? audioPTS : nil
         snapshot.audioOutput = string("current-ao")
-        snapshot.inputBytesPerSecond = max(0, number("cache-speed"))
         var tracks: [LocalPlaybackTrack] = []
         for index in 0..<seat_mpv_track_count(handle) {
             var track = seat_mpv_track()
@@ -991,9 +1083,10 @@ public final class LocalPlaybackEngine {
         snapshot.selectedAudioTrackID = string("aid").flatMap(Int.init)
         snapshot.selectedSubtitleTrackID = string("sid").flatMap(Int.init)
         snapshot.subtitleText = string("sub-text")
+        checkOutputClock(previous: old, afterSeek: afterSeek)
         // Until the decoder restarts, time-pos and audio-pts may include
-        // the old output queue at the new rate. Keep the last valid clock.
-        if rateClockReset == seekGeneration, !afterSeek {
+        // the old output queue. Keep the last valid clock.
+        if resettingClock, !afterSeek {
             snapshot.seconds = old.seconds
             snapshot.audioPTS = old.audioPTS
             snapshot.ended = old.ended

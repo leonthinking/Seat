@@ -38,12 +38,12 @@ int seat_mpv_flag(seat_mpv *engine, const char *name, int *value);
 // Sampling is opt-in for the main player. Missing measurements are negative.
 typedef struct {
     double file_bytes, video_bps, audio_bps, decoder_drops, output_drops;
-    double max_bytes, max_seconds, forward_bytes, buffered_seconds, input_bytes_per_second;
+    double max_bytes, max_back_bytes, max_seconds, forward_bytes, buffered_seconds, input_bytes_per_second;
     int idle, eof;
 } seat_mpv_statistics;
 int seat_mpv_request_statistics(seat_mpv *engine);
 seat_mpv_statistics seat_mpv_last_statistics(seat_mpv *engine);
-void seat_mpv_set_cache_limits(seat_mpv *engine, int64_t bytes, double seconds);
+void seat_mpv_set_cache_limits(seat_mpv *engine, int64_t bytes, int64_t back_bytes, double seconds);
 char *seat_mpv_string(seat_mpv *engine, const char *name);
 void seat_mpv_free_string(char *value);
 seat_mpv_event seat_mpv_poll(seat_mpv *engine);
