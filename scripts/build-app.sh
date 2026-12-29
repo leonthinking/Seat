@@ -135,6 +135,7 @@ build_app() {
   fi
   /bin/bash scripts/build-icon.sh icon/Seat.png "$staging_root" "$staging_app/Contents/Resources/Seat.icns"
   cp scripts/Info.plist "$staging_app/Contents/Info.plist"
+  /bin/bash scripts/build-app-colors.sh "$staging_app"
   if [[ "$distribution" == true ]]; then
     python3 scripts/sign-app.py "$staging_app" --public
     python3 scripts/bundle-media-libraries.py "--verify-$player-app" "$staging_app"

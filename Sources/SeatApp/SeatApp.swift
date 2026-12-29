@@ -61,8 +61,6 @@ struct SeatApp: App {
         }
         Settings {
             SeatSettingsView(model: model)
-                .preferredColorScheme(.dark)
-                .tint(SeatStyle.accent)
         }
         .windowResizability(.contentSize)
     }

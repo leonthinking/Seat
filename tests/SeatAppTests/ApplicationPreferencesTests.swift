@@ -49,6 +49,24 @@ final class ApplicationPreferencesTests: XCTestCase {
         XCTAssertEqual(corrupt.applicationPreferences, .init())
     }
 
+    func testControlsHideDelayAcceptsWholeSecondsAndPreservesLegacyValues() throws {
+        XCTAssertEqual(ApplicationPreferences().controlsHideDelay, 3)
+        for seconds in 1...10 {
+            let data = Data(#"{"controlsHideDelay":\#(seconds)}"#.utf8)
+            let saved = try JSONDecoder().decode(ApplicationPreferences.self, from: data)
+            XCTAssertEqual(saved.normalized.controlsHideDelay, Double(seconds))
+            let reopened = try JSONDecoder().decode(ApplicationPreferences.self, from: JSONEncoder().encode(saved))
+            XCTAssertEqual(reopened.controlsHideDelay, Double(seconds))
+        }
+        for invalid in [-1, 0, 1.5, 10.5, 11, .nan, .infinity, -.infinity] as [Double] {
+            var input = ApplicationPreferences()
+            input.controlsHideDelay = invalid
+            input.autoHideControls = false
+            XCTAssertEqual(input.normalized.controlsHideDelay, 3)
+            XCTAssertFalse(input.normalized.autoHideControls)
+        }
+    }
+
     func testInvalidNumbersNormalizeAndRoundTrip() throws {
         var preferences = ApplicationPreferences()
         preferences.seekBackwardSeconds = .infinity

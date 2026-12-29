@@ -15,33 +15,44 @@ struct AISubtitleSettings: View {
 
     var body: some View {
         Group {
-            Section {
-                if #available(macOS 15, *) {
+            if #available(macOS 15, *) {
+                SettingsRow("字幕翻译") {
                     Toggle("自动翻译文字字幕", isOn: preference(\.translateByDefault))
                         .accessibilityIdentifier("settings-ai-translate")
+                    SettingsNote("开启后，下次原画播放会在原字幕上方显示译文。可在「字幕」菜单中临时调整。")
+                }
+                SettingsRow("原文未标注时使用") {
                     CaptionLanguagePicker(title: "原文未标注时使用", selection: preference(\.fallbackLanguage))
                         .accessibilityIdentifier("settings-ai-source")
+                        .settingsPicker(width: 160)
+                }
+                SettingsRow("译为") {
                     Picker("译为", selection: preference(\.target)) {
                         Text("跟随首选字幕语言（\(CaptionLanguage(preference: preferred).title)）")
                             .tag(Optional<CaptionLanguage>.none)
                         ForEach(CaptionLanguage.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
                     }
                     .accessibilityIdentifier("settings-ai-target")
-                    if SubtitleLanguagePair.canPreferQuality {
-                        TranslationQualityPicker(preferQuality: preference(\.preferQuality))
-                    }
-                } else {
-                    Text("字幕翻译需要 macOS 15 或更高版本。")
+                    .settingsPicker(width: 240)
                 }
-            } header: {
-                Text("字幕翻译")
-            } footer: {
-                Text("下次原画播放时生效。译文显示在上方，原字幕保留。可在「字幕」菜单中临时调整。")
+                if SubtitleLanguagePair.canPreferQuality {
+                    SettingsRow("翻译方式") {
+                        TranslationQualityPicker(preferQuality: preference(\.preferQuality))
+                            .settingsPicker(width: 160)
+                    }
+                }
+            } else {
+                SettingsRow("字幕翻译") {
+                    SettingsNote("字幕翻译需要 macOS 15 或更高版本。")
+                }
             }
 
-            Section {
+            SettingsDivider()
+            SettingsRow("本机语言包") {
                 SubtitleLanguageResources(pair: pair, showSpeech: AISubtitleSupport.current == .translationAndSpeech,
-                                          showTranslation: true, browseLanguages: { showingLanguages = true })
+                                          showTranslation: true, browseLanguages: { showingLanguages = true },
+                                          returnToDefault: inspectLanguage == nil ? nil :
+                                            (options.fallbackLanguage, { inspectLanguage = nil }))
                     .id(pair)
                     .sheet(isPresented: $showingLanguages) {
                         if #available(macOS 15, *) {
@@ -50,15 +61,13 @@ struct AISubtitleSettings: View {
                             }
                         }
                     }
-            } header: {
-                Text("本机语言包")
-            } footer: {
                 if #available(macOS 26, *) {
-                    Text("播放时可手动开启语音转字幕。直接识别影片音轨，无需麦克风。音频和字幕只在此 Mac 上处理。")
+                    SettingsNote("播放时可手动开启语音转字幕，直接识别影片音轨，无需麦克风。音频和字幕只在此 Mac 上处理。")
                 } else {
-                    Text("文字字幕只在此 Mac 上翻译。语音转字幕需要 macOS 26 或更高版本。")
+                    SettingsNote("文字字幕只在此 Mac 上翻译。语音转字幕需要 macOS 26 或更高版本。")
                 }
             }
+            .onChange(of: options.fallbackLanguage) { inspectLanguage = nil }
         }
     }
 
@@ -104,12 +113,14 @@ private extension LocalSubtitleSpeech.Availability {
 /// Both the settings window and the playback popover check the exact pair and
 /// strategy they will use. Merely opening either view must never start a download.
 struct SubtitleLanguageResources: View {
+    @Environment(\.colorScheme) private var colorScheme
     let pair: SubtitleLanguagePair
     let showSpeech: Bool
     let showTranslation: Bool
     var onRefresh: () -> Void = {}
     var onReady: (Bool, Bool) -> Void = { _, _ in }
     var browseLanguages: (() -> Void)?
+    var returnToDefault: (language: CaptionLanguage, action: () -> Void)?
 
     @State private var speech: LocalSubtitleSpeech.Availability?
     @State private var translation: SubtitleLanguagePair.Availability?
@@ -128,6 +139,17 @@ struct SubtitleLanguageResources: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let returnToDefault {
+                HStack {
+                    Text("正在查看\(pair.source.title)")
+                        .accessibilityIdentifier("ai-inspecting-language")
+                    Spacer()
+                    Button("返回\(returnToDefault.language.title)", action: returnToDefault.action)
+                        .accessibilityIdentifier("ai-return-to-default-language")
+                        .help("查看默认原文语言的资源，不修改字幕偏好。")
+                        .disabled(download != nil)
+                }
+            }
             if showSpeech {
                 if #available(macOS 26, *) {
                     HStack {
@@ -141,7 +163,7 @@ struct SubtitleLanguageResources: View {
                                 .disabled(download != nil)
                                 .accessibilityIdentifier("ai-download-speech")
                         } else {
-                            status(speech?.title, ready: speech == .installed)
+                            SubtitleLanguageStatus(text: speech?.title, installed: speech == .installed)
                         }
                     }
                     .task(id: download == .speech) {
@@ -175,12 +197,14 @@ struct SubtitleLanguageResources: View {
                             refresh()
                         }
                     } else {
-                        status(translation?.title, ready: translation == .installed)
+                        SubtitleLanguageStatus(text: translation?.title, installed: translation == .installed)
                     }
                 }
             }
             if let message {
-                Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Text(message).font(.caption)
+                    .foregroundStyle(colorScheme == .light ? SettingsAppearance.warning : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if #available(macOS 15, *) {
                 HStack {
@@ -231,21 +255,38 @@ struct SubtitleLanguageResources: View {
         }
     }
 
-    private func status(_ text: String?, ready: Bool) -> some View {
-        HStack(spacing: 4) {
-            if ready {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
-            }
-            Text(text ?? "正在检查…").foregroundStyle(.secondary)
-        }
-    }
-
     private func refresh() {
         speech = nil
         translation = nil
         message = nil
         revision += 1
         onRefresh()
+    }
+}
+
+/// Keep the text readable without relying on a success color. A selected
+/// table row already has the accent as its background.
+struct SubtitleLanguageStatus: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.backgroundProminence) private var prominence
+    let text: String?
+    let installed: Bool
+
+    private var checkColor: Color {
+        if prominence == .increased { return .primary }
+        return colorScheme == .dark ? SeatStyle.accent : SettingsAppearance.accent
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if installed {
+                Image(systemName: "checkmark")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(checkColor)
+                    .accessibilityHidden(true)
+            }
+            Text(text ?? "正在检查…").foregroundStyle(installed ? .primary : .secondary)
+        }
     }
 }
 
@@ -272,11 +313,11 @@ struct SubtitleLanguageList: View {
                 TableColumn("原文语言") { row in Text(row.id.title) }
                 if #available(macOS 26, *) {
                     TableColumn("语音转字幕") { row in
-                        value(row.speech?.title, installed: row.speech == .installed)
+                        SubtitleLanguageStatus(text: row.speech?.title, installed: row.speech == .installed)
                     }
                 }
                 TableColumn("译为\(pair.target.title)") { row in
-                    value(row.translation?.title, installed: row.translation == .installed)
+                    SubtitleLanguageStatus(text: row.translation?.title, installed: row.translation == .installed)
                 }
             }
             .accessibilityLabel("字幕语言可用性")
@@ -313,15 +354,6 @@ struct SubtitleLanguageList: View {
                 }
                 rows[index] = Row(id: language, speech: speech, translation: translation)
             }
-        }
-    }
-
-    private func value(_ text: String?, installed: Bool) -> some View {
-        HStack(spacing: 5) {
-            if installed {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
-            }
-            Text(text ?? "正在检查…").foregroundStyle(installed ? .primary : .secondary)
         }
     }
 }

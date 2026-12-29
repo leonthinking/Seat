@@ -28,11 +28,13 @@ class AppBuildTests(unittest.TestCase):
         (self.root / "docs").mkdir()
         (self.root / "tools").mkdir()
         shutil.copyfile(BUILD_SCRIPT, self.root / "scripts/build-app.sh")
+        shutil.copyfile(BUILD_SCRIPT.with_name("build-app-colors.sh"), self.root / "scripts/build-app-colors.sh")
         shutil.copyfile(BUILD_SCRIPT.with_name("Info.plist"), self.root / "scripts/Info.plist")
         shutil.copyfile(BUILD_SCRIPT.with_name("publish-app.py"), self.root / "scripts/publish-app.py")
         (self.root / "scripts/build-icon.sh").write_text('cp "$1" "$3"\n')
         (self.root / "icon").mkdir()
         (self.root / "icon/Seat.png").write_bytes(b"icon-stub")
+        shutil.copytree(BUILD_SCRIPT.parents[1] / "icon/Seat.xcassets", self.root / "icon/Seat.xcassets")
         (self.root / "docs/third-party-media.md").write_text("test notice")
         (self.root / "LICENSE").write_text("test license")
         self.app = self.root / "build/Seat.app"
@@ -103,6 +105,20 @@ else:
         xcrun = self.root / "tools/xcrun"
         xcrun.write_text(f"#!{sys.executable}\n" + common + '''
 assert sys.argv[1:3] == ["--sdk", "macosx"]
+if sys.argv[3] == "actool":
+    import plistlib
+    def option(flag):
+        return sys.argv[sys.argv.index(flag) + 1]
+    assert option("--platform") == "macosx" and option("--minimum-deployment-target") == "14.0"
+    accent = option("--accent-color")
+    assert (Path(sys.argv[-1]) / (accent + ".colorset/Contents.json")).is_file()
+    event("colors")
+    failure = os.environ.get("SEATSIX_TEST_COLOR_FAILURE")
+    if failure != "missing":
+        (Path(option("--compile")) / "Assets.car").write_bytes(b"color-stub")
+    info = {"NSAccentColorName": "Other" if failure == "mismatch" else accent}
+    Path(option("--output-partial-info-plist")).write_bytes(plistlib.dumps({} if failure == "unresolved" else info))
+    sys.exit(0)
 print({"--show-sdk-path": root / "Xcode Beta/MacOSX.sdk", "--show-sdk-version": "26.5"}[sys.argv[3]])
 ''')
         xcrun.chmod(0o755)
@@ -129,6 +145,8 @@ import hashlib, json, plistlib
 app = Path(sys.argv[1])
 previous = Path(sys.argv[sys.argv.index("--previous-app") + 1]) if "--previous-app" in sys.argv else None
 event("sign-start")
+assert plistlib.loads((app / "Contents/Info.plist").read_bytes())["NSAccentColorName"] == "SeatAccent"
+assert (app / "Contents/Resources/Assets.car").read_bytes() == b"color-stub"
 event("mode=" + ("public" if "--public" in sys.argv else "local" if "--local" in sys.argv else "certificate"))
 if previous and previous.exists():
     info = plistlib.loads((previous / "Contents/Info.plist").read_bytes())
@@ -535,6 +553,34 @@ Path.rename = race_with_retirement
         self.assertNotIn("icon:sign-start", self.events())
         self.assertFalse(self.legacy.exists())
         self.assertTrue((self.app / "original-marker").is_file())
+
+    def test_incomplete_color_catalog_stops_publication_before_signing(self):
+        for failure in ("missing", "unresolved", "mismatch"):
+            with self.subTest(failure=failure), mock.patch.dict(os.environ, {"SEATSIX_TEST_COLOR_FAILURE": failure}):
+                process = self.start_build(failure, arguments=("release", "--local"))
+                output, errors = process.communicate(timeout=10)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn("SeatAccent", errors)
+                self.assertNotIn("Built: ", output)
+                self.assertIn(f"{failure}:colors", self.events())
+                self.assertNotIn(f"{failure}:sign-start", self.events())
+                self.assertTrue((self.app / "original-marker").is_file())
+                self.assertEqual(list(self.app.parent.glob(".Seat.*")), [])
+
+    def test_real_accent_catalog_has_light_and_dark_colors_in_the_main_bundle(self):
+        resources = self.app / "Contents/Resources"
+        resources.mkdir()
+        result = subprocess.run(["/bin/bash", self.root / "scripts/build-app-colors.sh", self.app],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        entries = json.loads(subprocess.check_output(["xcrun", "--sdk", "macosx", "assetutil", "--info",
+                                                      resources / "Assets.car"]))
+        colors = {entry.get("Appearance", "NSAppearanceNameSystem"): entry["Color components"]
+                  for entry in entries if entry.get("AssetType") == "Color" and entry.get("Name") == "SeatAccent"}
+        for appearance, rgba in (("NSAppearanceNameSystem", [0xC8 / 255, 0x10 / 255, 0x2E / 255, 1]),
+                                 ("NSAppearanceNameDarkAqua", [0.65, 0.87, 0.78, 1])):
+            with self.subTest(appearance=appearance):
+                self.assertEqual([round(value, 3) for value in colors[appearance]], [round(value, 3) for value in rgba])
 
     def test_unrelated_directory_or_link_at_legacy_path_is_preserved(self):
         for path in (self.legacy, self.previous_brand):

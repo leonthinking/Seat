@@ -6,6 +6,7 @@
   <key>CFBundleDisplayName</key><string>Seat</string>
   <key>CFBundleExecutable</key><string>Seat</string>
   <key>CFBundleIconFile</key><string>Seat.icns</string>
+  <key>NSAccentColorName</key><string>SeatAccent</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.4</string>
   <key>CFBundleVersion</key><string>5</string>
