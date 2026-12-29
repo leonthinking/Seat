@@ -185,6 +185,40 @@ final class TrackSelectionTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.seconds, 1, accuracy: 0.15)
     }
 
+    func testPausedSubtitleSnapshotsKeepTrackAndTextTogether() async throws {
+        _ = NSApplication.shared
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let movie = try makeFixture(directory)
+        let file = directory.appendingPathComponent("multiline.srt")
+        let lines = "First line\n第二行 | 42"
+        try Data("1\n00:00:00,000 --> 00:00:15,000\n\(lines)\n".utf8).write(to: file)
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0)
+        try await engine.load(url: movie, startSeconds: 3)
+        let srt = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.codec == "subrip" })
+        let ass = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.codec == "ass" })
+        let external = try await engine.addExternalSubtitle(url: file)
+        let captions = [srt.id: "Embedded SRT", ass.id: "Embedded ASS", external.id: lines]
+        try await eventually { engine.snapshot.subtitleText == lines }
+        engine.onChange = { [weak engine] in
+            guard let state = engine?.snapshot, let cue = state.subtitleText, !cue.isEmpty else { return }
+            XCTAssertEqual(cue, state.selectedSubtitleTrackID.flatMap { captions[$0] })
+        }
+        // Switch again as soon as the decoder acknowledges each command, without
+        // assuming that the corresponding text has already arrived.
+        for _ in 0..<4 {
+            for id in [srt.id, ass.id, srt.id, external.id] {
+                try await engine.selectSubtitleTrack(id: id)
+            }
+        }
+        try await eventually { engine.snapshot.subtitleText == lines }
+        try await engine.selectSubtitleTrack(id: nil)
+        XCTAssertTrue(engine.snapshot.subtitleText?.isEmpty != false)
+        XCTAssertTrue(engine.snapshot.paused)
+    }
+
     func testShutdownAndReloadInvalidatePendingTrackOperations() async throws {
         _ = NSApplication.shared
         let directory = try temporaryDirectory()

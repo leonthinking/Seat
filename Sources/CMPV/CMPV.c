@@ -30,6 +30,7 @@ typedef struct { const char *name; mpv_format format; int valid; double number; 
 #define RENDERER_MUTE_PROPERTY_ID 23
 #define TRACK_PROPERTY_ID 1001
 #define CHAPTER_PROPERTY_ID 1002
+#define SUBTITLE_REPLY (UINT64_MAX - 2)
 #define TRACK_COMMAND_SLOTS 64
 typedef struct { uint64_t id; int done, error; } track_command_result;
 enum level_action { LEVEL_IDLE, LEVEL_GAIN, LEVEL_RENDERER_MUTE };
@@ -59,6 +60,7 @@ struct seat_mpv {
     seat_mpv_preview_stream preview;
     seat_mpv_statistics statistics;
     int statistics_pending, cache_writes_pending;
+    int subtitle_pending, subtitle_dirty;
 };
 static cached_property *find_property(seat_mpv *e, const char *name) {
     for (int i=0;i<PROPERTY_COUNT;i++) if(e->properties[i].name && strcmp(e->properties[i].name,name)==0) return &e->properties[i];
@@ -351,11 +353,64 @@ int seat_mpv_pending_track_commands(seat_mpv *e) {
     for(int i=0;i<TRACK_COMMAND_SLOTS;i++) if(e->track_commands[i].id && !e->track_commands[i].done) pending++;
     return pending;
 }
+// sid and sub-text notifications can arrive in either order. Treat them as
+// invalidations, then read both values in one command on mpv's playback core.
+// Keep just one async read in flight and fold newer notifications into the next.
+static void invalidate_subtitle(seat_mpv *e) {
+    find_property(e, "sub-text")->valid = 0;
+    e->subtitle_dirty = 1;
+}
+
+static void reset_subtitle_observer(seat_mpv *e) {
+    invalidate_subtitle(e);
+    // mpv coalesces identical values. Give a new track its own initial event
+    // even if the first read precedes decoding and the cue matches the old one.
+    cached_property *cue = find_property(e, "sub-text");
+    uint64_t id = (uint64_t)(cue - e->properties) + 1;
+    mpv_unobserve_property(e->handle, id);
+    mpv_observe_property(e->handle, id, cue->name, cue->format);
+}
+
+static void refresh_subtitle(seat_mpv *e) {
+    if (!e->subtitle_dirty || e->subtitle_pending) return;
+    cached_property *sid = find_property(e, "sid");
+    if (!sid->valid || !sid->string || !strcmp(sid->string, "no")) {
+        e->subtitle_dirty = 0;
+        return;
+    }
+    const char *args[] = {"expand-text", "${=sid:}\n${=sub-text:}", NULL};
+    if (mpv_command_async(e->handle, SUBTITLE_REPLY, args) >= 0) {
+        e->subtitle_pending = 1;
+        e->subtitle_dirty = 0;
+    }
+}
+
+static void accept_subtitle(seat_mpv *e, mpv_event *event) {
+    e->subtitle_pending = 0;
+    if (e->subtitle_dirty) return; // superseded, including A -> B -> A
+    mpv_event_command *reply = event->data;
+    if (event->error < 0 || !reply || reply->result.format != MPV_FORMAT_STRING) {
+        invalidate_subtitle(e);
+        return;
+    }
+    const char *pair = reply->result.u.string;
+    const char *text = strchr(pair, '\n');
+    cached_property *sid = find_property(e, "sid");
+    if (!text || !sid->valid || !sid->string || strlen(sid->string) != (size_t)(text - pair)
+        || strncmp(sid->string, pair, text - pair)) return;
+    cached_property *cue = find_property(e, "sub-text");
+    free(cue->string);
+    cue->string = strdup(text + 1);
+    cue->valid = cue->string != NULL;
+}
+
 seat_mpv_event seat_mpv_poll(seat_mpv *e) {
     mpv_event *v = mpv_wait_event(e->handle,0);
     seat_mpv_event r = {0,0};
     switch(v->event_id) {
-        case MPV_EVENT_NONE: return r;
+        case MPV_EVENT_NONE:
+            refresh_subtitle(e);
+            return r;
         case MPV_EVENT_GET_PROPERTY_REPLY:
         case MPV_EVENT_PROPERTY_CHANGE: {
             if (v->event_id == MPV_EVENT_GET_PROPERTY_REPLY && v->reply_userdata >= STATISTICS_REPLY &&
@@ -387,6 +442,11 @@ seat_mpv_event seat_mpv_poll(seat_mpv *e) {
             }
             if(v->reply_userdata>0 && v->reply_userdata<=PROPERTY_COUNT) {
                 cached_property *p=&e->properties[v->reply_userdata-1];
+                if (!strcmp(p->name, "sub-text")) {
+                    e->subtitle_dirty = 1;
+                    r.kind = 7; break;
+                }
+                if (!strcmp(p->name, "sid")) reset_subtitle_observer(e);
                 p->valid=property->data && property->format==p->format;
                 if(p->valid) {
                     if(p->format==MPV_FORMAT_DOUBLE) p->number=*(double *)property->data;
@@ -403,6 +463,10 @@ seat_mpv_event seat_mpv_poll(seat_mpv *e) {
         case MPV_EVENT_SET_PROPERTY_REPLY: {
             if (v->reply_userdata == CACHE_LIMIT_REPLY) {
                 e->cache_writes_pending--;
+                r.kind = 7; break;
+            }
+            if (v->reply_userdata == SUBTITLE_REPLY) {
+                accept_subtitle(e, v);
                 r.kind = 7; break;
             }
             if (v->reply_userdata == AUDIO_LEVEL_REPLY) {
@@ -426,8 +490,11 @@ seat_mpv_event seat_mpv_poll(seat_mpv *e) {
             else { r.kind=7; }
             break;
         }
-        case MPV_EVENT_FILE_LOADED: r.kind=1; break;
+        case MPV_EVENT_FILE_LOADED:
+            reset_subtitle_observer(e);
+            r.kind=1; break;
         case MPV_EVENT_END_FILE: {
+            invalidate_subtitle(e);
             mpv_event_end_file *end = v->data;
             r.kind = end->reason == MPV_END_FILE_REASON_EOF ? 2 : end->reason == MPV_END_FILE_REASON_ERROR ? 3 : 4;
             r.error = end->error; break;

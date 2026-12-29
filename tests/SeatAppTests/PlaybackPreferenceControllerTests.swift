@@ -7,15 +7,10 @@ import SeatPlayback
 
 @MainActor
 final class PlaybackPreferenceControllerTests: XCTestCase {
-    func testPausedAISubtitlesUseCurrentTracksAndClearBeforeEpisodeSwitch() async throws {
-        _ = NSApplication.shared
-        guard LocalPlaybackEngine.isAvailable, #available(macOS 15, *) else {
-            XCTAssertFalse(SettingsPage.availablePages.contains(.aiSubtitles))
-            return
-        }
+    private func pausedCaptionPlayer(at seconds: Double = 3) async throws -> (NativePlaybackController, LocalPlaybackEngine) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
         let movie = try fixture(directory, languageTracks: true)
         let connection = ServerConnection(kind: .emby, name: "test", baseURL: URL(string: "https://example.test")!,
                                           serverID: "s", userID: "u", username: "test")
@@ -32,15 +27,38 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
             client: MediaServerClient(connection: connection, token: "", deviceID: "fixture"),
             applicationPreferences: defaults, aiSubtitles: session) { _, _ in true }
         let engine = try LocalPlaybackEngine()
-        defer { engine.shutdown() }
         engine.setVolume(0)
-        try await engine.load(url: movie, startSeconds: 3)
+        try await engine.load(url: movie, startSeconds: seconds)
         await controller.restorePreferences(engine: engine, mediaSourceID: "cut", streamURL: movie)
         controller.preparing = false
+        controller.startLocalPlaybackUpdates()
         controller.sample()
+        return (controller, engine)
+    }
+
+    private func waitFor(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
+        let limit = ContinuousClock.now + .seconds(3)
+        while !condition() {
+            guard ContinuousClock.now < limit else {
+                XCTFail("Timed out waiting for the paused player to update", file: file, line: line)
+                throw LocalPlaybackError.timeout
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func testPausedAISubtitlesUseCurrentTracksAndClearBeforeEpisodeSwitch() async throws {
+        _ = NSApplication.shared
+        guard LocalPlaybackEngine.isAvailable, #available(macOS 15, *) else {
+            XCTAssertFalse(SettingsPage.availablePages.contains(.aiSubtitles))
+            return
+        }
+        let (controller, engine) = try await pausedCaptionPlayer()
+        defer { engine.shutdown() }
+        let session = controller.aiSubtitles
         XCTAssertTrue(engine.snapshot.paused)
         XCTAssertTrue(controller.canExportFrame)
-        XCTAssertEqual(engine.snapshot.subtitleText, "Embedded caption")
+        try await waitFor { engine.snapshot.subtitleText == "Embedded caption" }
         XCTAssertFalse(session.selection.enabled)
         XCTAssertNil(session.translationRequest)
         var enabled = session.selection
@@ -50,17 +68,12 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
         controller.configureAISubtitles(enabled)
         observation.cancel()
         XCTAssertTrue(selectionPublished, "Changing the selection must also update the paused player's menu")
-        func waitFor(_ test: () -> Bool) async throws {
-            let limit = ContinuousClock.now + .seconds(3)
-            while !test() && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertTrue(test())
-        }
         try await waitFor { session.translationRequest != nil }
         let first = try XCTUnwrap(session.translationRequest)
         XCTAssertEqual(first.text, "Embedded caption")
         XCTAssertEqual(first.pair.source, .english)
-        await controller.selectSubtitleTrack(try XCTUnwrap(engine.snapshot.subtitleTracks.last?.id))
-        try await waitFor { session.translationRequest?.pair.source == .japanese }
+        await controller.selectSubtitleTrack(try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.language == "jpn" }?.id))
+        try await waitFor { session.translationRequest?.pair.source == .japanese && session.translationRequest?.text == "日本語の字幕" }
         let second = try XCTUnwrap(session.translationRequest)
         session.finish(first, result: "过期")
         XCTAssertNil(session.translatedText)
@@ -148,6 +161,86 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
         XCTAssertNil(session.translationRequest)
         await controller.stop()
         XCTAssertFalse(controller.canConfigureSubtitles)
+    }
+
+    func testPausedRapidCaptionSwitchesNeverSubmitTextFromAnotherTrack() async throws {
+        _ = NSApplication.shared
+        guard LocalPlaybackEngine.isAvailable, #available(macOS 15, *) else { return }
+        let (controller, engine) = try await pausedCaptionPlayer()
+        defer { engine.shutdown() }
+        let session = controller.aiSubtitles
+        let english = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.language == "eng" })
+        let japanese = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.language == "jpn" })
+        // Capture every intermediate request, even when the final one is correct.
+        var requests = [SubtitleTranslationRequest]()
+        let observation = session.$translationRequest.sink { if let request = $0 { requests.append(request) } }
+        defer { observation.cancel() }
+        var enabled = session.selection
+        enabled.translate = true
+        controller.configureAISubtitles(enabled)
+        try await waitFor { session.translationRequest?.pair.source == .english }
+        let original = try XCTUnwrap(session.translationRequest)
+        for _ in 0..<8 {
+            await controller.selectSubtitleTrack(japanese.id)
+            XCTAssertEqual(engine.snapshot.selectedSubtitleTrackID, japanese.id)
+            await controller.selectSubtitleTrack(english.id)
+            XCTAssertEqual(engine.snapshot.selectedSubtitleTrackID, english.id)
+        }
+        await controller.selectSubtitleTrack(nil)
+        XCTAssertNil(session.translationRequest)
+        XCTAssertNil(session.translatedText)
+        await controller.selectSubtitleTrack(japanese.id)
+        try await waitFor { session.translationRequest?.text == "日本語の字幕" }
+        XCTAssertEqual(session.translationRequest?.pair.source, .japanese)
+        session.finish(original, result: "过期")
+        XCTAssertNil(session.translatedText)
+        for request in requests {
+            XCTAssertEqual(request.text, request.pair.source == .japanese ? "日本語の字幕" : "Embedded caption")
+        }
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertEqual(engine.snapshot.seconds, 3, accuracy: 0.15)
+        await controller.stop()
+    }
+
+    func testPausedSubtitleGapAndIdenticalTextOnDifferentTracks() async throws {
+        _ = NSApplication.shared
+        guard LocalPlaybackEngine.isAvailable, #available(macOS 15, *) else { return }
+        let (controller, engine) = try await pausedCaptionPlayer(at: 6)
+        defer { engine.shutdown() }
+        let session = controller.aiSubtitles
+        let english = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.language == "eng" })
+        let japanese = try XCTUnwrap(engine.snapshot.subtitleTracks.first { $0.language == "jpn" })
+        var enabled = session.selection
+        enabled.translate = true
+        controller.configureAISubtitles(enabled)
+        try await waitFor { session.translationRequest?.pair.source == .english }
+        let first = try XCTUnwrap(session.translationRequest)
+        session.finish(first, result: "上一句")
+        var gapRequests = [SubtitleTranslationRequest]()
+        let observation = session.$translationRequest.sink { if let request = $0 { gapRequests.append(request) } }
+        await controller.selectSubtitleTrack(japanese.id)
+        XCTAssertEqual(engine.snapshot.selectedSubtitleTrackID, japanese.id)
+        // Wait for a confirmed blank cue, not a pending read (nil).
+        try await waitFor { engine.snapshot.subtitleText == "" }
+        observation.cancel()
+        XCTAssertTrue(gapRequests.isEmpty)
+        XCTAssertNil(session.translatedText)
+        await controller.seek(to: 9)
+        try await waitFor { session.translationRequest?.pair.source == .japanese }
+        let shared = try XCTUnwrap(session.translationRequest)
+        XCTAssertEqual(shared.text, "Embedded caption")
+        for track in [english, japanese, english] {
+            let previous = session.translationRequest?.id
+            await controller.selectSubtitleTrack(track.id)
+            let source: CaptionLanguage = track.id == english.id ? .english : .japanese
+            try await waitFor { session.translationRequest?.pair.source == source }
+            XCTAssertEqual(session.translationRequest?.text, shared.text)
+            XCTAssertNotEqual(session.translationRequest?.id, previous)
+        }
+        session.finish(shared, result: "过期")
+        XCTAssertNil(session.translatedText)
+        XCTAssertTrue(engine.snapshot.paused)
+        await controller.stop()
     }
 
     func testApplicationDefaultsFieldOverridesResetAndSessionSnapshot() async throws {
@@ -498,8 +591,22 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=navy:size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000", "-i", sub.path, "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s", "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-c:s", "copy", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fra", movie.path]
         if languageTracks {
+            let japanese = directory.appendingPathComponent("japanese.srt")
+            let cues = """
+            1
+            00:00:00,000 --> 00:00:05,000
+            日本語の字幕
+
+            2
+            00:00:08,000 --> 00:00:12,000
+            Embedded caption
+
+            """
+            try Data(cues.utf8).write(to: japanese)
+            let firstMap = try XCTUnwrap(process.arguments?.firstIndex(of: "-map"))
+            process.arguments!.insert(contentsOf: ["-i", japanese.path], at: firstMap)
             process.arguments!.removeLast()
-            process.arguments! += ["-map", "3:s", "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=jpn", movie.path]
+            process.arguments! += ["-map", "4:s", "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=jpn", movie.path]
         }
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         let done = DispatchSemaphore(value: 0); process.terminationHandler = { _ in done.signal() }

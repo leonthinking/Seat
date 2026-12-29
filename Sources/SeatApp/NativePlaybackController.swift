@@ -606,7 +606,6 @@ final class NativePlaybackController: ObservableObject {
             if capability == .localDecoder {
                 let engine = try LocalPlaybackEngine()
                 localEngine = engine
-                engine.onChange = { [weak self] in self?.sample() }
                 try await engine.load(url: streamURL, startSeconds: Double(negotiated.resumeTicks) / 10_000_000,
                                       estimatedBitrate: item.initialPlaybackBitrate(for: negotiated.mediaSourceID),
                                       inputByteCount: playbackRelay?.inputByteCount)
@@ -626,9 +625,7 @@ final class NativePlaybackController: ObservableObject {
                 preparing = false
                 pictureInPicture?.attachContinuation(engine: engine)
                 resolveOpeningAspectIfReady()
-                localTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                    Task { @MainActor in self?.sample() }
-                }
+                startLocalPlaybackUpdates()
                 resumeAutomatically()
                 return
             }
@@ -687,6 +684,17 @@ final class NativePlaybackController: ObservableObject {
             else if let error = error as? LocalPlaybackError { errorMessage = error.localizedDescription }
             if pictureInPicture?.waitingForEpisode == true { pictureInPicture?.finishContinuation() }
             await stop()
+        }
+    }
+
+    func startLocalPlaybackUpdates() {
+        guard let engine = localEngine, !stopped else { return }
+        // The decoder can deliver new subtitle text even while the clock is paused.
+        engine.onChange = { [weak self] in self?.sample() }
+        localTimer?.invalidate()
+        localTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            Task { @MainActor in self.sample() }
         }
     }
 
