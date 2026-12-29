@@ -25,6 +25,16 @@ private final class TestAudioRenderer: @unchecked Sendable {
     deinit { if let token { NotificationCenter.default.removeObserver(token) } }
 }
 
+// Exercise the same AppKit notification without sleeping or locking the Mac.
+private final class PlaybackVisibilityWindow: NSWindow {
+    var showsVideo = false {
+        didSet {
+            NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: self)
+        }
+    }
+    override var occlusionState: NSWindow.OcclusionState { showsVideo ? [.visible] : [] }
+}
+
 @MainActor
 final class PlaybackRateTests: XCTestCase {
     private func outputFixture() throws -> URL {
@@ -53,6 +63,146 @@ final class PlaybackRateTests: XCTestCase {
         }
         XCTAssertFalse(engine.snapshot.paused || engine.snapshot.buffering || engine.snapshot.seeking)
         XCTAssertEqual(engine.snapshot.audioOutput, "avfoundation")
+    }
+
+    // Keep the main thread occupied past libmpv's presentation deadline.
+    // Count completed renders before yielding back to the event loop, so a
+    // burst of late updates can never make this assertion pass.
+    private func checkRenderingWhileBusy(_ engine: LocalPlaybackEngine,
+                                          file: StaticString = #filePath, line: UInt = #line) {
+        let first = engine.renderedFrameCount
+        Thread.sleep(forTimeInterval: 0.34)
+        let delivered = engine.renderedFrameCount - first
+        print("Rendered \(delivered) frames while the main thread was occupied at line \(line)")
+        XCTAssertGreaterThanOrEqual(delivered, 15,
+                                    "Video delivery waited for the UI thread", file: file, line: line)
+    }
+
+    func testVideoKeepsRenderingWhileMainThreadIsBusyWithAndWithoutWindow() async throws {
+        let movie = try outputFixture()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: movie, startSeconds: 1)
+        engine.play()
+        try await waitForLiveOutput(engine)
+        checkRenderingWhileBusy(engine)
+
+        let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 320, height: 180),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = engine.videoView
+        window.orderFrontRegardless()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertIdentical(engine.videoView.window, window)
+        checkRenderingWhileBusy(engine)
+        window.setContentSize(NSSize(width: 480, height: 270))
+        try await Task.sleep(for: .milliseconds(250))
+        checkRenderingWhileBusy(engine)
+        window.contentView = nil
+        try await Task.sleep(for: .milliseconds(250))
+        checkRenderingWhileBusy(engine)
+        XCTAssertNil(engine.snapshot.failure)
+        XCTAssertFalse(engine.snapshot.buffering || engine.snapshot.seeking)
+    }
+
+    func testOcclusionKeepsRenderingOffscreenAndRestoresThePausedWindow() async throws {
+        let movie = try outputFixture()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        let view = try XCTUnwrap(engine.videoView as? NSOpenGLView)
+        let window = PlaybackVisibilityWindow(contentRect: NSRect(x: 40, y: 40, width: 320, height: 180),
+                                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = view
+        window.orderFrontRegardless()
+        XCTAssertEqual(engine.completedWindowSwaps, 0)
+        window.showsVideo = true
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: movie, startSeconds: 1)
+        engine.play()
+        try await waitForLiveOutput(engine)
+        XCTAssertGreaterThan(engine.completedWindowSwaps, 0)
+        window.showsVideo = false
+        let hidden = engine.completedWindowSwaps
+        window.setContentSize(NSSize(width: 480, height: 270))
+        view.reshape()
+        checkRenderingWhileBusy(engine)
+        XCTAssertEqual(engine.completedWindowSwaps, hidden, "Resizing a covered window must not resume swaps")
+        engine.pause()
+        try await engine.seek(to: 9)
+        let paused = try engine.captureFrameEvidence()
+        XCTAssertGreaterThan(paused.nonBlackPixelCount, 1000)
+        XCTAssertEqual(engine.completedWindowSwaps, hidden)
+        window.showsVideo = true
+        let deadline = ContinuousClock.now + .seconds(1)
+        while engine.completedWindowSwaps == hidden, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(engine.completedWindowSwaps, hidden, "A paused decoder may never send a new frame")
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, paused.sampleSHA256)
+        window.contentView = nil
+        let detached = engine.completedWindowSwaps
+        window.showsVideo = false
+        window.showsVideo = true
+        engine.play()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(engine.completedWindowSwaps, detached)
+    }
+
+    func testFrameDeliverySurvivesCapturePictureInPictureExitAndCloseWithPendingWork() async throws {
+        let movie = try outputFixture()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: movie, startSeconds: 1)
+        engine.play()
+        try await waitForLiveOutput(engine)
+        let before = try engine.captureFrameEvidence()
+        for _ in 0..<6 {
+            let image = try engine.captureFrameImage()
+            XCTAssertEqual(image.width, 160)
+            XCTAssertEqual(image.height, 90)
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let after = try engine.captureFrameEvidence()
+        XCTAssertGreaterThan(after.nonBlackPixelCount, 1000)
+        XCTAssertNotEqual(before.sampleSHA256, after.sampleSHA256)
+
+        // AVKit can stop before accepting a pending frame. An unattached
+        // view has no draw(_:) to restart the normal renderer on PiP exit.
+        var requested = 0
+        engine.onPictureInPictureFrame = { requested += 1 }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while requested == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertGreaterThan(requested, 0)
+        engine.onPictureInPictureFrame = nil
+        checkRenderingWhileBusy(engine)
+        engine.pause()
+        try await engine.seek(to: 9)
+        XCTAssertTrue(engine.snapshot.paused)
+        let paused = try engine.captureFrameEvidence()
+        XCTAssertGreaterThan(paused.nonBlackPixelCount, 1000)
+        try await Task.sleep(for: .milliseconds(120))
+        let still = engine.renderedFrameCount
+        XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, paused.sampleSHA256)
+        XCTAssertEqual(engine.renderedFrameCount, still, "A screenshot is not a new video frame")
+
+        engine.play()
+        try await Task.sleep(for: .milliseconds(250))
+        var lateChanges = 0
+        engine.onChange = { lateChanges += 1 }
+        checkRenderingWhileBusy(engine)
+        engine.shutdown()
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(lateChanges, 0)
+        XCTAssertEqual(engine.renderedFrameCount, 0)
+        XCTAssertThrowsError(try engine.captureFrameImage())
     }
 
     func testUnavailableAudioClockIsNotReportedAsPlaybackAtZero() async throws {

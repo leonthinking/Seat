@@ -18,11 +18,12 @@ extern int mpv_stream_cb_add_ro(mpv_handle *, const char *, void *,
                                 int (*)(void *, char *, mpv_stream_cb_info *));
 #endif
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 int seat_mpv_available(void) { return 1; }
 typedef struct { const char *name; mpv_format format; int valid; double number; int flag; char *string; } cached_property;
-#define PROPERTY_COUNT 27
+#define PROPERTY_COUNT 28
 #define AUDIO_LEVEL_REPLY UINT64_MAX
 #define CACHE_LIMIT_REPLY (UINT64_MAX - 1)
 #define STATISTICS_REPLY 1003
@@ -45,7 +46,7 @@ struct seat_mpv {
     mpv_render_context *render;
     void *render_callback_context;
     seat_mpv_callback release_render_callback;
-    uint64_t rendered_frames;
+    _Atomic uint64_t rendered_frames;
     int frame_pending;
     uint64_t command_sequence, stop_command;
     int audio_pts_pending, renderer_mute_read_pending;
@@ -66,6 +67,7 @@ static cached_property *find_property(seat_mpv *e, const char *name) {
 seat_mpv *seat_mpv_create(int *error) {
     seat_mpv *e = calloc(1, sizeof(*e));
     if (!e) { *error = MPV_ERROR_NOMEM; return NULL; }
+    atomic_init(&e->rendered_frames, 0);
     e->handle = mpv_create();
     if (!e->handle) { free(e); *error = MPV_ERROR_NOMEM; return NULL; }
     e->level.applied_gain = 100;
@@ -75,9 +77,9 @@ int seat_mpv_initialize(seat_mpv *e) {
     int result=mpv_initialize(e->handle);
     if(result<0) return result;
     const char *names[PROPERTY_COUNT]={"time-pos","duration","pause","paused-for-cache","seeking","eof-reached","video-params/w","video-params/h","video-format","audio-codec-name","hwdec-current","audio-out-params/samplerate","audio-out-params/channel-count","audio-pts","volume","idle-active","current-ao","aid","sid","sub-text","speed","audio-pitch-correction","ao-mute",
-                                      "video-out-params/aspect","video-out-params/rotate","seekable","partially-seekable"};
+                                      "video-out-params/aspect","video-out-params/rotate","seekable","partially-seekable","video-dec-params/hw-pixelformat"};
     mpv_format formats[PROPERTY_COUNT]={MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_STRING,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,
-                                        MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG};
+                                        MPV_FORMAT_DOUBLE,MPV_FORMAT_DOUBLE,MPV_FORMAT_FLAG,MPV_FORMAT_FLAG,MPV_FORMAT_STRING};
     for(int i=0;i<PROPERTY_COUNT;i++) {
         e->properties[i].name=names[i]; e->properties[i].format=formats[i];
         result=mpv_observe_property(e->handle,(uint64_t)i+1,names[i],formats[i]);
@@ -448,7 +450,10 @@ void seat_mpv_render_set_callback(seat_mpv *e, seat_mpv_callback callback, void 
     e->release_render_callback=release_context;
     mpv_render_context_set_update_callback(e->render,callback,context);
 }
-uint64_t seat_mpv_rendered_frame_count(seat_mpv *e) { return e->rendered_frames; }
+// Read from the UI without waiting for the render thread or a display swap.
+uint64_t seat_mpv_rendered_frame_count(seat_mpv *e) {
+    return atomic_load_explicit(&e->rendered_frames, memory_order_relaxed);
+}
 int seat_mpv_render_update(seat_mpv *e) {
     if(e->render && (mpv_render_context_update(e->render)&MPV_RENDER_UPDATE_FRAME)) e->frame_pending=1;
     return e->frame_pending;
@@ -459,7 +464,10 @@ int seat_mpv_render(seat_mpv *e, int fbo, int width, int height, int flip) {
     int block=0;
     mpv_render_param args[]={{MPV_RENDER_PARAM_OPENGL_FBO,&target},{MPV_RENDER_PARAM_FLIP_Y,&flip},{MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,&block},{MPV_RENDER_PARAM_INVALID,NULL}};
     int result=mpv_render_context_render(e->render,args);
-    if(result>=0 && e->frame_pending) { e->rendered_frames++; e->frame_pending=0; }
+    if(result>=0 && e->frame_pending) {
+        atomic_fetch_add_explicit(&e->rendered_frames, 1, memory_order_relaxed);
+        e->frame_pending=0;
+    }
     return result;
 }
 void seat_mpv_render_destroy(seat_mpv *e) {

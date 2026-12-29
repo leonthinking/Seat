@@ -105,50 +105,28 @@ public enum LocalPlaybackError: Error, LocalizedError, Equatable {
     }
 }
 
-// mpv invokes render notifications on internal threads. The callback only
-// coalesces an asynchronous main-queue delivery: it never renders, calls mpv,
-// or synchronously waits for the main actor.
-private final class RenderNotification: @unchecked Sendable {
-    private let lock = NSLock()
-    private var active = true
-    private var queued = false
-    private let deliver: @MainActor () -> Void
-    init(deliver: @escaping @MainActor () -> Void) { self.deliver = deliver }
-    func signal() {
-        lock.lock()
-        guard active, !queued else { lock.unlock(); return }
-        queued = true
-        lock.unlock()
-        DispatchQueue.main.async { [weak self] in self?.dispatch() }
-    }
-    @MainActor private func dispatch() {
-        lock.lock()
-        queued = false
-        let shouldDeliver = active
-        lock.unlock()
-        if shouldDeliver { deliver() }
-    }
-    func cancel() { lock.lock(); active = false; lock.unlock() }
-}
-
 // Owns the C objects independently of the engine/view so teardown always releases the
 // renderer with its GL context current, before mpv itself is terminated.
 private final class MPVResources {
     var handle: OpaquePointer?
-    var renderNotification: RenderNotification?
+    var renderer: PlaybackRenderer?
     var subtitleDirectory: URL?
     let context: NSOpenGLContext
     init(handle: OpaquePointer, context: NSOpenGLContext) { self.handle = handle; self.context = context }
     func close() {
         guard let handle else { return }
-        renderNotification?.cancel()
+        renderer?.cancel()
+        renderer = nil
+        let gl = context.cglContextObj
+        if let gl { CGLLockContext(gl) }
         context.makeCurrentContext()
         seat_mpv_render_destroy(handle)
+        NSOpenGLContext.clearCurrentContext()
+        if let gl { CGLUnlockContext(gl) }
         seat_mpv_destroy(handle)
         self.handle = nil
         if let subtitleDirectory { try? FileManager.default.removeItem(at: subtitleDirectory) }
         subtitleDirectory = nil
-        NSOpenGLContext.clearCurrentContext()
     }
     deinit { close() }
 }
@@ -161,7 +139,10 @@ public final class LocalPlaybackEngine {
     /// While AVKit owns presentation, deliver the same decoder's frame events
     /// even when AppKit stops drawing an occluded or minimized video surface.
     public var onPictureInPictureFrame: (() -> Void)? {
-        didSet { if onPictureInPictureFrame == nil { surface.needsDisplay = true } }
+        didSet {
+            resources.renderer?.setPictureInPicture(onPictureInPictureFrame != nil)
+            if onPictureInPictureFrame == nil { surface.needsDisplay = true }
+        }
     }
     public var videoView: NSView { surface }
     /// Successful renders after an mpv FRAME notification. Explicit screenshots
@@ -170,6 +151,7 @@ public final class LocalPlaybackEngine {
         resources.handle.map { seat_mpv_rendered_frame_count($0) } ?? 0
     }
     // Internal observability for lifecycle regression tests; never waits on mpv.
+    var completedWindowSwaps: UInt64 { resources.renderer?.completedWindowSwaps ?? 0 }
     var pendingTrackCommandCount: Int {
         resources.handle.map { Int(seat_mpv_pending_track_commands($0)) } ?? 0
     }
@@ -192,6 +174,7 @@ public final class LocalPlaybackEngine {
     private var subtitleBottomInset = 0.0
     private var appliedSubtitlePosition: Double? = MediaAdjustment.subtitlePosition.initial
     private var pendingSubtitlePosition: (command: UInt64, position: Double)?
+    private var appliedMirrorFilter: String? = ""
     private var playbackRateOperationInProgress = false
     private var rateClockReset: UInt64?
     private let audioRestarts = AudioOutputRestarts()
@@ -213,7 +196,8 @@ public final class LocalPlaybackEngine {
         var error: Int32 = 0
         guard let handle = seat_mpv_create(&error) else { throw LocalPlaybackError.unavailable }
         let attributes: [NSOpenGLPixelFormatAttribute] = [UInt32(NSOpenGLPFAOpenGLProfile), UInt32(NSOpenGLProfileVersion3_2Core), UInt32(NSOpenGLPFADoubleBuffer), UInt32(NSOpenGLPFAAccelerated), UInt32(NSOpenGLPFAColorSize), 24, UInt32(NSOpenGLPFAAlphaSize), 8, 0]
-        guard let format = NSOpenGLPixelFormat(attributes: attributes), let context = NSOpenGLContext(format: format, share: nil) else {
+        guard let format = NSOpenGLPixelFormat(attributes: attributes), let context = NSOpenGLContext(format: format, share: nil),
+              let cgl = context.cglContextObj else {
             seat_mpv_destroy(handle); throw LocalPlaybackError.unavailable
         }
         resources = MPVResources(handle: handle, context: context)
@@ -228,7 +212,9 @@ public final class LocalPlaybackEngine {
             ("access-references", "no"), ("load-unsafe-playlists", "no"),
             ("terminal", "no"), ("msg-level", "all=no"), ("input-default-bindings", "no"),
             ("input-vo-keyboard", "no"), ("osc", "no"), ("osd-level", "0"),
-            ("vo", "libmpv"), ("hwdec", "videotoolbox-copy"), ("hwdec-software-fallback", "yes"),
+            // Prefer importing the decoder's IOSurface. Retain the copy path
+            // for systems where renderer interop cannot be initialized.
+            ("vo", "libmpv"), ("hwdec", "videotoolbox,videotoolbox-copy"), ("hwdec-software-fallback", "yes"),
             // The release SDK otherwise opens CoreAudio first and can stall the
             // video clock at startup. Keep it available for devices where the
             // AVFoundation renderer cannot initialize.
@@ -247,15 +233,10 @@ public final class LocalPlaybackEngine {
         context.makeCurrentContext()
         guard seat_mpv_render_create(handle) >= 0 else { resources.close(); throw LocalPlaybackError.unavailable }
         NSOpenGLContext.clearCurrentContext()
-        let notification = RenderNotification { [weak self] in self?.renderUpdate() }
-        resources.renderNotification = notification
-        seat_mpv_render_set_callback(handle, { context in
-            guard let context else { return }
-            Unmanaged<RenderNotification>.fromOpaque(context).takeUnretainedValue().signal()
-        }, Unmanaged.passRetained(notification).toOpaque(), { context in
-            guard let context else { return }
-            Unmanaged<RenderNotification>.fromOpaque(context).release()
-        })
+        resources.renderer = PlaybackRenderer(handle: handle, context: cgl) { [weak self] picture in
+            self?.tick()
+            if picture { self?.onPictureInPictureFrame?() }
+        }
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
         pressureSource = source
         source.setEventHandler { [weak self] in
@@ -397,6 +378,20 @@ public final class LocalPlaybackEngine {
         try await wait(operation: operation) { self.snapshot.loaded }
         try await seek(to: startSeconds)
         try ensureCurrent(operation)
+        // mpv retains vf when replacing a file. Rebuild a retained mirror
+        // only if the new decoder requires a different input format, or a
+        // replacement interrupted the previous filter acknowledgement.
+        if appliedMirrorFilter != "" {
+            let (_, filter) = try adjustmentOption(.mirror, value: adjustments[.mirror] ?? 0)
+            if filter != appliedMirrorFilter {
+                appliedMirrorFilter = nil
+                let command = seat_mpv_track_command(handle, "set", "vf", filter, nil)
+                try await wait(operation: operation) { try self.trackCommandCompleted(command) }
+                appliedMirrorFilter = filter
+                try await seek(to: startSeconds)
+                try ensureCurrent(operation)
+            }
+        }
         pause()
         snapshot.seeking = false
         onChange?()
@@ -648,11 +643,26 @@ public final class LocalPlaybackEngine {
         updateSubtitlePosition()
     }
 
+    // hflip/vflip operate on CPU pixels. Ask mpv for the underlying layout
+    // only while mirroring, preserving Main 10 and avoiding a decoder restart.
+    private func adjustmentOption(_ setting: MediaAdjustment, value: Double) throws -> (String, String) {
+        let (property, argument) = try setting.option(value, previous: adjustments)
+        guard setting == .mirror, !argument.isEmpty, let format = string("video-dec-params/hw-pixelformat") else {
+            return (property, argument)
+        }
+        switch format {
+        case "nv12", "p010", "p210", "p410", "uyvy422", "bgra":
+            return (property, "format=fmt=\(format),\(argument)")
+        default:
+            return (property, argument)
+        }
+    }
+
     public func adjust(_ setting: MediaAdjustment, to value: Double) async throws {
         try Task.checkCancellation()
         guard let handle = resources.handle, snapshot.loaded else { throw LocalPlaybackError.noVideoFrame }
         guard canChangeTracks else { throw LocalPlaybackError.trackOperationInProgress }
-        let (property, argument) = try setting.option(value, previous: adjustments)
+        let (property, argument) = try adjustmentOption(setting, value: value)
         if setting == .secondarySubtitle, value != 0,
            !snapshot.subtitleTracks.contains(where: { $0.id == Int(value) && $0.id != snapshot.selectedSubtitleTrackID }) {
             throw LocalPlaybackError.invalidTrack
@@ -667,11 +677,13 @@ public final class LocalPlaybackEngine {
         // If media replacement interrupts this write, restore the last accepted
         // preference on the new file even when the old reply was discarded.
         if position != nil { appliedSubtitlePosition = nil }
+        if setting == .mirror { appliedMirrorFilter = nil }
         let command = seat_mpv_track_command(handle, "set", property, position.map { String($0) } ?? argument, nil)
         // Finish tracking an already submitted engine command even if the panel closes.
         let acknowledgement = Task { @MainActor in
             try await self.wait(operation: operation) { try self.trackCommandCompleted(command) }
             if let position { self.appliedSubtitlePosition = position }
+            if setting == .mirror { self.appliedMirrorFilter = argument }
             self.adjustments[setting] = value
             self.onChange?()
         }
@@ -938,6 +950,10 @@ public final class LocalPlaybackEngine {
         let width = size?.width ?? max(1, Int((Double(snapshot.videoWidth) * scale).rounded()))
         let height = size?.height ?? max(1, Int((Double(snapshot.videoHeight) * scale).rounded()))
         let context = resources.context
+        guard let cgl = context.cglContextObj, CGLLockContext(cgl) == kCGLNoError else {
+            throw LocalPlaybackError.noVideoFrame
+        }
+        defer { CGLUnlockContext(cgl) }
         context.makeCurrentContext()
         defer { NSOpenGLContext.clearCurrentContext() }
         var framebuffer: GLuint = 0, texture: GLuint = 0
@@ -1094,36 +1110,48 @@ public final class LocalPlaybackEngine {
         updateSubtitlePosition()
         if old != snapshot { onChange?() }
     }
-
-    private func renderUpdate() {
-        // Metadata/events may arrive together with the first frame. Refresh the
-        // cached snapshot before sizing an offscreen target, without core waits.
-        tick()
-        guard let handle = resources.handle else { return }
-        resources.context.makeCurrentContext()
-        let hasFrame = seat_mpv_render_update(handle) != 0
-        NSOpenGLContext.clearCurrentContext()
-        guard hasFrame else { return }
-        if let onPictureInPictureFrame { onPictureInPictureFrame() }
-        else if surface.window == nil, snapshot.videoWidth > 0 { _ = try? captureFrameEvidence() }
-        else { surface.needsDisplay = true }
-    }
 }
 
 private final class MPVVideoView: NSOpenGLView {
     fileprivate var resources: MPVResources?
+    private var visibilityObserver: NSObjectProtocol?
     override var isOpaque: Bool { true }
-    override func draw(_ dirtyRect: NSRect) {
-        guard let resources, let handle = resources.handle else { return }
-        resources.context.makeCurrentContext()
-        let size = convertToBacking(bounds).size
-        _ = seat_mpv_render(handle, 0, Int32(max(1, size.width)), Int32(max(1, size.height)), 1)
-        resources.context.flushBuffer()
-        NSOpenGLContext.clearCurrentContext()
+
+    // Swapping an invisible surface can block during display power changes.
+    // Keep consuming real frames offscreen and repaint on reveal, even paused.
+    private func updateTarget() {
+        let visible = window?.occlusionState.contains(.visible) == true
+        resources?.renderer?.setDrawable(visible ? convertToBacking(bounds).size : nil)
+        if visible { needsDisplay = true }
     }
-    override func reshape() { super.reshape(); needsDisplay = true }
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        needsDisplay = true
+
+    override func draw(_ dirtyRect: NSRect) { resources?.renderer?.redraw() }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let visibilityObserver {
+            NotificationCenter.default.removeObserver(visibilityObserver)
+            self.visibilityObserver = nil
+        }
+        resources?.renderer?.setDrawable(nil)
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window {
+            visibilityObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateTarget() }
+            }
+        }
+        updateTarget()
+    }
+
+    override func reshape() { super.reshape(); updateTarget() }
+    override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); updateTarget() }
+
+    deinit {
+        if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver) }
     }
 }
