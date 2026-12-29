@@ -57,36 +57,31 @@
 
 ## 下载与安装
 
-**新版需要 Apple Silicon 和 macOS 14 或更高版本。** 从 SeatSix 升级请先按 ⌘Q 退出旧版。发行说明会列出签名状态，使用 **ad-hoc 签名、未经 Apple 公证** 的版本请先按下方说明校验。
+**仅支持 Apple Silicon Mac，需运行 macOS 14 或更高版本。**
 
-1. 从[最新发行版](https://github.com/leonthinking/Seat/releases/latest)下载 `Seat-版本-arm64.dmg` 和对应的 `.dmg.sha256`。
-2. 校验后打开 DMG，将 Seat 拖入「应用程序」，推出磁盘映像，再从「应用程序」打开。
-3. 选择服务器类型，登录并勾选片库。通过局域网连接时，请允许 macOS 的本地网络访问请求。
+1. 从[最新发行版](https://github.com/leonthinking/Seat/releases/latest)下载 `Seat-版本-arm64.dmg`。
+2. 打开 DMG，将 Seat 拖入「应用程序」。推出磁盘映像，再从「应用程序」打开 Seat。
+3. 选择服务器，登录并勾选片库。通过局域网连接时，如有提示，请允许 Seat 访问本地网络。
 
 <details>
-<summary><strong>文件校验与首次打开</strong></summary>
+<summary><strong>首次打开时，macOS 提示无法验证开发者？</strong></summary>
 
-把同一发行版的 DMG 和校验文件放进一个空文件夹。在该文件夹打开终端，执行以下命令，确认结果为 `OK`。校验失败请停止安装并重新下载。
+使用 ad-hoc 签名、未经 Apple 公证的版本可能触发此提示。签名状态见[发行说明](https://github.com/leonthinking/Seat/releases/latest)。
+
+请先确认安装包来自 Seat 的 GitHub 发行页，并按下方说明校验文件。确认来源可信且校验通过后，可在「系统设置 → 隐私与安全性」中对 Seat 选择「仍要打开」。[查看 Apple 的说明](https://support.apple.com/zh-cn/102445)
+
+</details>
+
+<details>
+<summary><strong>如何校验下载的安装包？</strong></summary>
+
+从同一发行版下载配套的 `.dmg.sha256` 文件，和 DMG 一起放入一个空文件夹。在该文件夹中打开终端，运行以下命令。
 
 ```sh
 shasum -a 256 -c Seat*.dmg.sha256
 ```
 
-若 macOS 提示无法验证开发者，请先核对下载来源和校验结果。确认信任该版本后，可在「系统设置 → 隐私与安全性」中对 Seat 选择「仍要打开」。[Apple 的应用打开说明](https://support.apple.com/zh-cn/102445)
-
-</details>
-
-<details>
-<summary><strong>从 SeatSix 升级</strong></summary>
-
-只关闭窗口会让 SeatSix 留在后台。请按 ⌘Q 完全退出，再安装并打开 Seat。两版共用数据，请勿同时运行。核对服务器连接、登录状态、播放设置和观看进度后，只将旧的 `SeatSix.app` 移到废纸篓，请勿用清理工具删除关联数据。
-
-</details>
-
-<details>
-<summary><strong>Intel Mac 历史版本</strong></summary>
-
-[v0.1.2](https://github.com/leonthinking/Seat/releases/tag/v0.1.2) 是最后提供 Universal 安装包的版本，支持 Intel 和 Apple Silicon。早期安装包以 `-universal.dmg` 结尾，v0.1.0 使用原名 SeatSix。旧版功能以对应发行说明为准。
+结果应显示 `OK`。若校验失败，请勿打开安装包，重新下载这两个文件后再试。
 
 </details>
 

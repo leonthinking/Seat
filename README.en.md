@@ -56,36 +56,31 @@ Transcoding requires server support and account permission. Progress sync, favor
 
 ## Download and install
 
-**Current releases require Apple silicon and macOS 14 or later.** Upgrading from SeatSix? Quit it with ⌘Q first. Check the signing status in the release notes. For **ad-hoc signed builds without Apple notarization**, verify the download before opening it.
+**Seat requires a Mac with Apple silicon running macOS 14 or later.**
 
-1. Get `Seat-<version>-arm64.dmg` and its `.dmg.sha256` file from the [latest release](https://github.com/leonthinking/Seat/releases/latest).
-2. After verification, open the DMG, drag Seat to Applications, eject the disk image and launch Seat from Applications.
-3. Choose your server, sign in and select your libraries. Allow local network access if macOS asks when connecting over your LAN.
+1. Download `Seat-<version>-arm64.dmg` from the [latest release](https://github.com/leonthinking/Seat/releases/latest).
+2. Open the DMG and drag Seat into Applications. Eject the disk image, then open Seat from Applications.
+3. Choose your server, sign in and select your libraries. When connecting over your local network, allow Seat access if macOS asks.
 
 <details>
-<summary><strong>Verify the download and open Seat for the first time</strong></summary>
+<summary><strong>What if macOS can’t verify the developer?</strong></summary>
 
-Put the DMG and checksum file from the same release in an empty folder. Open Terminal in that folder and run the command below. Look for `OK`. If verification fails, stop and download both files again.
+You may see this warning if the build is ad-hoc signed and hasn’t been notarized by Apple. Check the [release notes](https://github.com/leonthinking/Seat/releases/latest) for the signing status.
+
+Confirm that you downloaded the installer from Seat’s GitHub releases and verify it using the steps below. If you trust the source and the checksum matches, choose Open Anyway for Seat in System Settings → Privacy & Security. [Read Apple’s guide](https://support.apple.com/en-us/102445)
+
+</details>
+
+<details>
+<summary><strong>How do I verify the installer?</strong></summary>
+
+Download the matching `.dmg.sha256` file from the same release as the DMG. Put both files in an empty folder. Open Terminal in that folder and run the following command.
 
 ```sh
 shasum -a 256 -c Seat*.dmg.sha256
 ```
 
-If macOS cannot verify the developer, check the source and checksum first. If you trust this build, go to System Settings → Privacy & Security and choose Open Anyway for Seat. [Apple’s guide to opening apps](https://support.apple.com/en-us/102445)
-
-</details>
-
-<details>
-<summary><strong>Upgrading from SeatSix</strong></summary>
-
-Closing the window leaves SeatSix running. Quit with ⌘Q before installing and opening Seat. The apps share data, so never run them together. Check your connections, sign-in status, playback settings and progress. Then move only `SeatSix.app` to the Trash. Avoid cleanup tools that remove shared data.
-
-</details>
-
-<details>
-<summary><strong>Older releases for Intel Macs</strong></summary>
-
-[v0.1.2](https://github.com/leonthinking/Seat/releases/tag/v0.1.2) is the last Universal release for Intel and Apple silicon Macs. Look for the `-universal.dmg` suffix. Version 0.1.0 used the name SeatSix. See each release’s notes for available features.
+Look for `OK`. If verification fails, don’t open the installer. Download both files again and retry.
 
 </details>
 
