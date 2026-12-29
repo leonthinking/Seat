@@ -33,9 +33,37 @@ class PublicReleaseTests(unittest.TestCase):
 
     def test_version_and_upgrade_guidance_are_current(self):
         subprocess.run([sys.executable, ROOT / "scripts/sync-version.py", "--check"], check=True)
-        readme = (ROOT / "README.md").read_text()
-        for required in ("⌘Q", "SeatSix.app", "共用数据", "https://seat-mac.vercel.app/"):
-            self.assertIn(required, readme)
+        release_guide = (ROOT / "docs/releases.md").read_text()
+        for required in ("⌘Q", "从 SeatSix 升级", "移除旧应用副本"):
+            self.assertIn(required, release_guide)
+
+    def test_readmes_keep_first_launch_and_checksum_help_collapsed(self):
+        for file, heading, language, warning, verify in (
+            ("README.md", "下载与安装", "zh-cn", "无法验证开发者", "校验下载的安装包"),
+            ("README.en.md", "Download and install", "en-us", "verify the developer", "verify the installer"),
+        ):
+            with self.subTest(readme=file):
+                body = (ROOT / file).read_text()
+                self.assertNotRegex(body, r"(?i)SeatSix|\bIntel\b|-universal\.dmg|v0\.1\.2\b")
+                install = body.split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0]
+                panels = re.findall(r"<details>\s*<summary>(.*?)</summary>(.*?)</details>", install, re.S)
+                self.assertEqual(len(panels), 2)
+                (first_title, first), (check_title, check) = panels
+                self.assertIn(warning, first_title)
+                self.assertIn(verify, check_title)
+                for term in ("ad-hoc", "未经 Apple 公证" if language == "zh-cn" else "notarized by Apple",
+                             f"https://support.apple.com/{language}/102445"):
+                    self.assertIn(term, first)
+                for term in (".dmg.sha256", "shasum -a 256 -c Seat*.dmg.sha256", "`OK`",
+                             "请勿打开" if language == "zh-cn" else "don’t open"):
+                    self.assertIn(term, check)
+                visible = re.sub(r"<details>.*?</details>", "", install, flags=re.S)
+                self.assertNotRegex(visible, r"(?i)<details|公证|校验|签名|ad-hoc|notari|sha256|checksum|verif")
+                self.assertRegex(visible, r"Apple [Ss]ilicon")
+                self.assertIn("macOS 14", visible)
+                self.assertIn("https://github.com/leonthinking/Seat/releases/latest", visible)
+                self.assertIn("-arm64.dmg", visible)
+                self.assertEqual(re.findall(r"^(\d)\. ", visible, re.M), ["1", "2", "3"])
 
     def test_readmes_link_to_published_guides_screenshots_and_downloads(self):
         public = set((ROOT / "scripts/export-public-source.files").read_text().splitlines())
@@ -57,13 +85,10 @@ class PublicReleaseTests(unittest.TestCase):
                     if page == readme:
                         for required in [f"README{other}.md", *guides, "LICENSE",
                                          "https://github.com/leonthinking/Seat/releases/latest",
-                                         "https://github.com/leonthinking/Seat/releases/tag/v0.1.2"]:
+                                         "https://seat-mac.vercel.app/en/" if suffix else "https://seat-mac.vercel.app/"]:
                             self.assertIn(required, targets)
                         for shot in ("home", "detail", "player"):
                             self.assertIn(f"docs/screenshots/{shot}.jpg", targets)
-                        for required in ("⌘Q", "SeatSix.app", "Apple", "macOS 14", "ad-hoc",
-                                         "shasum -a 256 -c Seat*.dmg.sha256"):
-                            self.assertIn(required, body)
 
     def test_direct_play_and_transcoding_are_consistent_across_languages(self):
         for page in ("README.md", "README.en.md"):
