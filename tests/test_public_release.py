@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,44 @@ class PublicReleaseTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text()
         for required in ("⌘Q", "SeatSix.app", "共用数据", "https://seat-mac.vercel.app/"):
             self.assertIn(required, readme)
+
+    def test_readmes_link_to_published_guides_screenshots_and_downloads(self):
+        public = set((ROOT / "scripts/export-public-source.files").read_text().splitlines())
+        for suffix, other in (("", ".en"), (".en", "")):
+            readme = f"README{suffix}.md"
+            guides = [f"docs/{page}{suffix}.md" for page in ("media-servers", "playback")]
+            for page in [readme, *guides]:
+                with self.subTest(page=page):
+                    self.assertIn(page, public)
+                    body = (ROOT / page).read_text()
+                    links = re.findall(r'\]\(([^)]+)\)|(?:src|href)="([^"]+)"', body)
+                    targets = {md or html for md, html in links}
+                    for link in targets:
+                        if link.startswith(("https://", "#")):
+                            continue
+                        path = ((ROOT / page).parent / link.split("#")[0]).resolve()
+                        self.assertIn(path.relative_to(ROOT).as_posix(), public)
+                        self.assertTrue(path.is_file(), link)
+                    if page == readme:
+                        for required in [f"README{other}.md", *guides, "LICENSE",
+                                         "https://github.com/leonthinking/Seat/releases/latest",
+                                         "https://github.com/leonthinking/Seat/releases/tag/v0.1.2"]:
+                            self.assertIn(required, targets)
+                        for shot in ("home", "detail", "player"):
+                            self.assertIn(f"docs/screenshots/{shot}.jpg", targets)
+                        for required in ("⌘Q", "SeatSix.app", "Apple", "macOS 14", "ad-hoc",
+                                         "shasum -a 256 -c Seat*.dmg.sha256"):
+                            self.assertIn(required, body)
+
+    def test_direct_play_and_transcoding_are_consistent_across_languages(self):
+        for page in ("README.md", "README.en.md"):
+            with self.subTest(page=page):
+                rows = re.findall(r'^\| ([^|]+) \| (✓|—) \| (✓|—) \|$', (ROOT / page).read_text(), re.M)
+                self.assertEqual(len(rows), 7)
+                for server in ("Emby", "Jellyfin", "Plex", "飞牛私有云", "极空间影视", "绿联云", "KinoFlow"):
+                    expected = "✓" if server in ("Emby", "Jellyfin") else "—"
+                    self.assertEqual([(direct, transcode) for name, direct, transcode in rows if server in name],
+                                     [("✓", expected)], server)
 
     def setUp(self):
         self.env = {k: v for k, v in os.environ.items()

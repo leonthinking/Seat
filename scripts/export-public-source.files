@@ -3,6 +3,7 @@
 .gitignore
 LICENSE
 Package.swift
+README.en.md
 README.md
 Sources/CMPV/CMPV.c
 Sources/CMPV/SystemPlayer.c
@@ -135,8 +136,14 @@ Sources/SeatProbe/SubtitleSettingsProbe.swift
 Sources/SeatProbe/TrackProbe.swift
 Sources/SeatProbe/UserStateProbe.swift
 docs/decoder-sources.md
+docs/media-servers.en.md
 docs/media-servers.md
+docs/playback.en.md
+docs/playback.md
 docs/releases.md
+docs/screenshots/detail.jpg
+docs/screenshots/home.jpg
+docs/screenshots/player.jpg
 docs/third-party-media.md
 icon/Seat.png
 scripts/Info.plist
