@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://seat-mac.vercel.app/sitemap.xml

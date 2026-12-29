@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#100e0e">
+  <title>Seat · 适用于 NAS 和媒体服务器的原生 Mac 播放器</title>
+  <meta name="description" content="Seat 是一款免费开源的原生 macOS 播放器，支持 Emby、Jellyfin、Plex、飞牛私有云、极空间影视、绿联云和 KinoFlow。支持原画直放、画中画和本机 AI 字幕。">
+  <meta property="og:title" content="Seat · 适用于 NAS 和媒体服务器的原生 Mac 播放器">
+  <meta property="og:description" content="Seat 是一款免费开源的原生 macOS 播放器，支持 Emby、Jellyfin、Plex、飞牛私有云、极空间影视、绿联云和 KinoFlow。支持原画直放、画中画和本机 AI 字幕。">
+  <meta property="og:url" content="https://seat-mac.vercel.app/">
+  <meta property="og:image" content="https://seat-mac.vercel.app/assets/cinema.webp">
+  <meta property="og:image:alt" content="影院灯光下的一把深红色座椅。">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <link rel="canonical" href="https://seat-mac.vercel.app/">
+  <link rel="alternate" hreflang="zh-CN" href="https://seat-mac.vercel.app/">
+  <link rel="alternate" hreflang="en" href="https://seat-mac.vercel.app/en/">
+  <link rel="alternate" hreflang="x-default" href="https://seat-mac.vercel.app/">
+  <link rel="icon" href="/assets/mark.png?v=2f358c0ac633" type="image/png">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至主要内容</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="/" aria-label="Seat 首页"><img src="/assets/mark.png?v=2f358c0ac633" width="40" height="40" alt=""><span>Seat</span></a>
+      <nav class="main-nav" aria-label="主导航">
+        <a href="#servers">服务器</a>
+        <a href="#playback">播放演示</a>
+        <a href="#install">安装指南</a>
+        <a href="#faq">常见问题</a>
+        <a href="https://github.com/leonthinking/Seat">GitHub</a>
+      </nav>
+      <a class="dock" href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg" aria-label="下载 Mac 版" hidden><svg class="icon icon-download" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11m-4-4 4 4 4-4M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15"/></svg>下载</a>
+      <nav class="language-switch" aria-label="选择语言">
+        <a lang="zh-CN" hreflang="zh-CN" href="/" aria-current="page" aria-label="简体中文">中文</a>
+<a lang="en" hreflang="en" href="/en/" aria-label="English">EN</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" id="home" aria-labelledby="page-title">
+      <picture class="hero-media"><img src="/assets/cinema.webp" alt=""></picture>
+      <div class="wrap hero-layout">
+        <div class="hero-content">
+          <p class="eyebrow">免费开源 · 原生 macOS 播放器</p>
+          <h1 id="page-title">你的片库，<br><em>你的影院。</em></h1>
+          <p class="hero-lead">用 Mac 直放 Emby、Jellyfin、Plex 里的原片，NAS 无需转码。</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg"><svg class="icon icon-download" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11m-4-4 4 4 4-4M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15"/></svg>下载 Mac 版</a>
+            <a class="button button-secondary" href="#servers"><svg class="icon icon-server" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6.5 6.5h.1m-.1 11h.1"/></svg>支持的服务器</a>
+          </div>
+          <p class="compatibility"><a href="https://github.com/leonthinking/Seat/releases/tag/v0.1.4">v0.1.4</a> · macOS 14+ · Apple Silicon</p>
+        </div>
+        <figure class="gallery" aria-label="Seat 实机截图 · 演示片库">
+          <a class="screen" href="/assets/library.webp" aria-label="放大截图">
+            <img src="/assets/library.webp" width="1607" height="978" alt="Seat 首页的《午夜回声》雨夜海报，下方是继续观看列表" fetchpriority="high">
+            <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+          </a>
+          <figcaption>
+            <a class="screen-link" href="/assets/library.webp" data-width="1607" data-height="978" data-alt="Seat 首页的《午夜回声》雨夜海报，下方是继续观看列表" aria-current="true">片库首页</a>
+            <a class="screen-link" href="/assets/detail.webp" data-width="1607" data-height="978" data-alt="《蓝星彼岸》详情页已选中 1080p MKV 版本，可从上次的位置续播" aria-current="false">影片详情</a>
+            <a class="screen-link" href="/assets/series.webp" data-width="1300" data-height="870" data-alt="《林间来信》的分季列表与第 11 集续播入口" aria-current="false">剧集选集</a>
+            <a class="screen-link" href="/assets/desert.webp" data-width="2304" data-height="1296" data-alt="夕阳下的沙漠与拱门，底部是 Seat 播放进度条和控制栏" aria-current="false">播放界面</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section class="story" id="story" aria-label="从选片到开播">
+      <div class="wrap scenes"><div class="scene">
+          <div class="scene-copy" id="scene-series">
+            <p class="eyebrow">01 &nbsp; 剧集选集</p>
+            <h2>今晚，看点什么？</h2>
+            <p>打开「继续观看」，直接回到昨晚没看完的那一集。</p>
+          </div>
+          <a class="still" href="/assets/series.webp" data-label="剧集选集" aria-label="放大截图 · 剧集选集">
+            <span class="scene-frame"><img src="/assets/series.webp" width="1300" height="870" loading="lazy" decoding="async" alt="《林间来信》的分季列表与第 11 集续播入口"></span>
+          </a>
+        </div><div class="scene">
+          <div class="scene-copy" id="scene-detail">
+            <p class="eyebrow">02 &nbsp; 影片详情</p>
+            <h2>选好版本，接着上次看。</h2>
+            <p>对比清晰度、编码和文件大小。Seat 会记住每个版本的音轨和字幕。</p>
+          </div>
+          <a class="still" href="/assets/detail.webp" data-label="影片详情" aria-label="放大截图 · 影片详情">
+            <span class="scene-frame"><img src="/assets/detail.webp" width="1607" height="978" loading="lazy" decoding="async" alt="《蓝星彼岸》详情页已选中 1080p MKV 版本，可从上次的位置续播"></span>
+          </a>
+        </div><div class="scene">
+          <div class="scene-copy" id="scene-desert">
+            <p class="eyebrow">03 &nbsp; 播放界面</p>
+            <h2>坐下来，享受电影。</h2>
+            <p>鼠标停下，控制栏自动隐去，画面留给电影。</p>
+          </div>
+          <a class="still" href="/assets/desert.webp" data-label="播放界面" aria-label="放大截图 · 播放界面">
+            <span class="scene-frame"><img src="/assets/desert.webp" width="2304" height="1296" loading="lazy" decoding="async" alt="夕阳下的沙漠与拱门，底部是 Seat 播放进度条和控制栏"></span>
+          </a>
+        </div></div>
+    </section>
+    <section class="servers" id="servers" aria-labelledby="servers-heading">
+      <div class="wrap section-grid">
+        <div>
+          <p class="eyebrow">服务器</p>
+          <h2 id="servers-heading">你的片库在哪里？</h2>
+          <p class="hint">选择正在用的服务，查看登录方法和播放限制。</p>
+          <dl class="server-groups"><div><dt>原片直放，也可由服务器转码</dt><dd><a href="#connect-emby" data-server="emby" aria-controls="connect-emby">Emby</a><a href="#connect-jellyfin" data-server="jellyfin" aria-controls="connect-jellyfin">Jellyfin</a></dd></div><div><dt>仅支持原片直放</dt><dd><a href="#connect-plex" data-server="plex" aria-controls="connect-plex">Plex</a><a href="#connect-fnos" data-server="fnos" aria-controls="connect-fnos">飞牛私有云</a><a href="#connect-zspace" data-server="zspace" aria-controls="connect-zspace">极空间影视</a><a href="#connect-ugreen" data-server="ugreen" aria-controls="connect-ugreen">绿联云</a><a href="#connect-kinoflow" data-server="kinoflow" aria-controls="connect-kinoflow">KinoFlow</a><a href="#connect-compatible" data-server="compatible" aria-controls="connect-compatible">Emby 兼容</a></dd></div></dl>
+          <p class="guide"><a href="https://github.com/leonthinking/Seat/blob/v0.1.4/docs/media-servers.md">完整连接指南 ↗</a></p>
+        </div>
+        <div class="server-info connections" aria-live="polite">
+          <article class="connection" id="connect-emby" aria-labelledby="server-emby">
+            <h3 id="server-emby">Emby<span>本地原画 · 兼容播放</span></h3>
+            <dl><div><dt>需要准备</dt><dd>服务器地址和这台服务器上的本地账号。可信局域网中常用 HTTP 8096。</dd></div><div><dt>如何连接</dt><dd>在欢迎页选「Emby」，填写地址并登录。勾选电影或剧集库，点「添加媒体库」。</dd></div><div><dt>播放与限制</dt><dd>默认在 Mac 上播放原片。外出时带宽有限，可在详情页选「兼容播放」，需服务器支持并授予账号转码权限。</dd></div></dl>
+            <a class="login-shot" data-alt="Emby · 添加媒体服务器窗口" data-label="Emby" href="/assets/login-emby.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>查看登录界面</a>
+          </article><article class="connection" id="connect-jellyfin" aria-labelledby="server-jellyfin">
+            <h3 id="server-jellyfin">Jellyfin<span>本地原画 · 兼容播放</span></h3>
+            <dl><div><dt>需要准备</dt><dd>准备 Jellyfin 地址和账号。可信局域网中常用 HTTP 8096。使用反向代理时，保留地址里的路径。</dd></div><div><dt>如何连接</dt><dd>在欢迎页选「Jellyfin」，粘贴完整地址，核对端口后登录并勾选媒体库。</dd></div><div><dt>播放与限制</dt><dd>支持本地原画和服务器转码。若「兼容播放」不可用，请检查服务器的转码能力和用户权限。</dd></div></dl>
+            <a class="login-shot" data-alt="Jellyfin · 添加媒体服务器窗口" data-label="Jellyfin" href="/assets/login-jellyfin.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>查看登录界面</a>
+          </article><article class="connection" id="connect-plex" aria-labelledby="server-plex">
+            <h3 id="server-plex">Plex<span>仅本地原画</span></h3>
+            <dl><div><dt>需要准备</dt><dd>使用 Plex 账号，或已有的服务器地址和 X-Plex-Token。手动连接常用端口 32400。</dd></div><div><dt>如何连接</dt><dd>选择「Plex」，点「登录 Plex」。在浏览器授权后回到 Seat，选择可直连的服务器和地址。也可以选「手动输入令牌」。</dd></div><div><dt>播放与限制</dt><dd>支持单文件版本和可用的文字字幕。暂不支持多文件拼接、Plex Relay 中继或服务端转码。</dd></div></dl>
+            <a class="login-shot" data-alt="Plex · 添加媒体服务器窗口" data-label="Plex" href="/assets/login-plex.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>查看登录界面</a>
+          </article><article class="connection" id="connect-fnos" aria-labelledby="server-fnos">
+            <h3 id="server-fnos">飞牛私有云<span>仅本地原画</span></h3>
+            <dl><div><dt>需要准备</dt><dd>使用飞牛影视账号，先确认影视服务的端口。</dd></div><div><dt>如何连接</dt><dd>选择「飞牛私有云」，填写影视服务地址。预填 HTTP 和端口 8005，路径留空。注意区分影视服务和 NAS 管理端口。</dd></div><div><dt>播放与限制</dt><dd>从所选片库读取进度。如果服务只返回单集进度，可以从剧集详情续播。暂不支持手动收藏或更改已看状态。</dd></div></dl>
+            <a class="login-shot" data-alt="飞牛私有云 · 添加媒体服务器窗口" data-label="飞牛私有云" href="/assets/login-fnos.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>查看登录界面</a>
+          </article><article class="connection" id="connect-zspace" aria-labelledby="server-zspace">
+            <h3 id="server-zspace">极空间影视<span>仅本地原画</span></h3>
+            <dl><div><dt>需要准备</dt><dd>在极影视中设置媒体库账号，核对服务地址、端口和路径。</dd></div><div><dt>如何连接</dt><dd>选择「极空间影视」。预填 HTTP、端口 8021 和路径 /emby，以设备显示的连接信息为准。</dd></div><div><dt>播放与限制</dt><dd>Seat 会展开服务返回的合集。进度同步取决于服务端，暂不支持手动收藏或更改已看状态。</dd></div></dl>
+            <a class="login-shot" data-alt="极空间影视 · 添加媒体服务器窗口" data-label="极空间影视" href="/assets/login-zspace.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>查看登录界面</a>
+          </article><article class="connection" id="connect-ugreen" aria-labelledby="server-ugreen">
+            <h3 id="server-ugreen">绿联云<span>仅本地原画</span></h3>
+            <dl><div><dt>需要准备</dt><dd>在绿联云「影视中心 → 设置 → 媒体服务器」中开启服务，创建媒体库账号。</dd></div><div><dt>如何连接</dt><dd>选择「绿联云」，用媒体库账号登录。默认使用 HTTPS、端口 9443 和路径 /emby，具体以设备为准。</dd></div><div><dt>播放与限制</dt><dd>Seat 直接读取服务返回的原片地址。如果能浏览却无法播放，请确认这台 Mac 也能访问该地址。</dd></div></dl>
+            <a class="login-shot" data-alt="绿联云 · 添加媒体服务器窗口" data-label="绿联云" href="/assets/login-ugreen.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>查看登录界面</a>
+          </article><article class="connection" id="connect-kinoflow" aria-labelledby="server-kinoflow">
+            <h3 id="server-kinoflow">KinoFlow<span>仅本地原画</span></h3>
+            <dl><div><dt>需要准备</dt><dd>从 KinoFlow 设置中复制官方 HTTPS 地址、用户名和 Token，确认网盘授权有效。</dd></div><div><dt>如何连接</dt><dd>选择「KinoFlow」，粘贴完整地址并保留路径。仅支持 kinoflow.cn 及其子域的官方 HTTPS 服务。</dd></div><div><dt>播放与限制</dt><dd>播放时可跳转一次至受支持的网盘下载域名。多次跳转、其他下载域名和外部播放列表会被拒绝。</dd></div></dl>
+            <a class="login-shot" data-alt="KinoFlow · 添加媒体服务器窗口" data-label="KinoFlow" href="/assets/login-kinoflow.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>查看登录界面</a>
+          </article><article class="connection" id="connect-compatible" aria-labelledby="server-compatible">
+            <h3 id="server-compatible">Emby 兼容<span>仅本地原画</span></h3>
+            <dl><div><dt>需要准备</dt><dd>确认设备已启用 Emby 兼容接口，准备媒体库账号、服务端口和路径。</dd></div><div><dt>如何连接</dt><dd>在欢迎页点「添加媒体服务器」，从「服务器类型」下拉菜单选择「Emby 兼容」，再填写连接信息。</dd></div><div><dt>播放与限制</dt><dd>「兼容」指连接接口。此类连接只播放服务返回的原片，不能切换到需要服务器转码的「兼容播放」。</dd></div></dl>
+            <a class="login-shot" data-alt="Emby 兼容 · 添加媒体服务器窗口" data-label="Emby 兼容" href="/assets/login-compatible.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>查看登录界面</a>
+          </article>
+        </div>
+      </div>
+    </section>
+    <section class="playback" id="playback" aria-labelledby="playback-heading">
+      <div class="wrap">
+        <div class="demo-heading">
+          <p class="eyebrow">Seat v0.1.4 · 本地原画实拍</p>
+          <h2 id="playback-heading">把播放器调成你喜欢的样子。</h2>
+          <nav class="demo-nav" aria-label="选择播放功能"><a href="#demo-subtitles" data-demo="subtitles" aria-controls="demo-subtitles"><span class="closeup"><img src="/assets/translated.webp" width="1120" height="630" alt="" loading="lazy" decoding="async"></span><span>AI 字幕</span></a><a href="#demo-timeline" data-demo="timeline" aria-controls="demo-timeline"><span class="closeup"><img src="/assets/timeline.webp" width="1120" height="630" alt="" loading="lazy" decoding="async"></span><span>进度预览</span></a><a href="#demo-controls" data-demo="controls" aria-controls="demo-controls"><span class="closeup"><img src="/assets/custom.webp" width="1120" height="630" alt="" loading="lazy" decoding="async"></span><span>控制栏</span></a><a href="#demo-pip" data-demo="pip" aria-controls="demo-pip"><span class="closeup"><img src="/assets/pip.webp" width="1300" height="870" alt="" loading="lazy" decoding="async"></span><span>画中画</span></a></nav>
+        </div>
+        <div class="examples" aria-live="polite">
+          <article class="demo" id="demo-subtitles" aria-labelledby="demo-title-subtitles">
+            <figure>
+              <a class="demo-shot" href="/assets/translated.webp" aria-label="放大截图 · AI 字幕" data-label="AI 字幕">
+                <img src="/assets/translated.webp" width="1120" height="630" alt="上方是 Seat 在本机翻译的“信号来自冰下。”，下方保留英文原字幕" loading="lazy" decoding="async">
+                <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+              </a>
+              <figcaption aria-label="切换截图"><a href="/assets/original.webp" data-frame="original" data-alt="冰原画面下方显示英文原字幕" aria-current="false">仅原字幕</a><a href="/assets/translated.webp" data-frame="translated" data-alt="上方是 Seat 在本机翻译的“信号来自冰下。”，下方保留英文原字幕" aria-current="true">双语字幕</a></figcaption>
+            </figure>
+            <div class="demo-copy">
+              <h3 id="demo-title-subtitles">读译文，也看原文。</h3>
+              <p>选好文字字幕，按 ⇧⌘A 开启本机翻译。译文显示在画面上方，原字幕留在下方。</p><p>翻译需要 macOS 15 或更高版本，不支持直接翻译图片字幕。macOS 26 起还可从影片音轨生成字幕，无需麦克风。两项功能默认关闭，语音识别每次播放都需开启。可用语言取决于系统和语言包。</p>
+            </div>
+          </article><article class="demo" id="demo-timeline" aria-labelledby="demo-title-timeline">
+            <figure>
+              <a class="demo-shot" href="/assets/timeline.webp" aria-label="放大截图 · 进度预览" data-label="进度预览">
+                <img src="/assets/timeline.webp" width="1120" height="630" alt="播放器停在第 2 秒，进度条上方预览第 37 秒的沙漠画面" loading="lazy" decoding="async">
+                <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+              </a>
+            </figure>
+            <div class="demo-copy">
+              <h3 id="demo-title-timeline">先预览，再跳转。</h3>
+              <p>指针停在进度条上，就能看到那个时刻的缩略图。这里正播到第 2 秒，预览的是第 37 秒。</p><p>移开指针，影片照常播放。拖动时松手才跳转。在「设置 → 播放器界面」关闭画面预览后，仍会显示时间。</p>
+            </div>
+          </article><article class="demo" id="demo-controls" aria-labelledby="demo-title-controls">
+            <figure>
+              <a class="demo-shot" href="/assets/custom.webp" aria-label="放大截图 · 控制栏" data-label="控制栏">
+                <img src="/assets/custom.webp" width="1120" height="630" alt="画中画按钮移到倍速旁，音量和快进快退已隐藏" loading="lazy" decoding="async">
+                <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+              </a>
+              <figcaption aria-label="切换截图"><a href="/assets/play.webp" data-frame="play" data-alt="默认控制栏，音量在左，播放与快进快退在中间" aria-current="false">默认布局</a><a href="/assets/custom.webp" data-frame="custom" data-alt="画中画按钮移到倍速旁，音量和快进快退已隐藏" aria-current="true">自定义布局</a></figcaption>
+            </figure>
+            <div class="demo-copy">
+              <h3 id="demo-title-controls">常用按钮，自己排。</h3>
+              <p>打开「更多播放选项 → 自定义控制栏」，拖动按钮调整顺序。这里把画中画放在倍速旁边，收起了音量和快进快退。</p><p>隐藏的操作仍能从「更多播放选项」找到。控制栏可以自动隐藏，也可以在「设置 → 播放器界面」调整等待时间。</p>
+            </div>
+          </article><article class="demo" id="demo-pip" aria-labelledby="demo-title-pip">
+            <figure>
+              <a class="demo-shot" href="/assets/pip.webp" aria-label="放大截图 · 画中画" data-label="画中画">
+                <img src="/assets/pip.webp" width="1300" height="870" alt="Seat 片库右上角悬浮着系统画中画窗口" loading="lazy" decoding="async">
+                <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+              </a>
+            </figure>
+            <div class="demo-copy">
+              <h3 id="demo-title-pip">换个窗口，接着看。</h3>
+              <p>在播放窗口按 P，或从「更多播放选项」进入系统画中画。</p><p>点「返回播放窗口」，回到原来的播放位置。进入画中画前暂停了影片，返回时仍会保持暂停。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+    <section class="modes" id="modes" aria-labelledby="modes-heading">
+      <div class="wrap section-grid">
+        <div class="section-copy">
+          <p class="eyebrow">观看体验</p>
+          <h2 id="modes-heading">从选片到片尾。</h2>
+          <dl class="features"><div><dt>换台设备继续看</dt><dd>如果服务器支持进度同步，在电视上看到一半的电影，回到 Mac 也能接着看。</dd></div>
+<div><dt>按剧集跳过片头和片尾</dt><dd>为每部剧设置跳过的秒数。默认自动连播。标准 Emby 和 Jellyfin 原画播放时，还可在「设置 → 播放」开启「预加载下一集」，默认关闭。</dd></div>
+<div><dt>把喜欢的一帧存成 PNG</dt><dd>本地原画播放时，从「更多播放选项」选择「存储当前画面…」。图片保留原字幕，不包含控制栏和 AI 字幕。</dd></div></dl>
+        </div>
+        <div class="server-info">
+          <h3>两种播放方式</h3>
+          <fieldset class="mode-switch">
+            <legend class="sr-only">两种播放方式</legend>
+            <input class="sr-only" type="radio" id="direct" name="mode" checked aria-controls="panel-direct">
+            <input class="sr-only" type="radio" id="compatible" name="mode" aria-controls="panel-compatible">
+            <div class="mode-tabs"><label for="direct">本地原画</label><label for="compatible">兼容播放</label></div>
+            <div class="mode-panels">
+              <section class="mode-panel panel-direct" id="panel-direct" aria-labelledby="heading-direct">
+              <div class="signal-flow">
+                <div class="signal-node"><svg class="icon icon-server" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6.5 6.5h.1m-.1 11h.1"/></svg><strong>媒体服务器</strong></div>
+                <div class="signal-link"><span>原片</span></div>
+                <div class="signal-node"><svg class="icon icon-screen" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="14" rx="2"/><path d="M12 17.5V21m-4 0h8"/></svg><strong>你的 Mac</strong></div>
+              </div>
+              <h3 id="heading-direct">原片直放，在 Mac 上解码</h3><p>即使 NAS 无法转码，内置的 libmpv 也能播放 MKV 中的 HEVC 视频和 AC-3 音频。</p>
+            </section>
+              <section class="mode-panel panel-compatible" id="panel-compatible" aria-labelledby="heading-compatible">
+              <div class="signal-flow">
+                <div class="signal-node"><svg class="icon icon-server" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6.5 6.5h.1m-.1 11h.1"/></svg><strong>媒体服务器</strong></div>
+                <div class="signal-link"><span>HLS</span></div>
+                <div class="signal-node"><svg class="icon icon-screen" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="14" rx="2"/><path d="M12 17.5V21m-4 0h8"/></svg><strong>你的 Mac</strong></div>
+              </div>
+              <h3 id="heading-compatible">让服务器转码</h3><p>仅限支持转码的标准 Emby 或 Jellyfin 服务器。当前账号需有转码权限，Seat 会通过 HLS 播放转码后的影片。</p>
+            </section>
+            </div>
+          </fieldset>
+        </div>
+      </div>
+    </section>
+    <section class="privacy" id="privacy" aria-labelledby="privacy-heading">
+      <div class="wrap section-grid">
+        <div>
+          <p class="eyebrow">隐私与开源</p>
+          <h2 id="privacy-heading">哪些数据留在 Mac 上？</h2>
+          <a href="https://github.com/leonthinking/Seat/tree/v0.1.4">查看源码</a>
+        </div>
+        <dl class="features"><div><dt>字幕在本机处理</dt><dd>AI 字幕默认关闭。开启后，语音识别和翻译都在这台 Mac 上完成。</dd></div><div><dt>连接由你选择</dt><dd>访问令牌和连接设置分开保存在本机。Seat 向你选择的服务器请求影片信息和原片，并向支持同步的服务器回写观看进度。</dd></div><div><dt>错误记录由你分享</dt><dd>本机只保留最近 7 天内最多 100 条脱敏错误记录。提交反馈时不会自动附上日志。</dd></div></dl>
+      </div>
+    </section>
+    <section class="install" id="install" aria-labelledby="install-heading">
+      <div class="wrap">
+        <h2 id="install-heading">在 Mac 上开始使用</h2>
+        <ol class="install-steps"><li><h3><a href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg">下载安装包</a></h3><p>适用于搭载 Apple Silicon 芯片、运行 macOS 14 或更高版本的 Mac。</p></li>
+<li><h3>拖进应用程序</h3><p>打开 DMG，把 Seat 拖入“应用程序”。推出磁盘映像，再从“应用程序”打开应用。</p></li>
+<li><h3>连接你的片库</h3><p>在欢迎页选择服务器并登录。勾选电影或剧集库，点击「添加媒体库」。使用局域网时，macOS 15 及以上可能会提示允许访问本地网络。</p></li></ol>
+        <div class="install-help">
+          <details>
+            <summary>首次打开时，macOS 提示无法验证开发者？</summary>
+            <div>
+              <p>当前版本采用 ad-hoc 签名，未经 Apple 公证。请先确认安装包来自 Seat 的 GitHub 发布页，并按下方说明校验文件。确认来源可信且校验通过后，可在「系统设置 → 隐私与安全性」中对 Seat 选择「仍要打开」。</p>
+              <a href="https://support.apple.com/zh-cn/102445">Apple 首次打开说明</a>
+            </div>
+          </details>
+          <details>
+            <summary>如何校验下载的安装包？</summary>
+            <div>
+              <a href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg.sha256">下载 SHA-256 校验文件</a>
+              <p>将 DMG 和校验文件放入同一文件夹。在该文件夹打开终端，运行以下命令。结果应显示 OK，若校验失败，请勿打开安装包。</p>
+              <pre><code>shasum -a 256 -c Seat-0.1.4-arm64.dmg.sha256</code></pre>
+              <p>DMG 的 SHA-256<br><code class="digest">8481749f95760f19460c0ebca476d0b31b6462ef0d46880a7e842a2f44ef1418</code></p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+    <section id="faq" class="faq wrap" aria-labelledby="faq-heading">
+      <div><h2 id="faq-heading">常见问题</h2><a href="https://github.com/leonthinking/Seat/issues">在 GitHub 反馈问题 ↗</a></div>
+      <div><details><summary>Seat 自带影视内容吗？</summary><p>Seat 免费开源，需要连接你有权访问的媒体库。本站截图取自 Seat 的中文界面，使用离线演示片库。示例影片为虚构内容，不随应用提供。</p></details>
+<details><summary>为什么连接不上服务器？</summary><p>请在 Mac 浏览器中打开同一地址，核对协议、端口和账号。仅在可信局域网使用 HTTP，外网请使用 HTTPS。通过局域网连接时，macOS 15 及以上还要在「系统设置 → 隐私与安全性 → 本地网络」中允许 Seat 访问。</p></details>
+<details><summary>外出看原片卡顿怎么办？</summary><p>先确认可以从外网连接服务器。使用 Emby 或 Jellyfin 且有转码权限时，可以试试兼容播放。若仍然卡顿，请检查服务器负载和上行带宽。</p></details>
+<details><summary>可以直接打开 SMB 或 WebDAV 文件夹吗？</summary><p>Seat 连接的是媒体服务器，不能直接挂载文件共享。请先在 NAS 上开启支持的影视服务，把影片加入媒体库。</p></details>
+<details><summary>哪些功能需要本地原画播放？</summary><p>画中画、进度缩略图和 AI 字幕需要由 Mac 播放原片。若用的是服务器转码的 HLS 兼容播放，请先在详情页切回「本地原画」。</p></details>
+<details><summary>如何检查更新？</summary><p>按 ⌘, 打开“设置 → 关于”，手动检查稳定版更新。发现新版本后，可前往 GitHub 下载。</p></details>
+<details><summary>如何报告问题？</summary><p>播放或同步异常时，可在“错误日志”中查看本机记录。请附上 macOS 和 Seat 版本、Mac 芯片、服务器类型及复现步骤。提交前请移除私人片名、服务器地址、账号和访问令牌。</p></details></div>
+    </section>
+  </main>
+  <dialog class="viewer" aria-label="Seat 实机截图 · 演示片库">
+    <header><span data-demo-title="Seat v0.1.4 · 本地原画实拍">Seat 实机截图 · 演示片库</span><button class="close" aria-label="关闭"><svg class="icon icon-close" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></header>
+    <a href="/assets/library.webp" target="_blank" rel="noopener" aria-label="查看原图"><img src="/assets/library.webp" alt=""><span>查看原图 ↗</span></a>
+    <div>
+      <button class="prev" aria-label="上一张"><svg class="icon icon-prev" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg></button>
+      <span aria-live="polite"></span>
+      <button class="next" aria-label="下一张"><svg class="icon icon-next" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg></button>
+    </div>
+  </dialog>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a class="brand" href="/" aria-label="Seat 首页"><img src="/assets/mark.png?v=2f358c0ac633" width="40" height="40" alt=""><span>Seat</span></a>
+      <nav class="footer-links" aria-label="项目链接">
+        <a href="https://github.com/leonthinking/Seat/blob/v0.1.4/LICENSE">GPL-3.0-or-later</a>
+        <a href="https://github.com/leonthinking/Seat">GitHub</a>
+        <a href="https://github.com/leonthinking/Seat/tree/v0.1.4">查看源码</a>
+        <a href="https://github.com/leonthinking/Seat/releases/tag/v0.1.4">发行说明</a>
+      </nav>
+      <a class="button button-primary" href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg"><svg class="icon icon-download" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11m-4-4 4 4 4-4M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15"/></svg>下载 Mac 版</a>
+    </div>
+  </footer>
+</body>
+</html>

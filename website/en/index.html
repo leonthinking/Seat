@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#100e0e">
+  <title>Seat · A native Mac player for NAS and media servers</title>
+  <meta name="description" content="Seat is a free, open-source Mac player for Emby, Jellyfin, Plex, fnOS, ZSpace, UGREEN NAS and KinoFlow. Play originals, watch in Picture in Picture and translate subtitles on your Mac.">
+  <meta property="og:title" content="Seat · A native Mac player for NAS and media servers">
+  <meta property="og:description" content="Seat is a free, open-source Mac player for Emby, Jellyfin, Plex, fnOS, ZSpace, UGREEN NAS and KinoFlow. Play originals, watch in Picture in Picture and translate subtitles on your Mac.">
+  <meta property="og:url" content="https://seat-mac.vercel.app/en/">
+  <meta property="og:image" content="https://seat-mac.vercel.app/assets/cinema.webp">
+  <meta property="og:image:alt" content="A deep red seat under the cinema lights.">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="en_US">
+  <link rel="canonical" href="https://seat-mac.vercel.app/en/">
+  <link rel="alternate" hreflang="zh-CN" href="https://seat-mac.vercel.app/">
+  <link rel="alternate" hreflang="en" href="https://seat-mac.vercel.app/en/">
+  <link rel="alternate" hreflang="x-default" href="https://seat-mac.vercel.app/">
+  <link rel="icon" href="/assets/mark.png?v=2f358c0ac633" type="image/png">
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/site.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="/en/" aria-label="Seat home"><img src="/assets/mark.png?v=2f358c0ac633" width="40" height="40" alt=""><span>Seat</span></a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <a href="#servers">Servers</a>
+        <a href="#playback">Player demo</a>
+        <a href="#install">Installation</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/leonthinking/Seat">GitHub</a>
+      </nav>
+      <a class="dock" href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg" aria-label="Download for Mac" hidden><svg class="icon icon-download" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11m-4-4 4 4 4-4M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15"/></svg>Download</a>
+      <nav class="language-switch" aria-label="Choose a language">
+        <a lang="zh-CN" hreflang="zh-CN" href="/" aria-label="简体中文">中文</a>
+<a lang="en" hreflang="en" href="/en/" aria-current="page" aria-label="English">EN</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" id="home" aria-labelledby="page-title">
+      <picture class="hero-media"><img src="/assets/cinema.webp" alt=""></picture>
+      <div class="wrap hero-layout">
+        <div class="hero-content">
+          <p class="eyebrow">Free &amp; open source · Native Mac player</p>
+          <h1 id="page-title">Your library,<br><em>your cinema.</em></h1>
+          <p class="hero-lead">Play originals from Emby, Jellyfin and Plex without transcoding on your NAS.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg"><svg class="icon icon-download" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11m-4-4 4 4 4-4M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15"/></svg>Download for Mac</a>
+            <a class="button button-secondary" href="#servers"><svg class="icon icon-server" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6.5 6.5h.1m-.1 11h.1"/></svg>Server guide</a>
+          </div>
+          <p class="compatibility"><a href="https://github.com/leonthinking/Seat/releases/tag/v0.1.4">v0.1.4</a> · macOS 14+ · Apple Silicon</p>
+        </div>
+        <figure class="gallery" aria-label="Seat · Demo library · Chinese interface">
+          <a class="screen" href="/assets/library.webp" aria-label="Enlarge screenshot">
+            <img src="/assets/library.webp" width="1607" height="978" alt="A neon-lit street on the Seat home screen above the Continue Watching shelf" fetchpriority="high">
+            <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+          </a>
+          <figcaption>
+            <a class="screen-link" href="/assets/library.webp" data-width="1607" data-height="978" data-alt="A neon-lit street on the Seat home screen above the Continue Watching shelf" aria-current="true">Library</a>
+            <a class="screen-link" href="/assets/detail.webp" data-width="1607" data-height="978" data-alt="Film details with the 1080p MKV selected and the resume button enabled" aria-current="false">Film details</a>
+            <a class="screen-link" href="/assets/series.webp" data-width="1300" data-height="870" data-alt="A season of a mystery series with a shortcut to resume episode 11" aria-current="false">Episodes</a>
+            <a class="screen-link" href="/assets/desert.webp" data-width="2304" data-height="1296" data-alt="Seat’s timeline and playback controls below a desert arch at sunset" aria-current="false">Player</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section class="story" id="story" aria-label="From browsing to playback">
+      <div class="wrap scenes"><div class="scene">
+          <div class="scene-copy" id="scene-series">
+            <p class="eyebrow">01 &nbsp; Episodes</p>
+            <h2>What’s on tonight?</h2>
+            <p>Open Continue Watching to pick up the episode you left unfinished last night.</p>
+          </div>
+          <a class="still" href="/assets/series.webp" data-label="Episodes" aria-label="Enlarge screenshot · Episodes">
+            <span class="scene-frame"><img src="/assets/series.webp" width="1300" height="870" loading="lazy" decoding="async" alt="A season of a mystery series with a shortcut to resume episode 11"></span>
+          </a>
+        </div><div class="scene">
+          <div class="scene-copy" id="scene-detail">
+            <p class="eyebrow">02 &nbsp; Film details</p>
+            <h2>Pick a version and press resume.</h2>
+            <p>Compare resolution, codec and file size. Seat remembers your audio and subtitle choices for each version.</p>
+          </div>
+          <a class="still" href="/assets/detail.webp" data-label="Film details" aria-label="Enlarge screenshot · Film details">
+            <span class="scene-frame"><img src="/assets/detail.webp" width="1607" height="978" loading="lazy" decoding="async" alt="Film details with the 1080p MKV selected and the resume button enabled"></span>
+          </a>
+        </div><div class="scene">
+          <div class="scene-copy" id="scene-desert">
+            <p class="eyebrow">03 &nbsp; Player</p>
+            <h2>Settle in for the film.</h2>
+            <p>Let the pointer rest and the controls fade out of the picture.</p>
+          </div>
+          <a class="still" href="/assets/desert.webp" data-label="Player" aria-label="Enlarge screenshot · Player">
+            <span class="scene-frame"><img src="/assets/desert.webp" width="2304" height="1296" loading="lazy" decoding="async" alt="Seat’s timeline and playback controls below a desert arch at sunset"></span>
+          </a>
+        </div></div>
+    </section>
+    <section class="servers" id="servers" aria-labelledby="servers-heading">
+      <div class="wrap section-grid">
+        <div>
+          <p class="eyebrow">Servers</p>
+          <h2 id="servers-heading">Where’s your library?</h2>
+          <p class="hint">Choose a service to see how to sign in and what you can play.</p>
+          <dl class="server-groups"><div><dt>Direct Play and server transcoding</dt><dd><a href="#connect-emby" data-server="emby" aria-controls="connect-emby">Emby</a><a href="#connect-jellyfin" data-server="jellyfin" aria-controls="connect-jellyfin">Jellyfin</a></dd></div><div><dt>Direct Play only</dt><dd><a href="#connect-plex" data-server="plex" aria-controls="connect-plex">Plex</a><a href="#connect-fnos" data-server="fnos" aria-controls="connect-fnos">fnOS</a><a href="#connect-zspace" data-server="zspace" aria-controls="connect-zspace">ZSpace</a><a href="#connect-ugreen" data-server="ugreen" aria-controls="connect-ugreen">UGREEN NAS</a><a href="#connect-kinoflow" data-server="kinoflow" aria-controls="connect-kinoflow">KinoFlow</a><a href="#connect-compatible" data-server="compatible" aria-controls="connect-compatible">Emby-compatible</a></dd></div></dl>
+          <p class="guide"><a href="https://github.com/leonthinking/Seat/blob/v0.1.4/docs/media-servers.md">Full connection guide (Chinese) ↗</a></p>
+        </div>
+        <div class="server-info connections" aria-live="polite">
+          <article class="connection" id="connect-emby" aria-labelledby="server-emby">
+            <h3 id="server-emby">Emby<span>Direct Play · Compatibility</span></h3>
+            <dl><div><dt>What you need</dt><dd>Use the server address and a local Emby account. HTTP port 8096 is common on trusted local networks.</dd></div><div><dt>How to connect</dt><dd>Choose Emby on the welcome screen, enter the address and sign in. Select film or TV libraries and click Add Media Library (添加媒体库).</dd></div><div><dt>Playback and limits</dt><dd>Seat plays originals by default. On a slow network, choose Compatibility (兼容播放) on the details page if your server and account allow transcoding.</dd></div></dl>
+            <a class="login-shot" data-alt="Emby · Add Media Server window" data-label="Emby" href="/assets/login-emby.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>View sign-in screen</a>
+          </article><article class="connection" id="connect-jellyfin" aria-labelledby="server-jellyfin">
+            <h3 id="server-jellyfin">Jellyfin<span>Direct Play · Compatibility</span></h3>
+            <dl><div><dt>What you need</dt><dd>Use your Jellyfin address and account. HTTP port 8096 is common on trusted local networks. Keep the full path if you use a reverse proxy.</dd></div><div><dt>How to connect</dt><dd>Choose Jellyfin on the welcome screen, paste the address, check the port and sign in. Select your libraries.</dd></div><div><dt>Playback and limits</dt><dd>Play originals locally or use server transcoding. For Compatibility (兼容播放), check that the server can transcode and your user has permission.</dd></div></dl>
+            <a class="login-shot" data-alt="Jellyfin · Add Media Server window" data-label="Jellyfin" href="/assets/login-jellyfin.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>View sign-in screen</a>
+          </article><article class="connection" id="connect-plex" aria-labelledby="server-plex">
+            <h3 id="server-plex">Plex<span>Direct Play only</span></h3>
+            <dl><div><dt>What you need</dt><dd>Use your Plex account or a server address and X-Plex-Token. Most manual connections use port 32400.</dd></div><div><dt>How to connect</dt><dd>Choose Plex, then Sign in (登录 Plex). Authorize in your browser and return to Seat to select a direct connection. You can also enter a token manually (手动输入令牌).</dd></div><div><dt>Playback and limits</dt><dd>Seat plays single-file versions with available text subtitles. Multipart versions, Plex Relay and server transcoding are unavailable.</dd></div></dl>
+            <a class="login-shot" data-alt="Plex · Add Media Server window" data-label="Plex" href="/assets/login-plex.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>View sign-in screen</a>
+          </article><article class="connection" id="connect-fnos" aria-labelledby="server-fnos">
+            <h3 id="server-fnos">fnOS<span>Direct Play only</span></h3>
+            <dl><div><dt>What you need</dt><dd>Use your fnOS media account and the media service port, which may differ from the NAS administration port.</dd></div><div><dt>How to connect</dt><dd>Choose fnOS (飞牛私有云). Seat starts with HTTP, port 8005 and a blank path. Check both against your media service before signing in.</dd></div><div><dt>Playback and limits</dt><dd>If progress is only available for individual episodes, resume from the series page. Manual favorites and watched status changes are unavailable.</dd></div></dl>
+            <a class="login-shot" data-alt="fnOS · Add Media Server window" data-label="fnOS" href="/assets/login-fnos.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>View sign-in screen</a>
+          </article><article class="connection" id="connect-zspace" aria-labelledby="server-zspace">
+            <h3 id="server-zspace">ZSpace<span>Direct Play only</span></h3>
+            <dl><div><dt>What you need</dt><dd>Set up a media library account in the ZSpace video app. Check the service address, port and path.</dd></div><div><dt>How to connect</dt><dd>Choose ZSpace (极空间影视). Seat suggests HTTP, port 8021 and path /emby. Use the values shown on your NAS.</dd></div><div><dt>Playback and limits</dt><dd>Seat opens collections returned by the server. Progress sync depends on the service. Manual favorites and watched status changes are unavailable.</dd></div></dl>
+            <a class="login-shot" data-alt="ZSpace · Add Media Server window" data-label="ZSpace" href="/assets/login-zspace.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>View sign-in screen</a>
+          </article><article class="connection" id="connect-ugreen" aria-labelledby="server-ugreen">
+            <h3 id="server-ugreen">UGREEN NAS<span>Direct Play only</span></h3>
+            <dl><div><dt>What you need</dt><dd>In the UGREEN video app, open Settings → Media Server, enable the service and create a media library account.</dd></div><div><dt>How to connect</dt><dd>Choose UGREEN NAS (绿联云) and use the library account. Seat suggests HTTPS, port 9443 and path /emby. Check the values on your NAS.</dd></div><div><dt>Playback and limits</dt><dd>Seat uses the original file address returned by the service. If browsing works but playback fails, check that your Mac can reach that address.</dd></div></dl>
+            <a class="login-shot" data-alt="UGREEN NAS · Add Media Server window" data-label="UGREEN NAS" href="/assets/login-ugreen.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>View sign-in screen</a>
+          </article><article class="connection" id="connect-kinoflow" aria-labelledby="server-kinoflow">
+            <h3 id="server-kinoflow">KinoFlow<span>Direct Play only</span></h3>
+            <dl><div><dt>What you need</dt><dd>Copy the official HTTPS address, username and token from KinoFlow settings. Check your cloud drive authorization.</dd></div><div><dt>How to connect</dt><dd>Choose KinoFlow and paste the full address, including the path. Seat accepts official HTTPS services on kinoflow.cn or its subdomains.</dd></div><div><dt>Playback and limits</dt><dd>Playback allows one redirect to a supported cloud drive host. Additional redirects, other download hosts and external playlists are blocked.</dd></div></dl>
+            <a class="login-shot" data-alt="KinoFlow · Add Media Server window" data-label="KinoFlow" href="/assets/login-kinoflow.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>View sign-in screen</a>
+          </article><article class="connection" id="connect-compatible" aria-labelledby="server-compatible">
+            <h3 id="server-compatible">Emby-compatible<span>Direct Play only</span></h3>
+            <dl><div><dt>What you need</dt><dd>Enable the Emby-compatible interface on your device. Check the library account, port and path.</dd></div><div><dt>How to connect</dt><dd>Click Add Media Server (添加媒体服务器) on the welcome screen. Choose Emby-compatible (Emby 兼容) in the Server Type (服务器类型) menu.</dd></div><div><dt>Playback and limits</dt><dd>Here, “compatible” describes the server interface. Seat plays the original file only. The Compatibility playback mode requires server transcoding and is unavailable.</dd></div></dl>
+            <a class="login-shot" data-alt="Emby-compatible · Add Media Server window" data-label="Emby-compatible" href="/assets/login-compatible.webp"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>View sign-in screen</a>
+          </article>
+        </div>
+      </div>
+    </section>
+    <section class="playback" id="playback" aria-labelledby="playback-heading">
+      <div class="wrap">
+        <div class="demo-heading">
+          <p class="eyebrow">Seat v0.1.4 · Direct Play</p>
+          <h2 id="playback-heading">Make the player your own.</h2>
+          <nav class="demo-nav" aria-label="Choose a player feature"><a href="#demo-subtitles" data-demo="subtitles" aria-controls="demo-subtitles"><span class="closeup"><img src="/assets/translated.webp" width="1120" height="630" alt="" loading="lazy" decoding="async"></span><span>AI subtitles</span></a><a href="#demo-timeline" data-demo="timeline" aria-controls="demo-timeline"><span class="closeup"><img src="/assets/timeline.webp" width="1120" height="630" alt="" loading="lazy" decoding="async"></span><span>Previews</span></a><a href="#demo-controls" data-demo="controls" aria-controls="demo-controls"><span class="closeup"><img src="/assets/custom.webp" width="1120" height="630" alt="" loading="lazy" decoding="async"></span><span>Controls</span></a><a href="#demo-pip" data-demo="pip" aria-controls="demo-pip"><span class="closeup"><img src="/assets/pip.webp" width="1300" height="870" alt="" loading="lazy" decoding="async"></span><span>Picture in Picture</span></a></nav>
+        </div>
+        <div class="examples" aria-live="polite">
+          <article class="demo" id="demo-subtitles" aria-labelledby="demo-title-subtitles">
+            <figure>
+              <a class="demo-shot" href="/assets/translated.webp" aria-label="Enlarge screenshot · AI subtitles" data-label="AI subtitles">
+                <img src="/assets/translated.webp" width="1120" height="630" alt="Seat’s on-device Chinese translation above the original English subtitle" loading="lazy" decoding="async">
+                <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+              </a>
+              <figcaption aria-label="Compare screenshots"><a href="/assets/original.webp" data-frame="original" data-alt="The original English subtitles at the bottom of the icy landscape" aria-current="false">Original</a><a href="/assets/translated.webp" data-frame="translated" data-alt="Seat’s on-device Chinese translation above the original English subtitle" aria-current="true">Bilingual</a></figcaption>
+            </figure>
+            <div class="demo-copy">
+              <h3 id="demo-title-subtitles">Two languages, one screen.</h3>
+              <p>Select a text subtitle track and press ⇧⌘A to translate it on your Mac. The translation appears above the original subtitles.</p><p>Translation requires macOS 15 or later and can’t read image subtitles. On macOS 26 or later, transcribe the film’s audio without a microphone. Both features are off by default. Turn on transcription for each session. Languages depend on macOS and installed packs.</p>
+            </div>
+          </article><article class="demo" id="demo-timeline" aria-labelledby="demo-title-timeline">
+            <figure>
+              <a class="demo-shot" href="/assets/timeline.webp" aria-label="Enlarge screenshot · Previews" data-label="Previews">
+                <img src="/assets/timeline.webp" width="1120" height="630" alt="At two seconds, the timeline shows a desert scene from the 37-second mark" loading="lazy" decoding="async">
+                <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+              </a>
+            </figure>
+            <div class="demo-copy">
+              <h3 id="demo-title-timeline">Look ahead without skipping.</h3>
+              <p>Hover over the timeline for a thumbnail. Here, you’re two seconds into the film, looking at the scene at 37 seconds.</p><p>Move away to keep watching. If you drag, Seat seeks only when you let go. You can keep just the time hint by turning off thumbnails in Settings → Player Interface.</p>
+            </div>
+          </article><article class="demo" id="demo-controls" aria-labelledby="demo-title-controls">
+            <figure>
+              <a class="demo-shot" href="/assets/custom.webp" aria-label="Enlarge screenshot · Controls" data-label="Controls">
+                <img src="/assets/custom.webp" width="1120" height="630" alt="Picture in Picture next to speed, with volume and skip buttons hidden" loading="lazy" decoding="async">
+                <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+              </a>
+              <figcaption aria-label="Compare screenshots"><a href="/assets/play.webp" data-frame="play" data-alt="Default playback controls with volume on the left and skip buttons in the center" aria-current="false">Default layout</a><a href="/assets/custom.webp" data-frame="custom" data-alt="Picture in Picture next to speed, with volume and skip buttons hidden" aria-current="true">Custom layout</a></figcaption>
+            </figure>
+            <div class="demo-copy">
+              <h3 id="demo-title-controls">Put your favorites within reach.</h3>
+              <p>Open More Playback Options → Customize Controls and drag the buttons into place. Here, Picture in Picture sits next to speed. Volume and skip buttons are hidden.</p><p>Hidden actions stay in More Playback Options. In Settings → Player Interface, adjust how long the controls stay visible or turn off auto-hide.</p>
+            </div>
+          </article><article class="demo" id="demo-pip" aria-labelledby="demo-title-pip">
+            <figure>
+              <a class="demo-shot" href="/assets/pip.webp" aria-label="Enlarge screenshot · Picture in Picture" data-label="Picture in Picture">
+                <img src="/assets/pip.webp" width="1300" height="870" alt="The Seat library with the system Picture in Picture window in the corner" loading="lazy" decoding="async">
+                <span class="expand"><svg class="icon icon-expand" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+              </a>
+            </figure>
+            <div class="demo-copy">
+              <h3 id="demo-title-pip">Keep watching as you work.</h3>
+              <p>Press P in the player or use More Playback Options to open the macOS Picture in Picture window.</p><p>Choose Return to Player (返回播放窗口) to pick up in the main window. If you paused the film, it stays paused.</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+    <section class="modes" id="modes" aria-labelledby="modes-heading">
+      <div class="wrap section-grid">
+        <div class="section-copy">
+          <p class="eyebrow">Watching with Seat</p>
+          <h2 id="modes-heading">From the first frame to the credits.</h2>
+          <dl class="features"><div><dt>Switch screens</dt><dd>Start a film on your TV and pick it up on your Mac when your server syncs watch progress.</dd></div>
+<div><dt>Skip intros and credits by series</dt><dd>Set how many seconds to skip per series. Autoplay is on by default. For Direct Play on standard Emby and Jellyfin servers, opt in to preloading the next episode in Settings → Playback.</dd></div>
+<div><dt>Save a frame as a PNG</dt><dd>During Direct Play, choose Save Current Frame (存储当前画面…) in More Playback Options. The image includes original subtitles and leaves out player controls and AI subtitles.</dd></div></dl>
+        </div>
+        <div class="server-info">
+          <h3>Compare playback modes</h3>
+          <fieldset class="mode-switch">
+            <legend class="sr-only">Compare playback modes</legend>
+            <input class="sr-only" type="radio" id="direct" name="mode" checked aria-controls="panel-direct">
+            <input class="sr-only" type="radio" id="compatible" name="mode" aria-controls="panel-compatible">
+            <div class="mode-tabs"><label for="direct">Direct Play</label><label for="compatible">Compatibility</label></div>
+            <div class="mode-panels">
+              <section class="mode-panel panel-direct" id="panel-direct" aria-labelledby="heading-direct">
+              <div class="signal-flow">
+                <div class="signal-node"><svg class="icon icon-server" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6.5 6.5h.1m-.1 11h.1"/></svg><strong>Media server</strong></div>
+                <div class="signal-link"><span>Original file</span></div>
+                <div class="signal-node"><svg class="icon icon-screen" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="14" rx="2"/><path d="M12 17.5V21m-4 0h8"/></svg><strong>Your Mac</strong></div>
+              </div>
+              <h3 id="heading-direct">Decode on your Mac</h3><p>The built-in libmpv engine plays MKV files with HEVC video and AC-3 audio, even on a NAS that cannot transcode.</p>
+            </section>
+              <section class="mode-panel panel-compatible" id="panel-compatible" aria-labelledby="heading-compatible">
+              <div class="signal-flow">
+                <div class="signal-node"><svg class="icon icon-server" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6.5 6.5h.1m-.1 11h.1"/></svg><strong>Media server</strong></div>
+                <div class="signal-link"><span>HLS</span></div>
+                <div class="signal-node"><svg class="icon icon-screen" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="14" rx="2"/><path d="M12 17.5V21m-4 0h8"/></svg><strong>Your Mac</strong></div>
+              </div>
+              <h3 id="heading-compatible">Transcode on the server</h3><p>Only standard Emby and Jellyfin connections support this mode. Seat plays an HLS stream when the server supports transcoding and your account has permission.</p>
+            </section>
+            </div>
+          </fieldset>
+        </div>
+      </div>
+    </section>
+    <section class="privacy" id="privacy" aria-labelledby="privacy-heading">
+      <div class="wrap section-grid">
+        <div>
+          <p class="eyebrow">Privacy &amp; open source</p>
+          <h2 id="privacy-heading">What stays on your Mac?</h2>
+          <a href="https://github.com/leonthinking/Seat/tree/v0.1.4">View source</a>
+        </div>
+        <dl class="features"><div><dt>On-device subtitles</dt><dd>AI subtitles are off by default. When enabled, speech recognition and translation run on your Mac.</dd></div><div><dt>Your choice of server</dt><dd>Seat stores access tokens separately from connection settings on your Mac. It requests film details and media from your chosen server and sends progress back when the server supports it.</dd></div><div><dt>Logs you choose to share</dt><dd>Seat keeps up to 100 redacted errors from the last seven days on your Mac. It never attaches logs to feedback automatically.</dd></div></dl>
+      </div>
+    </section>
+    <section class="install" id="install" aria-labelledby="install-heading">
+      <div class="wrap">
+        <h2 id="install-heading">Get started on Mac</h2>
+        <ol class="install-steps"><li><h3><a href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg">Download the installer</a></h3><p>Use a Mac with Apple Silicon running macOS 14 or later.</p></li>
+<li><h3>Drag into Applications</h3><p>Open the DMG and drag Seat into Applications. Eject the disk image, then open the app from Applications.</p></li>
+<li><h3>Connect your library</h3><p>Choose a server and sign in. Select film or TV libraries, then click Add Media Library (添加媒体库). On macOS 15 or later, allow local network access if prompted.</p></li></ol>
+        <div class="install-help">
+          <details>
+            <summary>What if macOS can’t verify the developer?</summary>
+            <div>
+              <p>This release is ad-hoc signed and has not been notarized by Apple. Check that the installer came from Seat’s GitHub releases and verify it using the steps below. If you trust the source and the checksum matches, choose Open Anyway for Seat in System Settings → Privacy &amp; Security.</p>
+              <a href="https://support.apple.com/en-us/102445">Apple’s guide to opening apps</a>
+            </div>
+          </details>
+          <details>
+            <summary>How do I verify the installer?</summary>
+            <div>
+              <a href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg.sha256">Download the SHA-256 checksum</a>
+              <p>Save the DMG and checksum file in the same folder. Open Terminal there and run the command below. Look for OK. If verification fails, don’t open the installer.</p>
+              <pre><code>shasum -a 256 -c Seat-0.1.4-arm64.dmg.sha256</code></pre>
+              <p>DMG SHA-256<br><code class="digest">8481749f95760f19460c0ebca476d0b31b6462ef0d46880a7e842a2f44ef1418</code></p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+    <section id="faq" class="faq wrap" aria-labelledby="faq-heading">
+      <div><h2 id="faq-heading">FAQ</h2><a href="https://github.com/leonthinking/Seat/issues">Report an issue on GitHub ↗</a></div>
+      <div><details><summary>Does Seat include any films?</summary><p>Seat is a free, open-source player for libraries you have access to. Screenshots show Seat in Chinese with an offline demo library. The fictional titles aren’t included in the download.</p></details>
+<details><summary>Why can’t I connect to my server?</summary><p>Open the same address in a browser on your Mac. Check the port and account. Use HTTP only on trusted local networks and HTTPS for remote access. For local connections on macOS 15 or later, allow Seat in System Settings → Privacy &amp; Security → Local Network.</p></details>
+<details><summary>What if playback stutters away from home?</summary><p>Check that your server is reachable remotely. On Emby or Jellyfin, try Compatibility mode if your account allows transcoding. Check the server load and upload speed if playback still stalls.</p></details>
+<details><summary>Can I open an SMB or WebDAV folder?</summary><p>Seat connects to media servers. To use a file share, first add its films to a supported media service on your NAS.</p></details>
+<details><summary>Which features require Direct Play?</summary><p>Picture in Picture, timeline thumbnails and AI subtitles need the original file on your Mac. If you’re watching a transcoded HLS stream, switch to Direct Play (本地原画) on the details page.</p></details>
+<details><summary>How do I check for updates?</summary><p>Press ⌘, and open About in Settings. Check for a stable update, then follow the link to GitHub to download it.</p></details>
+<details><summary>What should I include in a bug report?</summary><p>For playback or sync issues, check the local error log. Include your macOS and Seat versions, Mac chip, server type and steps to reproduce. Remove private titles, server addresses, account details and tokens before posting.</p></details></div>
+    </section>
+  </main>
+  <dialog class="viewer" aria-label="Seat · Demo library · Chinese interface">
+    <header><span data-demo-title="Seat v0.1.4 · Direct Play">Seat · Demo library · Chinese interface</span><button class="close" aria-label="Close"><svg class="icon icon-close" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></header>
+    <a href="/assets/library.webp" target="_blank" rel="noopener" aria-label="Full size"><img src="/assets/library.webp" alt=""><span>Full size ↗</span></a>
+    <div>
+      <button class="prev" aria-label="Previous"><svg class="icon icon-prev" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg></button>
+      <span aria-live="polite"></span>
+      <button class="next" aria-label="Next"><svg class="icon icon-next" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg></button>
+    </div>
+  </dialog>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <a class="brand" href="/en/" aria-label="Seat home"><img src="/assets/mark.png?v=2f358c0ac633" width="40" height="40" alt=""><span>Seat</span></a>
+      <nav class="footer-links" aria-label="Project links">
+        <a href="https://github.com/leonthinking/Seat/blob/v0.1.4/LICENSE">GPL-3.0-or-later</a>
+        <a href="https://github.com/leonthinking/Seat">GitHub</a>
+        <a href="https://github.com/leonthinking/Seat/tree/v0.1.4">View source</a>
+        <a href="https://github.com/leonthinking/Seat/releases/tag/v0.1.4">Release notes</a>
+      </nav>
+      <a class="button button-primary" href="https://github.com/leonthinking/Seat/releases/download/v0.1.4/Seat-0.1.4-arm64.dmg"><svg class="icon icon-download" aria-hidden="true" focusable="false" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11m-4-4 4 4 4-4M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15"/></svg>Download for Mac</a>
+    </div>
+  </footer>
+</body>
+</html>

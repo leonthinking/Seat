@@ -1,0 +1,23 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "redirects": [
+    {
+      "source": "/",
+      "has": [{ "type": "host", "value": "seatsix-mac\\.vercel\\.app" }],
+      "destination": "https://seat-mac.vercel.app/",
+      "permanent": true
+    },
+    {
+      "source": "/en/",
+      "has": [{ "type": "host", "value": "seatsix-mac\\.vercel\\.app" }],
+      "destination": "https://seat-mac.vercel.app/en/",
+      "permanent": true
+    },
+    {
+      "source": "/:path*",
+      "has": [{ "type": "host", "value": "seatsix-mac\\.vercel\\.app" }],
+      "destination": "https://seat-mac.vercel.app/:path*",
+      "permanent": true
+    }
+  ]
+}
