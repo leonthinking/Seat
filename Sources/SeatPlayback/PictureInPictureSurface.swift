@@ -17,6 +17,8 @@ enum PictureInPictureSurface {
               CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
               let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
               let cgl = context.cglContextObj else { throw LocalPlaybackError.noVideoFrame }
+        guard CGLLockContext(cgl) == kCGLNoError else { throw LocalPlaybackError.noVideoFrame }
+        defer { CGLUnlockContext(cgl) }
         context.makeCurrentContext()
         defer { NSOpenGLContext.clearCurrentContext() }
         let target = GLenum(GL_TEXTURE_RECTANGLE)

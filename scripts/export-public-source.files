@@ -125,6 +125,7 @@ Sources/SeatPlayback/PlaybackCache.swift
 Sources/SeatPlayback/PlaybackPreviewInput.swift
 Sources/SeatPlayback/PlaybackPreviewSession.swift
 Sources/SeatPlayback/PlaybackRate.swift
+Sources/SeatPlayback/PlaybackRenderer.swift
 Sources/SeatPlayback/SubtitleAudioExtractor.swift
 Sources/SeatPlayback/SubtitlePresentation.swift
 Sources/SeatProbe/LibraryCatalogProbe.swift

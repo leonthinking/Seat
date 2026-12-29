@@ -87,6 +87,13 @@ final class LocalPlaybackEngineTests: XCTestCase {
         XCTAssertGreaterThan(frame.nonBlackPixelCount, 1000)
         XCTAssertEqual(frame.sampleSHA256.count, 64)
         XCTAssertEqual(engine.snapshot.videoCodec, "hevc")
+        #if arch(arm64)
+        if ProcessInfo.processInfo.environment["SEAT_EXPECTED_SDK"] != nil {
+            // The release SDK on a physical Apple Silicon Mac supports
+            // importing Main 10 decoder surfaces without a CPU download.
+            XCTAssertEqual(engine.snapshot.hardwareDecoder, "videotoolbox")
+        }
+        #endif
         XCTAssertEqual(engine.snapshot.audioCodec, "ac3")
         XCTAssertEqual(engine.snapshot.audioSampleRate, 48000)
         engine.play()

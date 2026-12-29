@@ -60,6 +60,58 @@ final class MediaAdjustmentTests: XCTestCase {
         XCTAssertEqual(try MediaAdjustment.equalizer(2).option(0, previous: previous).1, "")
     }
 
+    func testMirrorChangesActualPixelsAcrossHardwareFormatsAndSoftwarePlayback() async throws {
+        _ = NSApplication.shared
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+
+        // Acknowledging a vf command does not prove that the filter accepted
+        // the decoder's pixel format. Check the four quadrants of the result.
+        func verify(_ mirror: Int, file: StaticString = #filePath, line: UInt = #line) throws {
+            let image = try engine.captureFrameImage()
+            let bytes = try XCTUnwrap(image.dataProvider?.data) as Data
+            let colors = [[true, false, false], [false, false, true], [false, true, false], [true, true, true]]
+            for i in 0..<4 {
+                let x = (1 + (i % 2) * 2) * image.width / 4
+                let y = (1 + (i / 2) * 2) * image.height / 4
+                let offset = image.bytesPerRow * y + 4 * x
+                let actual = bytes[offset..<(offset + 3)].map { $0 > 128 }
+                XCTAssertEqual(actual, colors[i ^ mirror], "Quadrant \(i), mirror \(mirror)", file: file, line: line)
+            }
+        }
+
+        for codec in ["libx264", "libx265", "ffv1"] {
+            let url = dir.appendingPathComponent("\(codec).mkv")
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            let quadrants = "color=red:size=192x128:rate=24,drawbox=96:0:96:64:blue:fill," +
+                "drawbox=0:64:96:64:lime:fill,drawbox=96:64:96:64:white:fill"
+            var args = ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", quadrants, "-t", "2", "-c:v", codec]
+            if codec == "libx265" { args += ["-pix_fmt", "yuv420p10le", "-x265-params", "log-level=error:pools=1"] }
+            process.arguments = args + [url.path]
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+            try await engine.load(url: url, startSeconds: 0.5)
+            try verify(codec == "libx264" ? 0 : 1)
+            for mode in [2, 3, 0, 1] {
+                let before = try engine.captureFrameEvidence().sampleSHA256
+                try await engine.adjust(.mirror, to: Double(mode))
+                let deadline = ContinuousClock.now + .seconds(1)
+                while try engine.captureFrameEvidence().sampleSHA256 == before, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                XCTAssertTrue(engine.snapshot.paused)
+                XCTAssertEqual(engine.snapshot.seconds, 0.5, accuracy: 0.1)
+                try verify(mode)
+            }
+        }
+    }
+
     func testVideoBrightnessReallyChangesPausedFrameAndResetRestoresIt() async throws {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
