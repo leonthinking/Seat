@@ -10,6 +10,17 @@ struct RecoveryPoint: Codable, Identifiable {
     var ticks: Int64
     var updatedAt: Date
     var confirmed: Bool
+    // Older snapshots contain only an item-wide bookmark.
+    var edition: FilmPlaybackIdentity?
+
+    func matchingEdition(in item: MediaItem, connection: ServerConnection) -> String? {
+        guard confirmed, ticks > 0, item.userData.resumePositionTicks == ticks,
+              let edition, edition == FilmPlaybackIdentity(connection: connection, itemID: item.id,
+                                                           mediaSourceID: edition.mediaSourceID),
+              MediaDetailInformation.versionIndex(id: edition.mediaSourceID, sources: item.mediaSources) != nil
+        else { return nil }
+        return edition.mediaSourceID
+    }
 }
 
 /// A server mutation may succeed even when its response is lost. Persist its scope

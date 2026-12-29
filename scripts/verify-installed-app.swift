@@ -6,7 +6,9 @@ enum InstallError: Error {
     case arguments, unexpectedBundle, missingWindow, failedToQuit
 }
 
+#if !SEAT_COLD_RESUME
 @main
+#endif
 struct InstalledAppCheck {
     @MainActor
     static func main() async throws {
@@ -29,6 +31,15 @@ struct InstalledAppCheck {
         options.environment = ["CFFIXED_USER_HOME": profile.path]
         let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: options)
         defer { if !app.isTerminated { app.terminate() } }
+        try await verifyWindow(app, at: appURL)
+        guard app.terminate() else { throw InstallError.failedToQuit }
+        for _ in 0..<100 where !app.isTerminated { try await Task.sleep(for: .milliseconds(100)) }
+        guard app.isTerminated else { throw InstallError.failedToQuit }
+        print("Installed Seat opened a native window in five consecutive observations and quit normally.")
+    }
+
+    @MainActor
+    static func verifyWindow(_ app: NSRunningApplication, at appURL: URL) async throws {
         guard app.bundleURL?.resolvingSymlinksInPath().path == appURL.resolvingSymlinksInPath().path else {
             throw InstallError.unexpectedBundle
         }
@@ -49,9 +60,5 @@ struct InstalledAppCheck {
             if consecutive == 5 { break }
         }
         guard consecutive == 5 else { throw InstallError.missingWindow }
-        guard app.terminate() else { throw InstallError.failedToQuit }
-        for _ in 0..<100 where !app.isTerminated { try await Task.sleep(for: .milliseconds(100)) }
-        guard app.isTerminated else { throw InstallError.failedToQuit }
-        print("Installed Seat opened a native window in five consecutive observations and quit normally.")
     }
 }

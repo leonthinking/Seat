@@ -38,13 +38,14 @@ SECTIONS = {"1": "测试电影", "2": "测试剧集"}
 PLAYABLE = ("101", "211", "212")
 
 
-def generate(directory):
+def generate(directory, *, durations=None):
     # Distinct hue and audio frequency let a human distinguish playback targets.
     for index, key in enumerate(PLAYABLE):
+        duration = (durations or {}).get(key, DURATION)
         subprocess.run([
             "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
-            f"testsrc=size=640x360:rate=15:duration={DURATION},format=yuv420p,hue=h={index * 100}",
-            "-f", "lavfi", "-i", f"sine=frequency={440 + index * 110}:sample_rate=48000:duration={DURATION}",
+            f"testsrc=size=640x360:rate=15:duration={duration},format=yuv420p,hue=h={index * 100}",
+            "-f", "lavfi", "-i", f"sine=frequency={440 + index * 110}:sample_rate=48000:duration={duration}",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "30", "-movflags", "+faststart",
             "-c:a", "aac", "-b:a", "64k", str(directory / f"{key}.mp4"),
         ], check=True)
@@ -313,9 +314,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def serve(kind, directory, paced=False):
+def serve(kind, directory, paced=False, *, catalog_type=Catalog):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        server.catalog = Catalog(kind)
+        server.catalog = catalog_type(kind)
         server.directory = directory
         server.paced = paced
         thread = Thread(target=server.serve_forever, daemon=True)
