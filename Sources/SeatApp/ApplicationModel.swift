@@ -3296,10 +3296,16 @@ final class ApplicationModel: ObservableObject {
                     displayError("服务器返回的内容与所选条目不符，请刷新后重试。")
                     return
                 }
-                let fresh = Self.preservingKnownPlaybackMetadata(in: response, from: target)
-                // With no declared versions, PlaybackInfo can still negotiate.
-                // With a declared but unusable cut, preserve the active player.
-                if fresh.requiresExplicitPlaybackVersion {
+                var fresh = Self.preservingKnownPlaybackMetadata(in: response, from: target)
+                // Never infer an edition from the order of sources or a cached tile.
+                let bookmark = !fromBeginning && target.type == "Movie"
+                    ? recovery(for: target.id, connection: connection) : nil
+                let previous = bookmark?.edition
+                let pinned = previous != nil && previous?.connectionID == connection.id
+                let restored = pinned ? bookmark?.matchingEdition(in: response, connection: connection) : nil
+                if pinned && response.mediaSources.isEmpty { fresh.requiresVersionReadback = true }
+                if restored == nil && (fresh.requiresExplicitPlaybackVersion ||
+                    (pinned && previous?.mediaSourceID != fresh.mediaSources.first?.id)) {
                     showDetail(fresh, preflighted: true)
                     if let sequence { detailEpisodeSequence = sequence }
                     detailStartsFromBeginning = fromBeginning
@@ -3309,7 +3315,7 @@ final class ApplicationModel: ObservableObject {
                 // metadata adds another version; the playback planner must not
                 // silently choose a different timeline.
                 let previousPlaybackGeneration = playbackGeneration
-                requestPlayback(fresh, mediaSourceID: fresh.mediaSources.first?.id, fromBeginning: fromBeginning,
+                requestPlayback(fresh, mediaSourceID: restored ?? fresh.mediaSources.first?.id, fromBeginning: fromBeginning,
                                 resolvedSequence: sequence, openingScreen: openingScreen)
                 if launchingPlayback, playbackGeneration != previousPlaybackGeneration {
                     resumePlaybackIntent = playbackGeneration
@@ -3539,6 +3545,12 @@ final class ApplicationModel: ObservableObject {
             guard isCurrent() else { return }
             guard Self.matchesPlaybackTarget(item, response: response, sequence: sequence) else { throw MediaServerError.invalidResponse }
             let full = Self.preservingEpisodeIdentity(in: response, from: item)
+            // Progress or editions may have changed while stopping the old player.
+            if resumePlaybackIntent == requestID, item.type == "Movie", item.mediaSources.count > 1,
+               recovery(for: item.id, connection: connection)?.matchingEdition(in: full, connection: connection) != mediaSourceID {
+                showDetail(Self.preservingKnownPlaybackMetadata(in: full, from: item), preflighted: true)
+                return
+            }
             var context = sequence
             if full.type == "Episode", context == nil, let seriesID = full.seriesID {
                 // Navigation is optional: a server without a usable series index can still play this episode.
@@ -3639,10 +3651,11 @@ final class ApplicationModel: ObservableObject {
         }
         do {
             let api = try client(for: connection)
+            let edition = item.type == "Movie" && item.mediaSources.count > 1 ? mediaSourceID : nil
             let controller = NativePlaybackController(item: item, connection: connection, client: api,
                 mediaSourceID: mediaSourceID, applicationPreferences: playbackDefaults,
                 diagnostics: diagnostics) { [weak self] ticks, confirmed in
-                self?.saveRecovery(item: item.id, connection: connection, ticks: ticks, confirmed: confirmed) ?? false
+                self?.saveRecovery(item: item.id, connection: connection, ticks: ticks, confirmed: confirmed, mediaSourceID: edition) ?? false
             }
             controller.preferenceAccess = playbackPreferencesAccess(item: item.id, connection: connection)
             bindControlLayout(to: controller)
@@ -3834,8 +3847,11 @@ final class ApplicationModel: ObservableObject {
         })
     }
     @discardableResult
-    func saveRecovery(item: String, connection: ServerConnection, ticks: Int64, confirmed: Bool) -> Bool {
+    func saveRecovery(item: String, connection: ServerConnection, ticks: Int64, confirmed: Bool, mediaSourceID: String? = nil) -> Bool {
         var point = RecoveryPoint(serverID: connection.serverID, userID: connection.userID, itemID: item, ticks: max(0,ticks), updatedAt: Date(), confirmed: confirmed)
+        if let mediaSourceID {
+            point.edition = FilmPlaybackIdentity(connection: connection, itemID: item, mediaSourceID: mediaSourceID)
+        }
         var candidate = saved
         candidate.recovery.removeAll { $0.id == point.id }
         candidate.recovery.append(point)

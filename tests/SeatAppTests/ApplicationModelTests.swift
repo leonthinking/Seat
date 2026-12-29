@@ -1778,6 +1778,57 @@ final class ApplicationModelTests: XCTestCase {
         XCTAssertEqual(launchedTicks, 0)
     }
 
+    func testColdResumeRequiresMatchingConfirmedEditionOnBothReads() async throws {
+        let server = connection(), vault = TestCredentialVault()
+        vault.tokens[server.id] = "fixture"
+        let ticks: Int64 = 121_333_333
+        let cuts = ["cut-a", "cut-b"]
+        for scenario in ["reordered", "unconfirmed", "otherConnection", "missing", "duplicate",
+                         "changed", "changedDuringPreparation", "removedDuringPreparation", "omitted", "restart"] {
+            let transport = session(), reads = RequestLog()
+            defer { transport.invalidateAndCancel(); ModelURLProtocol.handler = nil }
+            let original = MemoryApplicationStorage(configured(server))
+            var owner = server
+            if scenario == "otherConnection" { owner.id = UUID() }
+            let initial = makeModel(storage: original, vault: vault, session: transport)
+            XCTAssertTrue(initial.saveRecovery(item: "movie", connection: owner, ticks: ticks,
+                                               confirmed: scenario != "unconfirmed", mediaSourceID: "cut-b"))
+            await initial.shutdown()
+            let data = try JSONEncoder().encode(original.value)
+            let storage = MemoryApplicationStorage(try JSONDecoder().decode(SavedApplication.self, from: data))
+            let summary = item(ticks: ticks)
+            ModelURLProtocol.handler = { _ in
+                let second = reads.append(1) > 1
+                var response = summary
+                var ids = second ? Array(cuts.reversed()) : cuts
+                if scenario == "duplicate" { ids.append("cut-b") }
+                if scenario == "omitted" { ids = [] }
+                if scenario == "missing" || (second && scenario == "removedDuringPreparation") { ids = ["cut-a"] }
+                if scenario == "changed" || (second && scenario == "changedDuringPreparation") {
+                    response["UserData"] = ["PlaybackPositionTicks": ticks + 1]
+                }
+                response["MediaSources"] = ids.map { ["Id": $0] }
+                return .init(body: response)
+            }
+            var launches: [(String?, Int64)] = []
+            let model = makeModel(storage: storage, vault: vault, session: transport, launch: { _, _, _, source, ticks in
+                launches.append((source, ticks))
+            })
+            model.resumeWatching(try decodedItem(ticks: ticks), fromBeginning: scenario == "restart")
+            try await waitUntil(scenario) { model.resumeLoadingID == nil && !model.launchingPlayback }
+            if scenario == "reordered" {
+                XCTAssertEqual(launches.count, 1)
+                XCTAssertEqual(launches.first?.0, "cut-b")
+                XCTAssertEqual(launches.first?.1, ticks)
+            } else {
+                XCTAssertTrue(launches.isEmpty, scenario)
+                XCTAssertNotNil(model.detail, scenario)
+                if scenario == "omitted" { XCTAssertEqual(model.detail?.requiresVersionReadback, true) }
+            }
+            await model.shutdown()
+        }
+    }
+
     func testHomeResumeKeepsSelectedCutAndLatestProgressThroughPlaybackInfo() async throws {
         try await checkHomeResumeWithTwoCuts(selectedCutAvailable: true)
     }

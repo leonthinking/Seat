@@ -27,3 +27,19 @@ class ReleaseDecoderTests(unittest.TestCase):
         with self.assertRaisesRegex(TimeoutError, "seek to 6s while paused"):
             decoder.seek_and_resume(state.get, command, wait)
         self.assertEqual(state["time-pos"], "0.5")
+
+    def test_local_bundle_requires_its_own_versioned_decoder_and_xz(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            images = [folder / name for name in ("libmpv.2.dylib", "libavcodec.63.1.102.dylib",
+                                                "libavformat.63.1.102.dylib", "liblzma.5.dylib")]
+            for path in images:
+                path.touch()
+            images.insert(0, Path("/usr/lib/liblzma.5.dylib"))
+            self.assertEqual(len(decoder.verify_dependencies(folder, images, local=True)), 4)
+            with self.assertRaises(RuntimeError):
+                decoder.verify_dependencies(folder, images)
+            for invalid in (images[:-1], images[1:3], images + [Path("/opt/homebrew/lib/liblzma.5.dylib")]):
+                with self.assertRaises(RuntimeError):
+                    decoder.verify_dependencies(folder, invalid, local=True)

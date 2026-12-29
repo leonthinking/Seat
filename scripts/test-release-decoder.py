@@ -45,7 +45,36 @@ def seek_and_resume(prop, command, wait=wait_for):
          float(prop("time-pos") or 0) > 6.2)
 
 
-def verify(app):
+def verify_dependencies(frameworks, images, local=False):
+    shipped = {p.name for p in frameworks.glob("*.dylib")}
+    seen = set()
+    for path in images:
+        if path.name not in shipped:
+            continue
+        # Local builds ship Homebrew xz alongside macOS's already loaded copy.
+        if local and path == Path("/usr/lib/liblzma.5.dylib"):
+            continue
+        if path.resolve() != (frameworks / path.name).resolve():
+            raise RuntimeError(f"Loaded dependency outside app: {path}")
+        seen.add(path.name)
+    required = {"libmpv.2.dylib", "libavcodec.63.dylib", "libavformat.63.dylib"}
+    if local:
+        # Homebrew uses the full minor and patch version in the install name.
+        import re
+        for name in ("libavcodec", "libavformat"):
+            matches = [p for p in seen if re.fullmatch(name + r"\.63(?:\.\d+\.\d+)?\.dylib", p)]
+            if len(matches) != 1:
+                raise RuntimeError(f"Missing or ambiguous bundled {name}")
+            required.remove(name + ".63.dylib")
+            required.add(matches[0])
+        if "liblzma.5.dylib" in shipped:
+            required.add("liblzma.5.dylib")
+    if not required <= seen:
+        raise RuntimeError("Could not verify the active mpv/FFmpeg libraries")
+    return seen
+
+
+def verify(app, local=False):
     frameworks = (app / "Contents/Frameworks").resolve(strict=True)
     library = c.CDLL(str(frameworks / "libmpv.2.dylib"))
     handle, string = c.c_void_p, c.c_char_p
@@ -94,16 +123,7 @@ def verify(app):
         dyld = c.CDLL(None)
         count = function(dyld, "_dyld_image_count", c.c_uint32)()
         image_name = function(dyld, "_dyld_get_image_name", string, c.c_uint32)
-        shipped = {p.name for p in frameworks.glob("*.dylib")}
-        seen = set()
-        for index in range(count):
-            path = Path(image_name(index).decode())
-            if path.name in shipped:
-                if path.resolve() != (frameworks / path.name).resolve():
-                    raise RuntimeError(f"Loaded dependency outside app: {path}")
-                seen.add(path.name)
-        if not {"libmpv.2.dylib", "libavcodec.63.dylib", "libavformat.63.dylib"} <= seen:
-            raise RuntimeError("Could not verify the active mpv/FFmpeg libraries")
+        seen = verify_dependencies(frameworks, (Path(image_name(i).decode()) for i in range(count)), local)
         print(f"Decoded a 160×90 HEVC frame and AC-3 audio after seeking to 6s ({len(seen)} bundled libraries).")
     finally:
         destroy(player)
@@ -112,4 +132,6 @@ def verify(app):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
-    verify(parser.parse_args().app)
+    parser.add_argument("--local", action="store_true", help="Check a build-app.sh --local Homebrew bundle")
+    options = parser.parse_args()
+    verify(options.app, options.local)
