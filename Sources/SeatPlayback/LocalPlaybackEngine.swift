@@ -51,6 +51,7 @@ public struct LocalPlaybackSnapshot: Equatable, Sendable {
     public var audioSampleRate: Int?
     public var audioChannels: Int?
     public var inputBytesPerSecond: Double = 0
+    public fileprivate(set) var statistics: PlaybackStatistics?
     public var audioPTS: Double?
     public var audioOutput: String?
     public var hardwareDecoder: String?
@@ -175,6 +176,12 @@ public final class LocalPlaybackEngine {
     private let resources: MPVResources
     private let surface: MPVVideoView
     private var pollTask: Task<Void, Never>?
+    private var cacheSettings = PlaybackCacheSettings()
+    private var cachePolicy = PlaybackCachePolicy()
+    private var memoryPressure: PlaybackCachePolicy.Pressure = .normal
+    private var pressureSource: DispatchSourceMemoryPressure?
+    private var nextStatisticsTime = 0.0
+    private var acceptsStatistics = false
     private var generation: UInt64 = 0
     private var seekGeneration: UInt64 = 0
     private var restarts: UInt64 = 0
@@ -221,6 +228,7 @@ public final class LocalPlaybackEngine {
             ("pause", "yes"), ("idle", "yes"), ("keep-open", "yes"),
             ("speed", "1"), ("audio-pitch-correction", "yes"),
             ("hr-seek", "yes"), ("network-timeout", "20"), ("cache", "yes"),
+            ("cache-on-disk", "no"), ("cache-secs", "30"), ("cache-pause-initial", "no"),
             ("demuxer-max-bytes", "64MiB"), ("demuxer-max-back-bytes", "16MiB"),
             ("demuxer-lavf-o", "protocol_whitelist=[file,http,tcp,crypto]")
         ]
@@ -240,6 +248,14 @@ public final class LocalPlaybackEngine {
             guard let context else { return }
             Unmanaged<RenderNotification>.fromOpaque(context).release()
         })
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        pressureSource = source
+        source.setEventHandler { [weak self] in
+            guard let self, let event = self.pressureSource?.data else { return }
+            self.updateMemoryPressure(event.contains(.critical) ? .critical :
+                                      event.contains(.warning) ? .warning : .normal)
+        }
+        source.activate()
         // A Swift task also runs in command-line probes and async XCTest, where
         // no AppKit run loop is pumping Foundation timers.
         pollTask = Task { @MainActor [weak self] in
@@ -251,7 +267,50 @@ public final class LocalPlaybackEngine {
         }
     }
 
-    deinit { pollTask?.cancel(); resources.close() }
+    deinit { pressureSource?.cancel(); pollTask?.cancel(); resources.close() }
+
+    public func updateCacheSettings(_ settings: PlaybackCacheSettings) {
+        guard cacheSettings != settings.normalized else { return }
+        cacheSettings = settings.normalized
+        nextStatisticsTime = 0
+    }
+
+    func updateMemoryPressure(_ pressure: PlaybackCachePolicy.Pressure) {
+        memoryPressure = pressure
+        nextStatisticsTime = 0
+    }
+
+    private func invalidateStatistics() {
+        // An old batch can finish after a seek or replacement. The bridge
+        // refuses a second batch until every old reply has been consumed.
+        acceptsStatistics = false
+        snapshot.statistics = nil
+        nextStatisticsTime = 0
+    }
+
+    private func updateStatistics(_ handle: OpaquePointer) {
+        guard acceptsStatistics, snapshot.loaded, !loading, !snapshot.seeking,
+              !snapshot.ended, snapshot.failure == nil else { return }
+        acceptsStatistics = false
+        let sample = seat_mpv_last_statistics(handle)
+        let average = snapshot.duration.flatMap { duration -> Double? in
+            let bps = sample.file_bytes * 8 / duration
+            return bps.isFinite && bps > 0 ? bps : nil
+        }
+        var packetRate: Double?
+        if sample.video_bps > 0 {
+            packetRate = sample.video_bps + max(0, sample.audio_bps)
+        } else if sample.buffered_seconds >= 2, sample.forward_bytes > 0 {
+            packetRate = sample.forward_bytes * 8 / sample.buffered_seconds
+        }
+        let plan = cachePolicy.plan(settings: cacheSettings, speed: snapshot.playbackRate, pressure: memoryPressure,
+                                    averageBitrate: average, packetBitrate: packetRate,
+                                    now: ProcessInfo.processInfo.systemUptime)
+        if sample.max_bytes != Double(plan.bytes) || abs(sample.max_seconds - plan.seconds) > 0.001 {
+            seat_mpv_set_cache_limits(handle, plan.bytes, plan.seconds)
+        }
+        snapshot.statistics = PlaybackStatistics(sample, averageBitrate: average, plan: plan)
+    }
 
     public static func validate(url: URL) throws {
         guard ["http", "file"].contains(url.scheme?.lowercased() ?? ""), [url.user, url.password].allSatisfy({ $0 == nil }),
@@ -269,7 +328,7 @@ public final class LocalPlaybackEngine {
         return min(seconds, max(0, duration - 0.05))
     }
 
-    public func load(url: URL, startSeconds: Double = 0) async throws {
+    public func load(url: URL, startSeconds: Double = 0, estimatedBitrate: Double? = nil) async throws {
         try Self.validate(url: url)
         _ = try Self.boundedTime(startSeconds, duration: nil)
         guard let handle = resources.handle else { throw LocalPlaybackError.closed }
@@ -277,6 +336,8 @@ public final class LocalPlaybackEngine {
         seekGeneration &+= 1
         let operation = generation
         loading = true
+        invalidateStatistics()
+        cachePolicy = PlaybackCachePolicy()
         defer {
             if operation == generation {
                 loading = false
@@ -304,6 +365,13 @@ public final class LocalPlaybackEngine {
         try await wait(operation: operation) { self.stopReplies > stoppedBefore && self.flag("idle-active") }
         let presentation = snapshot.subtitlePresentation
         let playbackRate = snapshot.playbackRate
+        // A full, paused demuxer does not read again until playback consumes
+        // a packet. Seed its first read from this edition, then use measured
+        // data without interrupting playback or waiting for the cache to fill.
+        let initial = cachePolicy.plan(settings: cacheSettings, speed: playbackRate, pressure: memoryPressure,
+                                       averageBitrate: nil, packetBitrate: estimatedBitrate,
+                                       now: ProcessInfo.processInfo.systemUptime)
+        seat_mpv_set_cache_limits(handle, initial.bytes, initial.seconds)
         snapshot = LocalPlaybackSnapshot()
         // mpv options belong to the engine and survive replacing its media.
         snapshot.subtitlePresentation = presentation
@@ -395,6 +463,7 @@ public final class LocalPlaybackEngine {
         let operation = generation
         let restart = restarts
         defer { if seekGeneration == seekOperation { snapshot.seeking = false } }
+        invalidateStatistics()
         snapshot.seeking = true
         snapshot.ended = false
         let command: UInt64?
@@ -696,6 +765,9 @@ public final class LocalPlaybackEngine {
     public func shutdown() {
         generation &+= 1
         seekGeneration &+= 1
+        pressureSource?.cancel()
+        pressureSource = nil
+        invalidateStatistics()
         pollTask?.cancel(); pollTask = nil
         onChange = nil
         onPictureInPictureFrame = nil
@@ -854,6 +926,7 @@ public final class LocalPlaybackEngine {
             case 6: snapshot.playbackError = .closed
             case 8: stopReplies &+= 1
             case 9: snapshot.chapters = readChapters()
+            case 10: updateStatistics(handle)
             default: break
             }
         }
@@ -870,6 +943,18 @@ public final class LocalPlaybackEngine {
         snapshot.audioPitchCorrectionEnabled = flag("audio-pitch-correction")
         snapshot.buffering = snapshot.failure == nil && (!snapshot.loaded || flag("paused-for-cache"))
         snapshot.ended = (!afterSeek && snapshot.ended) || flag("eof-reached")
+        if snapshot.loaded, !loading, !snapshot.seeking, !snapshot.ended, snapshot.failure == nil {
+            let now = ProcessInfo.processInfo.systemUptime
+            if snapshot.buffering, !old.buffering, !snapshot.paused, !afterSeek, !flag("seeking"),
+               cacheSettings.mode == .smart, cacheSettings.extendOnStalls {
+                cachePolicy.recordStall(at: now)
+                nextStatisticsTime = 0
+            }
+            if now >= nextStatisticsTime, seat_mpv_request_statistics(handle) != 0 {
+                acceptsStatistics = true
+                nextStatisticsTime = now + 0.5
+            }
+        }
         snapshot.videoWidth = Int(min(32768, max(0, number("video-params/w"))))
         snapshot.videoHeight = Int(min(32768, max(0, number("video-params/h"))))
         let aspectRatio = number("video-out-params/aspect")

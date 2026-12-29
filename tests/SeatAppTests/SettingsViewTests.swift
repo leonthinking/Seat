@@ -496,6 +496,10 @@ final class SettingsViewTests: XCTestCase {
         custom.hideUnwatchedEpisodeOverview = true
         custom.autoPlayNextEpisode = false
         custom.preloadNextEpisode = true
+        custom.playbackCache.mode = .custom
+        custom.playbackCache.customMiB = 336
+        custom.playbackCache.extendOnStalls = false
+        custom.suspendPreviewsWhenBuffering = false
         custom.showSeekPreviews = false
         custom.controlLayout = .init(order: [.audio, .volume], hidden: [.rate], showSeeking: false)
         custom.rememberVolume = false
@@ -553,6 +557,8 @@ final class SettingsViewTests: XCTestCase {
             XCTAssertEqual(actual.hideUnwatchedEpisodeOverview, page == .general ? defaults.hideUnwatchedEpisodeOverview : custom.hideUnwatchedEpisodeOverview)
             XCTAssertEqual(actual.autoPlayNextEpisode, page == .playback ? defaults.autoPlayNextEpisode : custom.autoPlayNextEpisode)
             XCTAssertEqual(actual.preloadNextEpisode, resetDecoderPlayback ? defaults.preloadNextEpisode : custom.preloadNextEpisode)
+            XCTAssertEqual(actual.playbackCache, resetDecoderPlayback ? defaults.playbackCache : custom.playbackCache)
+            XCTAssertEqual(actual.suspendPreviewsWhenBuffering, resetDecoderPlayback)
             XCTAssertEqual(actual.showSeekPreviews, resetDecoderControls ? defaults.showSeekPreviews : custom.showSeekPreviews)
             XCTAssertEqual(actual.controlLayout, resetDecoderControls ? defaults.controlLayout : custom.controlLayout)
             XCTAssertEqual(actual.rememberVolume, page == .playback ? defaults.rememberVolume : custom.rememberVolume)
@@ -586,9 +592,66 @@ final class SettingsViewTests: XCTestCase {
             XCTAssertEqual(options.controlsHideDelay, 8)
             XCTAssertFalse(options.autoPlayNextEpisode)
             XCTAssertFalse(options.preloadNextEpisode)
+            XCTAssertEqual(options.playbackCache, PlaybackCacheSettings())
+            XCTAssertTrue(options.suspendPreviewsWhenBuffering)
             XCTAssertTrue(options.showSeekPreviews)
             XCTAssertEqual(options.controlLayout, PlaybackControlLayout())
         }
+    }
+
+    func testCacheControlsPersistOnlyValidChangesAndStayOutOfSystemPlayer() async throws {
+        let corrupted = Data(#"{"playbackCache":{"mode":"other","customMiB":200000,"extendOnStalls":false},"rememberVolume":false}"#.utf8)
+        let restored = try JSONDecoder().decode(ApplicationPreferences.self, from: corrupted)
+        XCTAssertEqual(restored.playbackCache.mode, .smart)
+        XCTAssertEqual(restored.playbackCache.customMiB, 256)
+        XCTAssertFalse(restored.playbackCache.extendOnStalls)
+        XCTAssertFalse(restored.rememberVolume)
+        let app = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(attribute) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: attribute)
+        defer { app.accessibilitySetValue(previous, forAttribute: attribute) }
+        let storage = SettingsFixtureStorage()
+        let model = makeModel(storage: storage)
+        let host = makeHost(SettingsPageView(model: model, page: .playback).background(Color(nsColor: .windowBackgroundColor)),
+                            size: NSSize(width: 604, height: 850))
+        defer { host.window.contentViewController = nil; host.window.close() }
+        host.window.appearance = NSAppearance(named: .darkAqua)
+        host.window.animationBehavior = .none
+        host.window.orderFront(nil)
+        let view = host.controller.view
+        let mode = ApplicationPreferenceBinding.value(\.playbackCache.mode, model: model)
+        var previewHeight: CGFloat?
+        for choice in PlaybackCacheSettings.Mode.allCases {
+            mode.wrappedValue = choice
+            try await settle(view)
+            var previewFrame: NSRect?
+            let ids = accessibilityIdentifiers(in: view) { id, element in
+                if id == "settings-cache-suspend-preview" { previewFrame = (element as AnyObject).accessibilityFrame?() }
+            }
+            let local = LocalPlaybackEngine.isAvailable
+            XCTAssertEqual(ids.contains("settings-cache-mode"), local)
+            XCTAssertEqual(ids.contains("settings-cache-extend"), local && choice == .smart)
+            XCTAssertEqual(ids.contains("settings-cache-limit"), local && choice == .custom)
+            XCTAssertEqual(ids.contains("settings-cache-suspend-preview"), local)
+            if local {
+                let frame = try XCTUnwrap(previewFrame)
+                XCTAssertFalse(frame.isEmpty)
+                if let previewHeight {
+                    XCTAssertEqual(frame.height, previewHeight, accuracy: 1, "The \(choice) size control must not wrap the preview checkbox")
+                } else {
+                    previewHeight = frame.height
+                }
+            }
+            XCTAssertEqual(storage.value.applicationPreferences.playbackCache.mode, choice)
+            try savePreviewIfRequested(view, name: "cache-settings-\(choice.rawValue)")
+        }
+        let size = ApplicationPreferenceBinding.value(\.playbackCache.customMiB, model: model)
+        size.wrappedValue = 224
+        storage.failSaving = true
+        size.wrappedValue = 512
+        XCTAssertEqual(size.wrappedValue, 224)
+        XCTAssertEqual(storage.value.applicationPreferences.playbackCache.customMiB, 224)
     }
 
     func testPlayerLayoutRejectsStaleWindowsAndMergesOnlyOnSuccessfulSave() async throws {
@@ -769,6 +832,15 @@ final class SettingsViewTests: XCTestCase {
             XCTAssertEqual(window.frame.maxY, original.maxY)
             XCTAssertEqual(window.title, "设置")
             XCTAssertEqual(document.frame.height, scroll.contentView.bounds.height, accuracy: 1)
+            if SettingsPage.availablePages[i] == .playback, LocalPlaybackEngine.isAvailable {
+                let mode = ApplicationPreferenceBinding.value(\.playbackCache.mode, model: model)
+                for choice in PlaybackCacheSettings.Mode.allCases.reversed() {
+                    mode.wrappedValue = choice
+                    try await settle(host.view)
+                    XCTAssertEqual(window.frame.maxY, original.maxY, "Changing \(choice) moved the settings toolbar")
+                    XCTAssertEqual(document.frame.height, scroll.contentView.bounds.height, accuracy: 1)
+                }
+            }
         }
         XCTAssertGreaterThan(Set(heights.values).count, 1)
         XCTAssertEqual(window.frame.height, original.height, accuracy: 1)

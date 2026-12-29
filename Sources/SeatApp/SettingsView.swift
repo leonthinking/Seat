@@ -57,6 +57,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
             result.autoPlayNextEpisode = defaults.autoPlayNextEpisode
             if LocalPlaybackEngine.isAvailable {
                 result.preloadNextEpisode = defaults.preloadNextEpisode
+                result.playbackCache = defaults.playbackCache
+                result.suspendPreviewsWhenBuffering = defaults.suspendPreviewsWhenBuffering
                 result.seekBackwardSeconds = defaults.seekBackwardSeconds
                 result.seekForwardSeconds = defaults.seekForwardSeconds
             }
@@ -374,16 +376,52 @@ struct SettingsPageView: View {
                 }
             }
             if LocalPlaybackEngine.isAvailable {
-                Section {
-                    secondsPicker("快退步长", value: preference(\.seekBackwardSeconds), choices: [5, 10, 15, 30, 60])
-                        .accessibilityIdentifier("settings-seek-backward")
-                    secondsPicker("快进步长", value: preference(\.seekForwardSeconds), choices: [5, 10, 15, 30, 60])
-                        .accessibilityIdentifier("settings-seek-forward")
-                } header: {
-                    Text("跳转")
-                } footer: {
-                    Text("立即应用于本地播放器的快进、快退按钮和方向键。")
+                cacheAndSeeking
+            }
+        }
+    }
+
+    private var cacheAndSeeking: some View {
+        let settings = model.applicationPreferences.playbackCache
+        return Section {
+            Picker("原画内存缓存", selection: preference(\.playbackCache.mode)) {
+                Text("智能（推荐）").tag(PlaybackCacheSettings.Mode.smart)
+                Text("节省内存（64 MiB）").tag(PlaybackCacheSettings.Mode.economy)
+                Text("大容量（512 MiB）").tag(PlaybackCacheSettings.Mode.large)
+                Text("自定义").tag(PlaybackCacheSettings.Mode.custom)
+            }
+            .accessibilityIdentifier("settings-cache-mode")
+            HStack(spacing: 22) {
+                if settings.mode == .smart {
+                    Toggle("卡顿后临时增加预读", isOn: preference(\.playbackCache.extendOnStalls))
+                        .accessibilityIdentifier("settings-cache-extend")
+                        .help("播放因数据不足而暂停后，接下来两分钟尝试提前读取 60 秒的内容。")
+                } else if settings.mode == .custom {
+                    HStack(spacing: 8) {
+                        Text("预读上限  \(settings.customMiB) MiB").monospacedDigit().accessibilityHidden(true)
+                        Stepper("预读上限", value: preference(\.playbackCache.customMiB),
+                                in: PlaybackCacheSettings.range, step: 16)
+                            .labelsHidden()
+                            .accessibilityIdentifier("settings-cache-limit")
+                            .accessibilityValue("\(settings.customMiB) MiB")
+                    }
+                    .fixedSize()
                 }
+                Toggle("缓冲时暂停加载进度预览图", isOn: preference(\.suspendPreviewsWhenBuffering))
+                    .accessibilityIdentifier("settings-cache-suspend-preview")
+            }
+            secondsPicker("快退步长", value: preference(\.seekBackwardSeconds), choices: [5, 10, 15, 30, 60])
+                .accessibilityIdentifier("settings-seek-backward")
+            secondsPicker("快进步长", value: preference(\.seekForwardSeconds), choices: [5, 10, 15, 30, 60])
+                .accessibilityIdentifier("settings-seek-forward")
+        } header: {
+            Text("缓存与跳转")
+        } footer: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(settings.mode == .smart
+                     ? "按码率和倍速预读约 30 秒，预读上限为 64–512 MiB。内存紧张时会降低上限。"
+                     : "立即应用于原画播放。内存紧张时会降低预读上限，已读入的内容随播放逐步释放。")
+                Text("跳转步长立即应用于原画播放的快进、快退按钮和方向键。")
             }
         }
     }

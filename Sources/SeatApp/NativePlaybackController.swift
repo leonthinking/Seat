@@ -135,6 +135,22 @@ struct EpisodeRecoveryChoice {
 }
 
 extension MediaItem {
+    func playbackVideoStream(for source: MediaSource) -> MediaStream? {
+        let videos = MediaDetailInformation.streams(item: self, source: source).filter { $0.type == "Video" }
+        return videos.count == 1 ? videos.first : nil
+    }
+
+    func initialPlaybackBitrate(for mediaSourceID: String) -> Double? {
+        guard let index = MediaDetailInformation.versionIndex(id: mediaSourceID, sources: mediaSources) else { return nil }
+        let source = mediaSources[index]
+        let duration = source.runTimeTicks ?? (mediaSources.count == 1 ? runTimeTicks : nil)
+        if let bytes = source.size, bytes > 0, let ticks = duration, ticks > 0 {
+            return Double(bytes) * 8 / (Double(ticks) / 10_000_000)
+        }
+        guard let bitrate = playbackVideoStream(for: source)?.bitRate, bitrate > 0 else { return nil }
+        return Double(bitrate)
+    }
+
     /// A display aspect from the selected edition is useful before the first decoded frame.
     func playbackAspectRatio(for mediaSourceID: String?, fitting fits: (CGFloat) -> Bool) -> CGFloat? {
         let source: MediaSource?
@@ -195,13 +211,17 @@ final class NativePlaybackController: ObservableObject {
     var onMinimizePause: (() -> Void)?
     private var minimizePausePolicy: PlaybackMinimizePausePolicy
     let player = AVPlayer()
-    @Published private(set) var localEngine: LocalPlaybackEngine?
+    @Published private(set) var localEngine: LocalPlaybackEngine? {
+        didSet { localEngine?.updateCacheSettings(interfacePreferences.playbackCache) }
+    }
     @Published private(set) var elapsedSeconds = 0.0
     @Published private(set) var durationSeconds = 0.0
     @Published private(set) var isPaused = true
     @Published private(set) var isBuffering = false
     func updateBuffering(_ buffering: Bool) {
-        if isBuffering != buffering { isBuffering = buffering }
+        guard isBuffering != buffering else { return }
+        isBuffering = buffering
+        timelinePreview.setSuspended(buffering && interfacePreferences.suspendPreviewsWhenBuffering)
     }
     @Published private(set) var volume = 1.0
     @Published private(set) var playbackRate = 1.0
@@ -380,7 +400,9 @@ final class NativePlaybackController: ObservableObject {
 
     func updateInterfacePreferences(_ preferences: ApplicationPreferences) {
         interfacePreferences = preferences.normalized
+        localEngine?.updateCacheSettings(interfacePreferences.playbackCache)
         if !interfacePreferences.showSeekPreviews { timelinePreview.cancel() }
+        timelinePreview.setSuspended(isBuffering && interfacePreferences.suspendPreviewsWhenBuffering)
         if !interfacePreferences.preloadNextEpisode { episodePreloader.cancel() }
         let alreadyPaused = minimizePausePolicy.requiresExplicitResume
         minimizePausePolicy.update(enabled: interfacePreferences.pauseWhenMinimized)
@@ -585,7 +607,8 @@ final class NativePlaybackController: ObservableObject {
                 let engine = try LocalPlaybackEngine()
                 localEngine = engine
                 engine.onChange = { [weak self] in self?.sample() }
-                try await engine.load(url: streamURL, startSeconds: Double(negotiated.resumeTicks) / 10_000_000)
+                try await engine.load(url: streamURL, startSeconds: Double(negotiated.resumeTicks) / 10_000_000,
+                                      estimatedBitrate: item.initialPlaybackBitrate(for: negotiated.mediaSourceID))
                 guard !stopped else { engine.shutdown(); return }
                 engine.setVolume(volume)
                 await applyInitialPlaybackRate(engine: engine)

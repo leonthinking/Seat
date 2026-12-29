@@ -120,6 +120,7 @@ Sources/SeatCore/UserStateMutation.swift
 Sources/SeatPlayback/LocalPlaybackEngine.swift
 Sources/SeatPlayback/MediaAdjustment.swift
 Sources/SeatPlayback/PictureInPictureSurface.swift
+Sources/SeatPlayback/PlaybackCache.swift
 Sources/SeatPlayback/PlaybackPreviewInput.swift
 Sources/SeatPlayback/PlaybackPreviewSession.swift
 Sources/SeatPlayback/PlaybackRate.swift
@@ -277,6 +278,7 @@ tests/SeatCoreTests/UserStateMutationTests.swift
 tests/SeatPlaybackTests/LocalChapterTests.swift
 tests/SeatPlaybackTests/LocalPlaybackEngineTests.swift
 tests/SeatPlaybackTests/MediaAdjustmentTests.swift
+tests/SeatPlaybackTests/PlaybackCacheTests.swift
 tests/SeatPlaybackTests/PlaybackPreviewSessionTests.swift
 tests/SeatPlaybackTests/PlaybackRateTests.swift
 tests/SeatPlaybackTests/SubtitleAudioExtractorTests.swift

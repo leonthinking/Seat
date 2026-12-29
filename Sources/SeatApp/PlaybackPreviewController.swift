@@ -64,6 +64,20 @@ final class PlaybackPreviewController {
     private var decodeInterval = 0.1
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var frames: [(key: Double, image: CGImage)] = []
+    private var suspended = false
+
+    // Keep the slider, clock and previously decoded thumbnails usable. Only
+    // speculative reads compete with the active movie for the connection.
+    func setSuspended(_ value: Bool) {
+        guard suspended != value else { return }
+        suspended = value
+        if value {
+            suspendDecoding()
+            present()
+        } else {
+            schedule()
+        }
+    }
 
     func attach(to url: URL?) {
         stop()
@@ -181,7 +195,7 @@ final class PlaybackPreviewController {
     }
 
     private func schedule() {
-        guard mode != .hoverClock, session != nil, timer == nil, task == nil, bubble?.canShowThumbnail == true,
+        guard !suspended, mode != .hoverClock, session != nil, timer == nil, task == nil, bubble?.canShowThumbnail == true,
               let target, !frames.contains(where: { $0.key == target }) else { return }
         // Coalesce at the leading edge too. mouseDown can report the old knob
         // before the slider jumps to a clicked position on the track.

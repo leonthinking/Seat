@@ -14,6 +14,9 @@ int seat_mpv_set_double(seat_mpv *engine, const char *name, double value) { retu
 int seat_mpv_set_flag(seat_mpv *engine, const char *name, int value) { return -1; }
 int seat_mpv_double(seat_mpv *engine, const char *name, double *value) { return -1; }
 int seat_mpv_flag(seat_mpv *engine, const char *name, int *value) { return -1; }
+int seat_mpv_request_statistics(seat_mpv *engine) { return 0; }
+seat_mpv_statistics seat_mpv_last_statistics(seat_mpv *engine) { return (seat_mpv_statistics){0}; }
+void seat_mpv_set_cache_limits(seat_mpv *engine, int64_t bytes, double seconds) {}
 char *seat_mpv_string(seat_mpv *engine, const char *name) { return NULL; }
 void seat_mpv_free_string(char *value) {}
 void seat_mpv_set_audio_level(seat_mpv *engine, double gain, int muted) {}

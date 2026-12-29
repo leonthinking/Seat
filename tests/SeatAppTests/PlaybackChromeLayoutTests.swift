@@ -760,6 +760,87 @@ final class PlaybackChromeLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testLivePlaybackInformationUpdatesInsideTheOpenWindowPopover() async throws {
+        let restore = enableAccessibilityTree()
+        defer { restore() }
+        let sources = try JSONDecoder().decode([MediaSource].self, from: Data(#"""
+            [{"Id":"other","Size":50000000,"MediaStreams":[{"Type":"Video","BitDepth":10,"BitRate":35000000}]},
+             {"Id":"loaded","Size":1000000,"RunTimeTicks":100000000,"MediaStreams":[{"Type":"Video","BitDepth":8}]}]
+            """#.utf8))
+        let controller = try makeController(type: "Movie", sources: sources, requestedSource: "other")
+        XCTAssertEqual(controller.item.initialPlaybackBitrate(for: "loaded"), 800_000)
+        XCTAssertEqual(controller.item.initialPlaybackBitrate(for: "other"), 35_000_000)
+        XCTAssertNil(controller.item.initialPlaybackBitrate(for: "missing"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                             "-i", "testsrc2=size=320x180:rate=25", "-t", "20", "-c:v", "libx264",
+                             "-preset", "ultrafast", "-g", "25", file.path]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        try await engine.load(url: file)
+        await controller.restorePreferences(engine: engine, mediaSourceID: "loaded")
+        controller.playbackLabel = "本地解码 · 原画直放"
+        controller.preparing = false
+        engine.onChange = { [weak controller] in controller?.sample() }
+        let owner = PlaybackWindowController(controller: controller, onClosing: { _ in }, onClose: { _ in })
+        let window = try XCTUnwrap(owner.window)
+        defer {
+            owner.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+            window.delegate = nil
+            window.close()
+        }
+        window.setContentSize(NSSize(width: 820, height: 490))
+        showForLayout(window)
+        try await Task.sleep(for: .milliseconds(200))
+        let buttons = window.titlebarAccessoryViewControllers.flatMap { snapshot($0.view) }
+        let button = try XCTUnwrap(buttons.first { $0.name == "播放信息" }?.element)
+        let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        XCTAssertTrue((button as AnyObject).accessibilityPerformPress?() == true)
+        _ = try await popoverNodes(after: before, containing: "已缓冲")
+        let view = try XCTUnwrap(NSApp.windows.filter { $0.isVisible && !before.contains(ObjectIdentifier($0)) }
+            .compactMap(\.contentView).first { view in self.snapshot(view).contains { $0.name == "已缓冲" } })
+        func value(_ label: String) -> String? { snapshot(view).first { $0.name == label }?.value }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while (value("智能缓存")?.contains("/ 64 MiB") != true || value("已缓冲")?.hasSuffix(" 秒") != true),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(value("视频"), "H.264 · 8 bit · 320 × 180")
+        XCTAssertNotEqual(try XCTUnwrap(value("解码器")), "—")
+        XCTAssertTrue(value("智能缓存")?.contains("/ 64 MiB") == true)
+        XCTAssertTrue(value("读取速度")?.hasSuffix(" Mbps") == true)
+        XCTAssertTrue(value("丢帧")?.contains("解码 0") == true)
+        let first = try XCTUnwrap(value("已缓冲"))
+        XCTAssertTrue(first.hasSuffix(" 秒"))
+        var options = controller.interfacePreferences
+        options.playbackCache.mode = .custom
+        options.playbackCache.customMiB = 192
+        controller.updateInterfacePreferences(options)
+        let updated = ContinuousClock.now + .seconds(3)
+        while value("自定义缓存")?.contains("/ 192 MiB") != true, ContinuousClock.now < updated {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertTrue(value("自定义缓存")?.contains("/ 192 MiB") == true)
+        XCTAssertTrue(engine.snapshot.paused)
+        engine.play()
+        let moving = ContinuousClock.now + .seconds(5)
+        while (value("媒体码率") == nil || first == value("已缓冲")), ContinuousClock.now < moving {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNotEqual(value("已缓冲"), first)
+        XCTAssertTrue(value("媒体码率")?.hasSuffix(" Mbps") == true)
+        XCTAssertTrue(view.window?.isVisible == true)
+        try savePreviewIfRequested(view, name: "player-live-info")
+        await controller.stop()
+    }
+
+    @MainActor
     func testPlaybackInformationUsesTheEffectiveVersion() async throws {
         let restoreAccessibility = enableAccessibilityTree()
         defer { restoreAccessibility() }

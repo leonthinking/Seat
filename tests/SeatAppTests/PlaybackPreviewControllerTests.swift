@@ -309,6 +309,12 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         XCTAssertEqual(connections.count, 0, "The clock alone must never read the file")
         slider.canPreviewFrames = { true }
         try point(at: 3.7, on: slider)
+        controller.setSuspended(true)
+        try point(at: 6.7, on: slider)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(find(NSTextField.self, in: host)?.stringValue, "00:06")
+        XCTAssertEqual(connections.count, 0, "During buffering even a resting pointer must not fetch a thumbnail")
+        controller.setSuspended(false)
         let active = ContinuousClock.now + .seconds(4)
         while connections.count == 0, ContinuousClock.now < active { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(try XCTUnwrap(find(PlaybackPreviewBubble.self, in: host)).canShowThumbnail)

@@ -68,6 +68,8 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
     var sidebarCollapsed = false
     var autoPlayNextEpisode = true
     var preloadNextEpisode = false
+    var playbackCache = PlaybackCacheSettings()
+    var suspendPreviewsWhenBuffering = true
     var rememberVolume = true
     var resumeRewindSeconds: Double = 0
     var playbackWindowMode: PlaybackWindowMode = .windowed
@@ -99,6 +101,7 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
         if ![32.0, 48, 60, 72].contains(subtitleFontSize) { result.subtitleFontSize = 48 }
         if ![0.0, 5, 10].contains(resumeRewindSeconds) { result.resumeRewindSeconds = 0 }
         result.sidebarWidth = Double(SidebarLayout.normalizedWidth(sidebarWidth))
+        result.playbackCache = playbackCache.normalized
         return result
     }
 
@@ -106,6 +109,7 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case defaultLibrarySort, posterSize, showRecentlyAdded, autoPlayNextEpisode
         case preloadNextEpisode, showSeekPreviews, controlLayout
+        case playbackCache, suspendPreviewsWhenBuffering
         case seekBackwardSeconds, seekForwardSeconds, autoHideControls, controlsHideDelay
         case timeDisplay, subtitleMode, subtitleFontSize, subtitleStyle
         case startupPage, rememberVolume, resumeRewindSeconds, playbackWindowMode
@@ -125,6 +129,8 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
         autoRotateHomeRecommendations = (try? values.decode(Bool.self, forKey: .autoRotateHomeRecommendations)) ?? autoRotateHomeRecommendations
         autoPlayNextEpisode = (try? values.decode(Bool.self, forKey: .autoPlayNextEpisode)) ?? autoPlayNextEpisode
         preloadNextEpisode = (try? values.decode(Bool.self, forKey: .preloadNextEpisode)) ?? preloadNextEpisode
+        playbackCache = (try? values.decode(PlaybackCacheSettings.self, forKey: .playbackCache)) ?? playbackCache
+        suspendPreviewsWhenBuffering = (try? values.decode(Bool.self, forKey: .suspendPreviewsWhenBuffering)) ?? suspendPreviewsWhenBuffering
         showSeekPreviews = (try? values.decode(Bool.self, forKey: .showSeekPreviews)) ?? showSeekPreviews
         controlLayout = (try? values.decode(PlaybackControlLayout.self, forKey: .controlLayout)) ?? controlLayout
         seekBackwardSeconds = (try? values.decode(Double.self, forKey: .seekBackwardSeconds)) ?? seekBackwardSeconds

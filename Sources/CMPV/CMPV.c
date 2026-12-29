@@ -24,6 +24,8 @@ int seat_mpv_available(void) { return 1; }
 typedef struct { const char *name; mpv_format format; int valid; double number; int flag; char *string; } cached_property;
 #define PROPERTY_COUNT 28
 #define AUDIO_LEVEL_REPLY UINT64_MAX
+#define CACHE_LIMIT_REPLY (UINT64_MAX - 1)
+#define STATISTICS_REPLY 1003
 #define RENDERER_MUTE_PROPERTY_ID 24
 #define TRACK_PROPERTY_ID 1001
 #define CHAPTER_PROPERTY_ID 1002
@@ -37,7 +39,26 @@ typedef struct {
     enum level_action pending;
 } audio_level;
 
-struct seat_mpv { audio_level level; mpv_handle *handle; mpv_render_context *render; void *render_callback_context; seat_mpv_callback release_render_callback; uint64_t rendered_frames; int frame_pending; uint64_t command_sequence; uint64_t stop_command; int audio_pts_pending, renderer_mute_read_pending; cached_property properties[PROPERTY_COUNT]; seat_mpv_track *tracks; int track_count; seat_mpv_chapter *chapters; int chapter_count; track_command_result track_commands[TRACK_COMMAND_SLOTS]; seat_mpv_preview_stream preview; };
+struct seat_mpv {
+    audio_level level;
+    mpv_handle *handle;
+    mpv_render_context *render;
+    void *render_callback_context;
+    seat_mpv_callback release_render_callback;
+    uint64_t rendered_frames;
+    int frame_pending;
+    uint64_t command_sequence, stop_command;
+    int audio_pts_pending, renderer_mute_read_pending;
+    cached_property properties[PROPERTY_COUNT];
+    seat_mpv_track *tracks;
+    int track_count;
+    seat_mpv_chapter *chapters;
+    int chapter_count;
+    track_command_result track_commands[TRACK_COMMAND_SLOTS];
+    seat_mpv_preview_stream preview;
+    seat_mpv_statistics statistics;
+    int statistics_pending, cache_writes_pending;
+};
 static cached_property *find_property(seat_mpv *e, const char *name) {
     for (int i=0;i<PROPERTY_COUNT;i++) if(e->properties[i].name && strcmp(e->properties[i].name,name)==0) return &e->properties[i];
     return NULL;
@@ -173,6 +194,71 @@ static int64_t map_int(mpv_node *map, const char *key) {
 static int map_flag(mpv_node *map, const char *key) {
     mpv_node *n=map_value(map,key); return n && n->format==MPV_FORMAT_FLAG ? n->u.flag : 0;
 }
+
+// Never call mpv_get_property synchronously from the render loop. Request only
+// one batch at a time and consume the event-owned node before the next poll.
+static const struct { const char *name; size_t offset; } statistic_fields[] = {
+    {"file-size", offsetof(seat_mpv_statistics, file_bytes)},
+    {"video-bitrate", offsetof(seat_mpv_statistics, video_bps)},
+    {"audio-bitrate", offsetof(seat_mpv_statistics, audio_bps)},
+    {"decoder-frame-drop-count", offsetof(seat_mpv_statistics, decoder_drops)},
+    {"frame-drop-count", offsetof(seat_mpv_statistics, output_drops)},
+    {"demuxer-max-bytes", offsetof(seat_mpv_statistics, max_bytes)},
+    {"cache-secs", offsetof(seat_mpv_statistics, max_seconds)},
+};
+#define STATISTIC_COUNT (sizeof(statistic_fields) / sizeof(statistic_fields[0]))
+
+int seat_mpv_request_statistics(seat_mpv *e) {
+    if (e->statistics_pending) return 0;
+    e->statistics = (seat_mpv_statistics){
+        .file_bytes = -1, .video_bps = -1, .audio_bps = -1, .decoder_drops = -1,
+        .output_drops = -1, .max_bytes = -1, .max_seconds = -1,
+        .forward_bytes = -1, .buffered_seconds = -1, .input_bytes_per_second = -1,
+    };
+    for (size_t i = 0; i < STATISTIC_COUNT; i++) {
+        if (mpv_get_property_async(e->handle, STATISTICS_REPLY + i, statistic_fields[i].name,
+                                   MPV_FORMAT_DOUBLE) >= 0)
+            e->statistics_pending++;
+    }
+    if (mpv_get_property_async(e->handle, STATISTICS_REPLY + STATISTIC_COUNT,
+                               "demuxer-cache-state", MPV_FORMAT_NODE) >= 0)
+        e->statistics_pending++;
+    return e->statistics_pending > 0;
+}
+
+static void read_statistic(seat_mpv *e, size_t index, mpv_event_property *property) {
+    if (!property || !property->data) return;
+    seat_mpv_statistics *s = &e->statistics;
+    if (index < STATISTIC_COUNT && property->format == MPV_FORMAT_DOUBLE) {
+        memcpy((char *)s + statistic_fields[index].offset, property->data, sizeof(double));
+    } else if (index == STATISTIC_COUNT && property->format == MPV_FORMAT_NODE) {
+        mpv_node *node = property->data;
+        if (node->format != MPV_FORMAT_NODE_MAP) return;
+        mpv_node *duration = map_value(node, "cache-duration");
+        if (duration && duration->format == MPV_FORMAT_DOUBLE) s->buffered_seconds = duration->u.double_;
+        mpv_node *forward = map_value(node, "fw-bytes");
+        if (forward && forward->format == MPV_FORMAT_INT64) s->forward_bytes = forward->u.int64;
+        // mpv omits raw-input-rate when the rate is zero.
+        s->input_bytes_per_second = map_int(node, "raw-input-rate");
+        s->idle = map_flag(node, "idle");
+        s->eof = map_flag(node, "eof");
+    }
+}
+
+seat_mpv_statistics seat_mpv_last_statistics(seat_mpv *e) { return e->statistics; }
+
+void seat_mpv_set_cache_limits(seat_mpv *e, int64_t bytes, double seconds) {
+    // Serialize batches. The next sample reads back the effective options,
+    // including after rapid preference changes or a rejected optional write.
+    if (e->cache_writes_pending) return;
+    if (mpv_set_property_async(e->handle, CACHE_LIMIT_REPLY, "demuxer-max-bytes",
+                               MPV_FORMAT_INT64, &bytes) >= 0)
+        e->cache_writes_pending++;
+    if (mpv_set_property_async(e->handle, CACHE_LIMIT_REPLY, "cache-secs",
+                               MPV_FORMAT_DOUBLE, &seconds) >= 0)
+        e->cache_writes_pending++;
+}
+
 static void clear_tracks(seat_mpv *e) {
     for(int i=0;i<e->track_count;i++) {
         free((void *)e->tracks[i].type); free((void *)e->tracks[i].title);
@@ -266,6 +352,12 @@ seat_mpv_event seat_mpv_poll(seat_mpv *e) {
         case MPV_EVENT_NONE: return r;
         case MPV_EVENT_GET_PROPERTY_REPLY:
         case MPV_EVENT_PROPERTY_CHANGE: {
+            if (v->event_id == MPV_EVENT_GET_PROPERTY_REPLY && v->reply_userdata >= STATISTICS_REPLY &&
+                v->reply_userdata <= STATISTICS_REPLY + STATISTIC_COUNT) {
+                if (v->error >= 0) read_statistic(e, v->reply_userdata - STATISTICS_REPLY, v->data);
+                r.kind = --e->statistics_pending == 0 ? 10 : 7;
+                break;
+            }
             if(v->event_id==MPV_EVENT_GET_PROPERTY_REPLY && v->reply_userdata==14) e->audio_pts_pending=0;
             if(v->event_id==MPV_EVENT_GET_PROPERTY_REPLY && v->reply_userdata==RENDERER_MUTE_PROPERTY_ID) e->renderer_mute_read_pending=0;
             mpv_event_property *property=v->data;
@@ -294,6 +386,10 @@ seat_mpv_event seat_mpv_poll(seat_mpv *e) {
         case MPV_EVENT_AUDIO_RECONFIG: audio_output_changed(e); r.kind=7; break;
         case MPV_EVENT_COMMAND_REPLY:
         case MPV_EVENT_SET_PROPERTY_REPLY: {
+            if (v->reply_userdata == CACHE_LIMIT_REPLY) {
+                e->cache_writes_pending--;
+                r.kind = 7; break;
+            }
             if (v->reply_userdata == AUDIO_LEVEL_REPLY) {
                 audio_level *l = &e->level;
                 enum level_action sent = l->pending;

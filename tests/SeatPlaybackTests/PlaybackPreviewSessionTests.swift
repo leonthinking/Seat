@@ -274,8 +274,8 @@ final class PlaybackPreviewSessionTests: XCTestCase {
 }
 
 /// Loopback-only transport fixture. It never resolves or contacts a server.
-private final class PlaybackPreviewRelay: @unchecked Sendable {
-    enum Mode { case ranges(Data), stallOnce(Data), ignoreRange, redirect(URL) }
+final class PlaybackPreviewRelay: @unchecked Sendable {
+    enum Mode { case ranges(Data), stallOnce(Data), ignoreRange, redirect(URL), interrupt(Data, afterBytes: Int) }
     private let queue = DispatchQueue(label: "Seat.PlaybackPreviewTests")
     private let listener: NWListener
     private let mode: Mode
@@ -283,6 +283,8 @@ private final class PlaybackPreviewRelay: @unchecked Sendable {
     private var markedGETs = 0
     var previewGETs: Int { queue.sync { markedGETs } }
     private var clients = [NWConnection]()
+    private var tails = [(NWConnection, Data)]()
+    private var resumed = false
     private(set) var url: URL!
     var requests: [ClosedRange<Int>] { queue.sync { observed } }
 
@@ -311,7 +313,17 @@ private final class PlaybackPreviewRelay: @unchecked Sendable {
     }
 
     func stop() {
-        queue.sync { listener.cancel(); clients.forEach { $0.cancel() }; clients.removeAll() }
+        queue.sync { listener.cancel(); clients.forEach { $0.cancel() }; clients.removeAll(); tails.removeAll() }
+    }
+
+    func resumeInput() {
+        queue.sync {
+            resumed = true
+            for (client, tail) in tails {
+                client.send(content: tail, completion: .contentProcessed { _ in client.cancel() })
+            }
+            tails.removeAll()
+        }
     }
 
     private func receive(_ client: NWConnection, prefix: Data) {
@@ -320,6 +332,21 @@ private final class PlaybackPreviewRelay: @unchecked Sendable {
             let request = prefix + data
             let header = String(decoding: request, as: UTF8.self).lowercased()
             guard header.contains("\r\n\r\n") else { self.receive(client, prefix: request); return }
+            if case let .interrupt(body, afterBytes) = self.mode {
+                // Main playback uses open-ended ranges. Leave the connection
+                // alive while the client drains the prefix, then resume it.
+                let start = header.firstMatch(of: #/range: bytes=([0-9]+)-/#).flatMap { Int($0.1) } ?? 0
+                guard start < body.count else { client.cancel(); return }
+                let response = "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n"
+                    + "Content-Range: bytes \(start)-\(body.count - 1)/\(body.count)\r\n"
+                    + "Content-Length: \(body.count - start)\r\nConnection: close\r\n\r\n"
+                let end = self.resumed ? body.count : min(body.count, max(start, afterBytes))
+                client.send(content: Data(response.utf8) + body[start..<end], completion: .contentProcessed { error in
+                    if error != nil || end == body.count { client.cancel() }
+                })
+                if end < body.count { self.tails.append((client, body[end...])) }
+                return
+            }
             guard let match = header.firstMatch(of: #/range: bytes=([0-9]+)-([0-9]+)/#),
                   let start = Int(match.1), let end = Int(match.2), start <= end else { client.cancel(); return }
             let fields = header.components(separatedBy: "\r\n")
@@ -329,6 +356,7 @@ private final class PlaybackPreviewRelay: @unchecked Sendable {
             self.observed.append(start ... end)
             let response: Data
             switch self.mode {
+            case .interrupt: return
             case .stallOnce where self.observed.count == 1: return
             case .ignoreRange:
                 // Supply enough body for URLSession's MIME sniff, then leave the
