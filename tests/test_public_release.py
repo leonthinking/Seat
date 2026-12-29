@@ -19,7 +19,7 @@ class PublicReleaseTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         ci = (workflows / "ci.yml").read_text()
         release = (workflows / "release.yml").read_text()
-        for workflow, jobs in ((ci, ("system-player", "hosted-regression")), (release, ("build", "playback"))):
+        for workflow, jobs in ((ci, ("hosted-regression",)), (release, ("build", "playback"))):
             self.assertNotIn("macos-26-intel", workflow)
             for job in jobs:
                 with self.subTest(job=job):
@@ -30,6 +30,65 @@ class PublicReleaseTests(unittest.TestCase):
         self.assertIn('scripts/test-release-decoder.py "$app"', release)
         for workflow in (ci, release):
             self.assertIn('scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"', workflow)
+
+    def test_ci_triggers_and_release_chain_preserve_full_gates(self):
+        workflows = ROOT / ".github/workflows"
+        ci = (workflows / "ci.yml").read_text()
+        release = (workflows / "release.yml").read_text()
+        # Pushes to feature branches no longer duplicate PR builds; a manual
+        # run is available before a PR. Release tags invoke the same workflow.
+        self.assertIn("on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n  workflow_call:\n", ci)
+        self.assertNotIn("paths-ignore:", ci)
+        self.assertIn("on:\n  push:\n    tags: ['v*']\n", release)
+        self.assertIn("  test:\n    uses: ./.github/workflows/ci.yml", release)
+        self.assertIn("  build:\n    needs: test", release)
+        self.assertIn("  playback:\n    needs: build", release)
+        self.assertIn("  publish:\n    needs: [build, playback]", release)
+        physical = ci.split("  physical-mac:\n", 1)[1]
+        self.assertIn("github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))", physical)
+        self.assertIn('scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"', physical)
+        self.assertIn('scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"', release)
+
+    def test_combined_mac_job_retains_both_lanes_in_order_and_isolation(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        combined = ci.split("  hosted-regression:\n", 1)[1].split("  system-player:\n", 1)[0]
+        self.assertEqual(ci.count("runs-on: macos-26"), 1)
+        self.assertEqual(combined.count("uses: actions/checkout@v4"), 2)
+        self.assertEqual(combined.count("persist-credentials: false"), 2)
+        self.assertIn("shell: bash", combined)
+        self.assertNotIn("continue-on-error:", combined)
+        self.assertNotIn("if:", combined)
+        expected = (
+            "path: system-lane",
+            "working-directory: system-lane\n        run: ./scripts/build-app.sh release --public",
+            "working-directory: system-lane\n        env:\n          SEATSIX_SYSTEM_PLAYER: '1'",
+            "testBuildSelectsMatchingProfileAndEngineForAutomaticPlayback|testAutomaticSystemPlaybackNegotiatesHLSForMKVOnEmbyAndJellyfin|testCompatibilityRejectsMKVEvenWhenPathSaysMP4AndNeverOffersTranscode|SettingsViewTests",
+            "working-directory: system-lane\n        run: python3 -m unittest discover -s tests -p 'test_public*.py' -v",
+            "path: hosted-lane",
+            "working-directory: hosted-lane\n        run: brew install mpv ffmpeg",
+            "working-directory: hosted-lane\n        env:\n          SEATSIX_SYSTEM_PLAYER: '0'",
+            r"SeatCoreTests\.|SeatProbeTests\.(FixtureName|LibraryCatalogProbe|PrivateReportWriter|SeriesPlaybackProbe|SubtitleSettingsProbe|TrackProbe|UserStateProbe)Tests|SeatAppTests\.(ApplicationModel|ApplicationStorage|PlaybackController|PlaybackWindowGeometry|PlaybackPreferences|ApplicationPreferences|SeriesPlaybackPreferences|ServerAddressForm|TrackLanguagePolicy)Tests",
+            "python3 -m unittest discover -s tests -v",
+            "python3 -m unittest discover -s scripts/integration -p 'test_*.py' -v",
+        )
+        cursor = 0
+        for text in expected:
+            with self.subTest(step=text):
+                cursor = combined.index(text, cursor) + len(text)
+
+    def test_system_player_compatibility_gate_propagates_all_results(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        gate = ci.split("  system-player:\n", 1)[1].split("  physical-mac:\n", 1)[0]
+        self.assertIn("runs-on: ubuntu-latest", gate)
+        self.assertIn("needs: hosted-regression", gate)
+        self.assertIn("if: always()", gate)
+        self.assertIn("HOSTED_RESULT: ${{ needs.hosted-regression.result }}", gate)
+        command = gate.split("        run: ", 1)[1].strip()
+        for result in ("success", "failure", "cancelled", "skipped", ""):
+            with self.subTest(result=result):
+                process = subprocess.run(["/bin/bash", "-e", "-c", command],
+                                         env={**os.environ, "HOSTED_RESULT": result})
+                self.assertEqual(process.returncode == 0, result == "success")
 
     def test_version_and_upgrade_guidance_are_current(self):
         subprocess.run([sys.executable, ROOT / "scripts/sync-version.py", "--check"], check=True)

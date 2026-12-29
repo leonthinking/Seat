@@ -174,6 +174,8 @@ class PublicSourceTests(unittest.TestCase):
                 self.assertFalse(name.startswith(("docs/native-verification/", "docs/prototype-previews/")))
         for required in ("README.md", "LICENSE", "Package.swift", "scripts/build-app.sh",
                          "icon/Seat.png", "Sources/SeatApp/Resources/SeatMark.png",
+                         "scripts/build-app-colors.sh", "icon/Seat.xcassets/Contents.json",
+                         "icon/Seat.xcassets/SeatAccent.colorset/Contents.json",
                          "Sources/SeatApp/BrowseSearchField.swift",
                          "scripts/test.sh", "scripts/mac-regression.py", ".github/workflows/release.yml", "scripts/package-release.sh",
                          "scripts/verify-installed-app.swift", "scripts/verify-libmpv.swift", "scripts/test-release-decoder.py",

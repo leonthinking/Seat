@@ -5,7 +5,7 @@ struct PlaybackControlLayoutSettings: View {
     @State private var editing = false
 
     var body: some View {
-        LabeledContent("按钮布局") {
+        SettingsRow("按钮布局") {
             Button("自定义控制栏…") { editing = true }
                 .accessibilityIdentifier("settings-control-layout")
                 .popover(isPresented: $editing) {
@@ -51,6 +51,7 @@ struct PlaybackControlLayoutEditor: View {
     @State private var selectedItem: Item?
     @State private var saveFailed = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -87,7 +88,7 @@ struct PlaybackControlLayoutEditor: View {
             }
             if saveFailed {
                 Label("未能保存控制栏，已保留上次设置。", systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.red)
+                    .font(.callout).foregroundStyle(colorScheme == .light ? SettingsAppearance.error : .red)
                     .accessibilityIdentifier("control-layout-save-error")
             }
         }

@@ -89,6 +89,7 @@ Sources/SeatApp/ServerAddressForm.swift
 Sources/SeatApp/ServerBrowseFeed.swift
 Sources/SeatApp/ServerLoginSource.swift
 Sources/SeatApp/ServerLoginView.swift
+Sources/SeatApp/SettingsForm.swift
 Sources/SeatApp/SettingsView.swift
 Sources/SeatApp/ShelfRefreshSkeleton.swift
 Sources/SeatApp/SidebarLayout.swift
@@ -148,7 +149,10 @@ docs/screenshots/home.jpg
 docs/screenshots/player.jpg
 docs/third-party-media.md
 icon/Seat.png
+icon/Seat.xcassets/Contents.json
+icon/Seat.xcassets/SeatAccent.colorset/Contents.json
 scripts/Info.plist
+scripts/build-app-colors.sh
 scripts/build-app.sh
 scripts/build-icon.sh
 scripts/build-website.py

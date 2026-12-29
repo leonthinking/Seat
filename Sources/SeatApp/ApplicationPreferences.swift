@@ -80,6 +80,7 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
     var autoHideControls = true
     var showSeekPreviews = true
     var controlLayout = PlaybackControlLayout()
+    static let controlsHideDelayRange = 1.0...10.0
     var controlsHideDelay: Double = 3
     var timeDisplay: PlaybackTimeDisplay = .total
     var subtitleMode: DefaultSubtitleMode = .mediaDefault
@@ -97,7 +98,9 @@ struct ApplicationPreferences: Codable, Equatable, Sendable {
         var result = self
         if ![5.0, 10, 15, 30, 60].contains(seekBackwardSeconds) { result.seekBackwardSeconds = 10 }
         if ![5.0, 10, 15, 30, 60].contains(seekForwardSeconds) { result.seekForwardSeconds = 10 }
-        if ![2.0, 3, 5, 8].contains(controlsHideDelay) { result.controlsHideDelay = 3 }
+        if !Self.controlsHideDelayRange.contains(controlsHideDelay) || controlsHideDelay.rounded() != controlsHideDelay {
+            result.controlsHideDelay = 3
+        }
         if ![32.0, 48, 60, 72].contains(subtitleFontSize) { result.subtitleFontSize = 48 }
         if ![0.0, 5, 10].contains(resumeRewindSeconds) { result.resumeRewindSeconds = 0 }
         result.sidebarWidth = Double(SidebarLayout.normalizedWidth(sidebarWidth))

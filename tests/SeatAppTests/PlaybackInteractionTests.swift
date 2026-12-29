@@ -21,7 +21,8 @@ final class PlaybackInteractionTests: XCTestCase {
     }
 
     func testLeavingPlayerBypassesEveryIdleDelayAndReturningStartsANewInterval() {
-        for delay in [2.0, 3, 5, 8] {
+        for seconds in 1...10 {
+            let delay = TimeInterval(seconds)
             var policy = PlaybackControlsVisibility()
             var state = activeKeyPlayback
             policy.configure(autoHide: true, delay: delay, now: 0)
