@@ -39,6 +39,7 @@ int seat_mpv_flag(seat_mpv *engine, const char *name, int *value);
 typedef struct {
     double file_bytes, video_bps, audio_bps, decoder_drops, output_drops;
     double max_bytes, max_back_bytes, max_seconds, forward_bytes, buffered_seconds, input_bytes_per_second;
+    double seekable_start, seekable_end, cache_end;
     int idle, eof;
 } seat_mpv_statistics;
 int seat_mpv_request_statistics(seat_mpv *engine);

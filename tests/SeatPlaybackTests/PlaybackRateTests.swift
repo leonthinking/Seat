@@ -37,16 +37,18 @@ private final class PlaybackVisibilityWindow: NSWindow {
 
 @MainActor
 final class PlaybackRateTests: XCTestCase {
-    private func outputFixture() throws -> URL {
+    private func outputFixture(longGOP: Bool = false) throws -> URL {
         _ = NSApplication.shared
         let movie = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         addTeardownBlock { try? FileManager.default.removeItem(at: movie) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        let size = longGOP ? "320x180" : "160x90"
+        let keyframes = longGOP ? ["-g", "1200", "-force_key_frames", "0,2,18"] : ["-g", "60"]
         process.arguments = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
-                             "testsrc2=size=160x90:rate=60", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-                             "-t", "22", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60",
-                             "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", movie.path]
+                             "testsrc2=size=\(size):rate=60", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                             "-t", "22", "-c:v", "libx264", "-preset", "ultrafast"] + keyframes +
+                            ["-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", movie.path]
         try runFixtureProcess(process)
         XCTAssertEqual(process.terminationStatus, 0)
         return movie
@@ -372,6 +374,78 @@ final class PlaybackRateTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10)
         XCTAssertFalse(state.paused || state.buffering || state.seeking)
         XCTAssertNil(state.failure)
+    }
+
+    func testCacheResumeWithinOpenGOPKeepsTheOriginalRequestAndClock() async throws {
+        try await exerciseOpenGOPRecovery(interruptWithUserSeek: false)
+    }
+
+    func testUserSeekSupersedesOpenGOPRecoveryAndClearsPreroll() async throws {
+        try await exerciseOpenGOPRecovery(interruptWithUserSeek: true)
+    }
+
+    private func exerciseOpenGOPRecovery(interruptWithUserSeek: Bool) async throws {
+        let data = try Data(contentsOf: outputFixture(longGOP: true))
+        // The frame at 2s closes the first GOP. Both the interruption and
+        // the partial refill end before the next keyframe at 18s.
+        let relay = try PlaybackPreviewRelay(.interrupt(data, afterBytes: data.count / 3))
+        defer { relay.stop() }
+        let output = TestAudioRenderer()
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        engine.setVolume(0, muted: true)
+        try await engine.load(url: relay.url, inputByteCount: { relay.sentMediaBytes })
+        engine.play()
+        let deadline = ContinuousClock.now + .seconds(12)
+        while (!engine.snapshot.buffering || engine.snapshot.seconds < 2) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(engine.snapshot.buffering)
+        let anchor = engine.snapshot.seconds
+        XCTAssertGreaterThan(anchor, 2)
+        let initialRequests = relay.requests
+        let renderer = try XCTUnwrap(output.current())
+        NotificationCenter.default.post(name: .AVSampleBufferAudioRendererWasFlushedAutomatically, object: renderer)
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(engine.snapshot.seconds, anchor, accuracy: 0.1)
+        let window = try XCTUnwrap(engine.snapshot.statistics?.recoveryWindow)
+        XCTAssertLessThan(window.end, anchor)
+        XCTAssertGreaterThan(window.preroll(to: anchor), 0)
+        XCTAssertFalse(initialRequests.isEmpty)
+        var sawReset = false
+        let firstFrame = engine.renderedFrameCount
+        let start = ProcessInfo.processInfo.systemUptime
+        relay.supplyMore(data.count / 4)
+        // Keep the reader moving so a blocking network read cannot hide a
+        // low-level seek. Never serve the entire file during this check.
+        for _ in 0..<100 {
+            relay.supplyMore(data.count / 1000)
+            try await Task.sleep(for: .milliseconds(20))
+            sawReset = sawReset || engine.snapshot.seeking
+            if interruptWithUserSeek && sawReset { break }
+        }
+        let state = engine.snapshot
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        XCTAssertTrue(sawReset)
+        XCTAssertEqual(relay.requests, initialRequests, "Recovery fetched data already in the demuxer")
+        if !interruptWithUserSeek {
+            XCTAssertEqual(state.seconds - anchor, elapsed, accuracy: 0.45)
+            XCTAssertEqual(try XCTUnwrap(state.audioPTS), state.seconds, accuracy: 0.15)
+            XCTAssertGreaterThan(Double(engine.renderedFrameCount - firstFrame) / elapsed, 40)
+            XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10)
+            XCTAssertFalse(state.paused || state.seeking || state.buffering || state.ended)
+            XCTAssertEqual(engine.appliedSeekPreroll, 0)
+        }
+        engine.pause()
+        relay.resumeInput()
+        try await engine.seek(to: 19)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(engine.snapshot.seconds, 19, accuracy: 0.1)
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertFalse(engine.snapshot.seeking)
+        XCTAssertEqual(engine.appliedSeekPreroll, 0)
+        XCTAssertEqual(engine.pendingTrackCommandCount, 0)
+        XCTAssertNil(engine.snapshot.failure)
     }
 
     func testRateValidationRejectsNonFiniteAndOutOfRangeValues() throws {

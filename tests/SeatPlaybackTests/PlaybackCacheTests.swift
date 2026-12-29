@@ -3,6 +3,27 @@ import XCTest
 @testable import SeatPlayback
 
 final class PlaybackCacheTests: XCTestCase {
+    func testRecoveryUsesOnlyTheIndexedPartOfOneBufferedWindow() {
+        let window = PlaybackRecoveryWindow(start: 1, end: 8.95, cacheEnd: 15)
+        for target in [9.001, 9.5, 11.75, 15] {
+            let start = target - window.preroll(to: target)
+            XCTAssertGreaterThan(start, window.start)
+            XCTAssertLessThan(start, window.end)
+        }
+        for target in [0, 1, 8.95, 15.01, .infinity, .nan] {
+            XCTAssertEqual(window.preroll(to: target), 0)
+        }
+        for invalid in [PlaybackRecoveryWindow(start: -1, end: -1, cacheEnd: -1),
+                        .init(start: 1, end: 1, cacheEnd: 10),
+                        .init(start: 5, end: 2, cacheEnd: 10),
+                        .init(start: 1, end: .nan, cacheEnd: 10),
+                        .init(start: 1, end: 2, cacheEnd: .infinity)] {
+            XCTAssertEqual(invalid.preroll(to: 9), 0)
+        }
+        let distant = PlaybackRecoveryWindow(start: 0, end: 1, cacheEnd: 30)
+        XCTAssertEqual(distant.preroll(to: 20), 0)
+    }
+
     func testPlaybackReadRateUsesRealTimeAndExpiresWithoutAnotherPacket() {
         var rate = PlaybackInputRate()
         rate.sample(at: 10) { 4_000_000 }

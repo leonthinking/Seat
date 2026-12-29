@@ -219,6 +219,7 @@ int seat_mpv_request_statistics(seat_mpv *e) {
         .file_bytes = -1, .video_bps = -1, .audio_bps = -1, .decoder_drops = -1,
         .output_drops = -1, .max_bytes = -1, .max_back_bytes = -1, .max_seconds = -1,
         .forward_bytes = -1, .buffered_seconds = -1, .input_bytes_per_second = -1,
+        .seekable_start = -1, .seekable_end = -1, .cache_end = -1,
     };
     for (size_t i = 0; i < STATISTIC_COUNT; i++) {
         if (mpv_get_property_async(e->handle, STATISTICS_REPLY + i, statistic_fields[i].name,
@@ -243,6 +244,20 @@ static void read_statistic(seat_mpv *e, size_t index, mpv_event_property *proper
         if (duration && duration->format == MPV_FORMAT_DOUBLE) s->buffered_seconds = duration->u.double_;
         mpv_node *forward = map_value(node, "fw-bytes");
         if (forward && forward->format == MPV_FORMAT_INT64) s->forward_bytes = forward->u.int64;
+        // The newest packets can be playable before the seek index advances.
+        // Never bridge a hole between separate cached ranges.
+        mpv_node *ranges = map_value(node, "seekable-ranges");
+        mpv_node *edge = map_value(node, "cache-end");
+        if (ranges && ranges->format == MPV_FORMAT_NODE_ARRAY && ranges->u.list->num == 1 &&
+            edge && edge->format == MPV_FORMAT_DOUBLE) {
+            mpv_node *range = &ranges->u.list->values[0];
+            mpv_node *start = map_value(range, "start"), *end = map_value(range, "end");
+            if (start && start->format == MPV_FORMAT_DOUBLE && end && end->format == MPV_FORMAT_DOUBLE) {
+                s->seekable_start = start->u.double_;
+                s->seekable_end = end->u.double_;
+                s->cache_end = edge->u.double_;
+            }
+        }
         // mpv omits raw-input-rate when the rate is zero.
         s->input_bytes_per_second = map_int(node, "raw-input-rate");
         s->idle = map_flag(node, "idle");

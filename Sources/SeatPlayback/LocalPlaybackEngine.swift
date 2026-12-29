@@ -182,6 +182,8 @@ public final class LocalPlaybackEngine {
     private var lastTickTime = 0.0
     private var audioBeforeBuffering: Double?
     private var outputClockReset: UInt64?
+    private(set) var appliedSeekPreroll = 0.0
+    private var pendingSeekPreroll: (command: UInt64, seconds: Double)?
     private var resettingClock: Bool { rateClockReset == seekGeneration || outputClockReset == seekGeneration }
     private var loading = false
     private var externalSubtitleCount = 0
@@ -515,6 +517,9 @@ public final class LocalPlaybackEngine {
               let duration = snapshot.duration, duration - previous.seconds > 0.15 else { return }
         outputRestartAt = nil
         let anchor = previous.seconds
+        // A cache pause can end in the middle of an unindexed GOP. An
+        // ordinary exact seek there reopens the source at an older keyframe.
+        let preroll = previous.buffering ? (snapshot.statistics?.recoveryWindow.preroll(to: anchor) ?? 0) : 0
         let epoch = seekGeneration
         outputClockReset = epoch
         // tick() also runs while seeking. Never recurse into it, and yield to
@@ -526,22 +531,60 @@ public final class LocalPlaybackEngine {
                   !self.trackOperationInProgress, !self.snapshot.ended, self.snapshot.failure == nil else { return }
             self.outputClockReset = epoch &+ 1
             defer { if self.outputClockReset == epoch &+ 1 { self.outputClockReset = nil } }
-            try? await self.seek(to: anchor)
+            try? await self.seek(to: anchor, demuxPreroll: preroll)
         }
     }
 
     public func seek(to seconds: Double) async throws {
+        try await seek(to: seconds, demuxPreroll: 0)
+    }
+
+    // hr-seek-demuxer-offset applies to the entire engine.
+    // Serialize the writes (including restoration) across superseding seeks.
+    // Never dispatch a seek until its own value has been acknowledged.
+    private func prepareSeekPreroll(_ seconds: Double, handle: OpaquePointer) throws -> Bool {
+        if let pending = pendingSeekPreroll {
+            var error: Int32 = 0
+            guard seat_mpv_track_command_result(handle, pending.command, &error) != 0 else { return false }
+            pendingSeekPreroll = nil
+            if error >= 0 {
+                appliedSeekPreroll = pending.seconds
+            } else if pending.seconds == seconds {
+                // If the optional offset was rejected, still repair the clock
+                // with the default exact seek. Never inherit a failed reset.
+                if appliedSeekPreroll == 0 && seconds > 0 { return true }
+                try check(error)
+            }
+        }
+        guard appliedSeekPreroll != seconds else { return true }
+        let command = seat_mpv_track_command(handle, "set", "hr-seek-demuxer-offset", String(seconds), nil)
+        pendingSeekPreroll = (command, seconds)
+        return false
+    }
+
+    private func seek(to seconds: Double, demuxPreroll: Double) async throws {
         guard let handle = resources.handle else { throw LocalPlaybackError.closed }
         let target = try Self.boundedTime(seconds, duration: snapshot.duration)
         guard snapshot.loaded else { throw LocalPlaybackError.noVideoFrame }
         seekGeneration &+= 1
         let seekOperation = seekGeneration
         let operation = generation
-        let restart = restarts
-        defer { if seekGeneration == seekOperation { snapshot.seeking = false } }
+        defer {
+            if seekGeneration == seekOperation {
+                snapshot.seeking = false
+                _ = try? prepareSeekPreroll(0, handle: handle)
+            }
+        }
         invalidateStatistics(keepInputRate: resettingClock)
         snapshot.seeking = true
         snapshot.ended = false
+        if try !prepareSeekPreroll(demuxPreroll, handle: handle) {
+            try await wait(operation: operation) {
+                guard self.seekGeneration == seekOperation else { throw LocalPlaybackError.superseded }
+                return try self.prepareSeekPreroll(demuxPreroll, handle: handle)
+            }
+        }
+        let restart = restarts
         let command: UInt64?
         let start = ProcessInfo.processInfo.systemUptime
         let pausedAtStart = snapshot.paused
@@ -1033,6 +1076,9 @@ public final class LocalPlaybackEngine {
         guard let handle = resources.handle else { return }
         let old = snapshot
         drainEvents()
+        if pendingSeekPreroll != nil, !snapshot.seeking, !loading {
+            _ = try? prepareSeekPreroll(0, handle: handle)
+        }
         snapshot.seconds = max(0, number("time-pos", fallback: snapshot.seconds))
         let duration = number("duration")
         snapshot.duration = duration > 0 ? duration : nil

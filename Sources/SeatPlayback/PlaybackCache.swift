@@ -46,12 +46,30 @@ struct PlaybackInputRate {
     }
 }
 
+/// A demuxer can already have packets beyond its last *seekable* GOP.
+/// Change only the demux start for an exact recovery, never the target PTS.
+struct PlaybackRecoveryWindow: Equatable, Sendable {
+    let start: Double
+    let end: Double
+    let cacheEnd: Double
+
+    func preroll(to target: Double) -> Double {
+        guard start.isFinite, end.isFinite, cacheEnd.isFinite, target.isFinite,
+              0 <= start, start < end, end < target, target <= cacheEnd else { return 0 }
+        // Land just inside the index despite timestamp rounding. Bound the
+        // extra decode work for stale indexes and very sparse keyframes.
+        let offset = target - end + min(0.01, (end - start) / 2)
+        return offset <= 12 ? offset : 0
+    }
+}
+
 /// Fields come from the current decoder and its playback relay.
 public struct PlaybackStatistics: Equatable, Sendable {
     public let bufferedSeconds: Double?
     public let forwardBytes: Double?
     public let capacityBytes: Double?
     let backCapacityBytes: Double?
+    let recoveryWindow: PlaybackRecoveryWindow
     public internal(set) var inputBytesPerSecond: Double?
     public let mediaBitsPerSecond: Double?
     public let isAverageBitrate: Bool
@@ -68,6 +86,8 @@ public struct PlaybackStatistics: Equatable, Sendable {
         forwardBytes = measurement(sample.forward_bytes)
         capacityBytes = sample.max_bytes > 0 ? measurement(sample.max_bytes) : nil
         backCapacityBytes = measurement(sample.max_back_bytes)
+        recoveryWindow = PlaybackRecoveryWindow(start: sample.seekable_start, end: sample.seekable_end,
+                                                cacheEnd: sample.cache_end)
         inputBytesPerSecond = sample.eof != 0 ? 0 : measurement(sample.input_bytes_per_second)
         if let video = measurement(sample.video_bps), video > 0 {
             mediaBitsPerSecond = video + (measurement(sample.audio_bps) ?? 0)

@@ -318,6 +318,18 @@ final class PlaybackPreviewRelay: @unchecked Sendable {
         queue.sync { listener.cancel(); clients.forEach { $0.cancel() }; clients.removeAll(); tails.removeAll() }
     }
 
+    // Refill part of the existing request without exposing the next keyframe.
+    func supplyMore(_ bytes: Int) {
+        queue.sync {
+            for (client, tail) in tails {
+                let part = tail.prefix(bytes)
+                sent += UInt64(part.count)
+                client.send(content: part, completion: .contentProcessed { _ in })
+            }
+            tails = tails.map { ($0.0, $0.1.dropFirst(bytes)) }
+        }
+    }
+
     func resumeInput() {
         queue.sync {
             resumed = true
@@ -340,6 +352,7 @@ final class PlaybackPreviewRelay: @unchecked Sendable {
                 // alive while the client drains the prefix, then resume it.
                 let start = header.firstMatch(of: #/range: bytes=([0-9]+)-/#).flatMap { Int($0.1) } ?? 0
                 guard start < body.count else { client.cancel(); return }
+                self.observed.append(start ... body.count - 1)
                 let response = "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n"
                     + "Content-Range: bytes \(start)-\(body.count - 1)/\(body.count)\r\n"
                     + "Content-Length: \(body.count - start)\r\nConnection: close\r\n\r\n"
