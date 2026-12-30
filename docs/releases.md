@@ -34,6 +34,18 @@ version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' scripts/
 | `physical-mac` | 当前合并候选的完整真机报告通过核验 |
 | `pr-full-regression` | 仅正式 PR 和队列可产生该结果，逐一核对前三项。失败、取消、跳过或缺失均不通过 |
 
+## 合并后复用完整回归
+
+普通合并会生成新的提交 SHA。先看主线的 [Main regression](../.github/workflows/main.yml) 摘要，避免立即启动第二轮真机测试。首次推送到 `main` 时，`merge-evidence` 只读核对以下证据。
+
+- GitHub 记录的[已合并 PR](https://docs.github.com/en/rest/commits/commits#list-pull-requests-associated-with-a-commit) 对应本次主线提交。候选和主线的 Git 根目录树相同，两个父提交按顺序都是合并前的主线和该 PR 的分支末次提交。
+- 该分支提交最新的 PR 工作流在合并前通过了全部四项检查。从同一轮工作流的[真机核验步骤](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)读取当时的 PR 引用和合并候选 SHA。只重跑失败作业时，同一次工作流保留的成功结果仍有效。
+- 候选上最新的仓库所有者报告通过，包含完整日志摘要，且核验后没有被新报告替代。主线新提交没有独立的真机报告。
+
+摘要显示 `Reused PR` 时，记录来源 PR、工作流、候选和主线 SHA、文件树及原始日志摘要。此时无需重新构建托管版本或再跑真机与发行 SDK，主线上不会复制一份所有者状态。合并后只认工作流的实际核验结果，不能将未执行的作业记为新一轮通过。
+
+摘要显示 `Full regression required` 时，工作流会调用原有完整检查。压缩合并、变基、证据不足和主动重跑全部作业都会走这条路径。按下方命令为主线实际 SHA 提供真机报告。PR、合并队列、手动运行和发行标签均不使用这项合并后复用。
+
 ## 真机回归与发布到 GitHub
 
 由仓库所有者在有硬件加速和图形桌面的 Apple Silicon Mac 上，对已审查的公开候选提交运行以下命令。它会在独立目录检出同一提交并执行完整的 `./scripts/test.sh`，再用已校验的发行 SDK 单独构建并运行播放回归，检查实际加载的 libmpv、起播与稳定帧率、定位和换轨静音。两轮通过后将日志的 SHA-256 写入该提交的 GitHub 状态。保留本机日志用于复核。
@@ -43,7 +55,7 @@ python3 scripts/mac-regression.py report leonthinking/Seat "$(git rev-parse HEAD
 shasum -a 256 /tmp/seat-mac-regression.log
 ```
 
-主分支和发行标签的 Actions 同样核对对应提交的真机状态。等主分支所有任务通过后，再为该提交创建版本标签。只有 SHA 完全相同时才可复用真机结果。
+等主线检查通过后再准备发行。发行标签和发布前的最终检查仍要求标签所指提交本身的所有者真机报告。若主线仅复用了 PR 证据，发版前先对该提交运行以上命令。已有同一 SHA 的有效真机报告可以直接使用。
 
 在公开源码仓库为通过测试的提交推送匹配的 `vX.Y.Z` 标签。GitHub Actions 在 Apple Silicon Mac 上从标签构建并挂载 DMG，复制应用后推出映像，启动安装的应用验证主窗口，并解码样片。验收通过后，工作流创建草稿，上传安装包、解码源码及两份校验文件，重新下载比对内容，再确认远端标签仍指向实际构建的提交后公开。上传中断时可重新运行工作流，继续同一提交创建的草稿。默认发布流程使用 ad-hoc 签名，下载页面会说明首次打开方式。
 
