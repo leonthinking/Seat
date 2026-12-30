@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,13 +32,53 @@ class PublicReleaseTests(unittest.TestCase):
         for workflow in (ci, release):
             self.assertIn('scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"', workflow)
 
+    def test_merge_candidates_use_a_read_only_verifier_from_their_base(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        triggers, jobs = ci.split("\njobs:\n", 1)
+        pr = triggers.split("\n  pull_request:\n", 1)[1].split("\n  merge_group:", 1)[0]
+        for event in ("opened", "reopened", "synchronize", "ready_for_review"):
+            self.assertIn(event, pr)
+        self.assertIn("checks_requested", triggers)
+        self.assertIn("statuses: read", triggers)
+        job = jobs.split("\n  physical-mac:\n", 1)[1]
+        self.assertIn("!github.event.pull_request.draft", job)
+        self.assertIn("github.event_name == 'merge_group'", job)
+        self.assertIn('scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"', job)
+        self.assertNotIn("self-hosted", job)
+        self.assertNotIn("statuses: write", ci)
+        self.assertIn("PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}", job)
+        self.assertIn("QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}", job)
+        self.assertIn("ref: ${{ steps.verifier.outputs.ref }}", job)
+        # Exercise the actual checkout decision offline. An empty ref would
+        # cause checkout to run the candidate's verifier instead.
+        select = textwrap.dedent(job.split("run: |\n", 1)[1].split("\n      - ", 1)[0])
+        for event, base, expected in (("pull_request", "a" * 40, "a" * 40),
+                                      ("merge_group", "b" * 40, "b" * 40),
+                                      ("push", "", "c" * 40),
+                                      ("pull_request", "", None), ("merge_group", "main", None)):
+            with self.subTest(event=event, base=base), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp) / "output"
+                env = {"GITHUB_EVENT_NAME": event, "GITHUB_SHA": "c" * 40, "GITHUB_OUTPUT": str(output),
+                       "PR_BASE_SHA": base if event == "pull_request" else "",
+                       "QUEUE_BASE_SHA": base if event == "merge_group" else ""}
+                result = subprocess.run(["bash", "-ec", select], cwd=temp, env=env, capture_output=True)
+                if expected:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text().strip(), "ref=" + expected)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+
     def test_ci_triggers_and_release_chain_preserve_full_gates(self):
         workflows = ROOT / ".github/workflows"
         ci = (workflows / "ci.yml").read_text()
         release = (workflows / "release.yml").read_text()
         # Pushes to feature branches no longer duplicate PR builds; a manual
         # run is available before a PR. Release tags invoke the same workflow.
-        self.assertIn("on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n  workflow_call:\n", ci)
+        triggers = ci.split("\njobs:\n", 1)[0]
+        self.assertIn("  push:\n    branches: [main]", triggers)
+        for event in ("pull_request", "merge_group", "workflow_dispatch", "workflow_call"):
+            self.assertIn(f"\n  {event}:\n", triggers)
         self.assertNotIn("paths-ignore:", ci)
         self.assertIn("on:\n  push:\n    tags: ['v*']\n", release)
         self.assertIn("  test:\n    uses: ./.github/workflows/ci.yml", release)
@@ -89,6 +130,24 @@ class PublicReleaseTests(unittest.TestCase):
                 process = subprocess.run(["/bin/bash", "-e", "-c", command],
                                          env={**os.environ, "HOSTED_RESULT": result})
                 self.assertEqual(process.returncode == 0, result == "success")
+
+    def test_required_pr_result_rejects_skipped_missing_and_failed_jobs(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        summary = ci.split("\n  merge-result:\n", 1)[1]
+        label = summary.split("    name:", 1)[1].splitlines()[0]
+        for part in ("github.event_name == 'pull_request'", "!github.event.pull_request.draft",
+                     "github.event_name == 'merge_group'", "&& 'pr-full-regression' ||"):
+            self.assertIn(part, label)
+        self.assertIn("always()", summary)
+        command = textwrap.dedent(summary.split("        run: |\n", 1)[1])
+        success = {"HOSTED": "success", "SYSTEM": "success", "PHYSICAL": "success"}
+        subprocess.run(["bash", "-ec", command], env=success, check=True)
+        for key, job in (("HOSTED", "hosted-regression"), ("SYSTEM", "system-player"), ("PHYSICAL", "physical-mac")):
+            self.assertIn(key + ": ${{ needs." + job + ".result }}", summary)
+            for result in ("skipped", "cancelled", "failure", ""):
+                with self.subTest(job=job, result=result):
+                    outcome = subprocess.run(["bash", "-ec", command], env={**success, key: result})
+                    self.assertNotEqual(outcome.returncode, 0)
 
     def test_version_and_upgrade_guidance_are_current(self):
         subprocess.run([sys.executable, ROOT / "scripts/sync-version.py", "--check"], check=True)

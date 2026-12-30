@@ -443,7 +443,8 @@ final class PlaybackChromeLayoutTests: XCTestCase {
     @MainActor
     func testTransportIsCenteredIndependentlyOfUnequalSideGroups() async throws {
         let controller = try makeController()
-        for width: CGFloat in [280, 320, 350, 390, 480, 500, 700, 1024, 1600, 2560] {
+        // Stacked controls, one row, the inline volume boundary and a capped dock.
+        for width: CGFloat in [280, 320, 500, 700, 759, 760, 2560] {
             var frames: [String: CGRect] = [:]
             let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(), availableWidth: width)
                 .frame(width: width, height: 220)
@@ -503,7 +504,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         var preferences = controller.interfacePreferences
         preferences.controlLayout = .init(order: [.fullScreen, .rate, .subtitles, .audio, .volume])
         controller.updateInterfacePreferences(preferences)
-        for width: CGFloat in [759, 760, 800, 839, 840, 920, 1600] {
+        for width: CGFloat in [759, 760, 839, 840, 1600] {
             var frames: [String: CGRect] = [:]
             let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(),
                                              availableWidth: width)

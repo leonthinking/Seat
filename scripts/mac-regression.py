@@ -84,6 +84,7 @@ def run_suite(commit):
 
         log = execute(["./scripts/test.sh"], playback_environment())
         validate_log(log)
+        check_swift(log, (), playback_environment(), cwd=checkout)
         sdk = Path(temp) / "sdk"
         cache = ROOT / ".runtime/decoder-download"
         log += execute([sys.executable, "scripts/prepare-decoder.py", sdk, "--cache", cache])
@@ -101,8 +102,38 @@ def run_suite(commit):
 
 
 def reject_skips(log):
-    if re.search(rb"\b[1-9]\d* (?:tests? )?skipped\b|\bskipped=[1-9]|\.\.\. skipped ", log):
+    # XCTest and unittest can exit successfully with skips. Node's spec and
+    # TAP reporters also count TODO items separately from failures.
+    skipped = (r"\b[1-9]\d* (?:tests? )?skipped\b|\bskipped=[1-9]|\.\.\. skipped "
+               r"|^Test Case '.+' skipped\b|^(?:ℹ|#) (?:skipped|todo) [1-9]\d*\b")
+    if re.search(skipped.encode(), log, re.M):
         raise ValueError("A skipped test cannot be counted as a pass.")
+
+
+def check_swift(log, selectors, env, cwd=None):
+    # SwiftPM can exit zero when no test matches. Check every requested method
+    # or suite, including newly added tests, against the build we actually ran.
+    manifest = set(subprocess.check_output(
+        ["swift", "test", "--disable-sandbox", "list", "--skip-build"], cwd=cwd, env=env, text=True
+    ).splitlines())
+    expected = set()
+    for selector in selectors:
+        if selector.endswith(("/", ".")):
+            matches = {test for test in manifest if test.startswith(selector)}
+        else:
+            matches = {selector} & manifest
+        if not matches:
+            raise ValueError(f"No Swift tests found for {selector}")
+        expected.update(matches)
+    if not selectors:
+        expected = manifest
+    passed = {f"{suite}/{method}" for suite, method in re.findall(
+        r"Test Case '-\[([^\s]+) ([^\]]+)\]' passed", log.decode(errors="replace")
+    )}
+    if not expected or expected - passed:
+        missing = ", ".join(sorted(expected - passed)[:5])
+        raise ValueError(f"Incomplete Swift run. Missing {len(expected - passed)} tests. {missing}")
+    return len(expected)
 
 
 def validate_sdk_log(log):

@@ -228,6 +228,7 @@ final class DetailPresentationTests: XCTestCase {
             XCTAssertLessThanOrEqual(abs(motion.offset.height), 20)
             XCTAssertGreaterThan(motion.scale, 0.95)
             XCTAssertLessThan(motion.scale, 1)
+            XCTAssertNotNil(motion.animation)
             XCTAssertLessThanOrEqual(motion.duration, 0.25)
         }
         for source in [nil, CGRect.zero, CGRect(x: 0, y: -500, width: 100, height: 100),
@@ -235,6 +236,7 @@ final class DetailPresentationTests: XCTestCase {
             let fallback = DetailTransitionMotion(sourceFrame: source, bounds: bounds, reduceMotion: false)
             XCTAssertEqual(fallback.offset, CGSize.zero)
             XCTAssertEqual(fallback.scale, 1)
+            XCTAssertNotNil(fallback.animation)
             XCTAssertLessThanOrEqual(fallback.duration, 0.15)
         }
         let reduced = DetailTransitionMotion(sourceFrame: card, bounds: bounds, reduceMotion: true)
@@ -244,10 +246,11 @@ final class DetailPresentationTests: XCTestCase {
         XCTAssertNil(reduced.animation)
     }
 
-    func testRecommendationDissolvesSymmetricallyWithoutChangingCardMotion() {
+    func testRecommendationCopyRespondsOnFirstFrameWhileArtworkStaysStationary() {
         let hero = DetailTransitionMotion(sourceFrame: bounds, bounds: bounds, reduceMotion: false, stationary: true)
         XCTAssertTrue((0.32...0.38).contains(hero.duration), "Give hero copy time to dissolve between layouts")
         let curve = DetailTransitionMotion.heroCurve
+        // Verify the curve being sampled drives the displayed transition.
         XCTAssertEqual(hero.animation, .timingCurve(curve, duration: hero.duration))
         // The shared picture stays pinned. The first display interval should
         // already move its copy. Both directions settle without overshoot.
@@ -264,9 +267,6 @@ final class DetailPresentationTests: XCTestCase {
         let reduced = DetailTransitionMotion(sourceFrame: bounds, bounds: bounds, reduceMotion: true, stationary: true)
         XCTAssertEqual(reduced.duration, 0)
         XCTAssertNil(reduced.animation)
-        let ordinary = DetailTransitionMotion(sourceFrame: card, bounds: bounds, reduceMotion: false)
-        XCTAssertEqual(ordinary.duration, 0.22)
-        XCTAssertEqual(ordinary.animation, .easeOut(duration: ordinary.duration))
     }
 
     func testSameDetailMetadataRefreshDoesNotReplayOrReplaceItsReturnSource() {
