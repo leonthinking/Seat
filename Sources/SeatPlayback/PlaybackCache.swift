@@ -11,6 +11,7 @@ public struct PlaybackCacheSettings: Codable, Equatable, Sendable {
     public var mode: Mode = .smart
     public var customMiB = 256
     public var extendOnStalls = true
+    public var adaptiveStartup = true
 
     public init() {}
 
@@ -26,7 +27,56 @@ public struct PlaybackCacheSettings: Codable, Equatable, Sendable {
         mode = (try? values.decode(Mode.self, forKey: .mode)) ?? mode
         customMiB = (try? values.decode(Int.self, forKey: .customMiB)) ?? customMiB
         extendOnStalls = (try? values.decode(Bool.self, forKey: .extendOnStalls)) ?? extendOnStalls
+        adaptiveStartup = (try? values.decode(Bool.self, forKey: .adaptiveStartup)) ?? adaptiveStartup
         self = normalized
+    }
+}
+
+/// One decision per fresh demux sample, while the playback clock is still
+/// paused at its final starting position. No probes or additional requests.
+struct PlaybackStartupBuffer {
+    enum Decision { case measure, prebuffer, play }
+    static let maximumWait: TimeInterval = 12
+    static let progressTimeout: TimeInterval = 1.5
+    private let speed: Double
+    private let demand: Double
+    private var baseline: (time: Double, bytes: Double)?
+    private var lastGrowth: (time: Double, bytes: Double)?
+
+    init?(bitrate: Double?, speed: Double, remaining: Double?) {
+        guard let bitrate, bitrate.isFinite, bitrate > 0, PlaybackRate.allowedRange.contains(speed),
+              let remaining, remaining.isFinite, remaining / speed > Self.maximumWait else { return nil }
+        self.speed = speed
+        demand = bitrate / 8 * speed
+        guard demand.isFinite, demand > 0 else { return nil }
+    }
+
+    mutating func decide(elapsed: TimeInterval, ahead: Double?, bytes: Double?, capacity: Double?) -> Decision {
+        guard elapsed.isFinite, elapsed >= 0, elapsed < Self.maximumWait,
+              let ahead, ahead.isFinite, ahead >= 0, let bytes, bytes.isFinite, bytes >= 0,
+              let capacity, capacity.isFinite, bytes < capacity * 0.95 else { return .play }
+        let runway = ahead / speed
+        guard let baseline, let previous = lastGrowth else {
+            // An already primed stream should start without a sampling delay.
+            guard runway < 2 else { return .play }
+            self.baseline = (elapsed, bytes)
+            lastGrowth = self.baseline
+            return .measure
+        }
+        guard elapsed >= previous.time, bytes >= previous.bytes else { return .play }
+        if bytes > previous.bytes { lastGrowth = (elapsed, bytes) }
+        guard elapsed - previous.time < Self.progressTimeout else { return .play }
+        let span = elapsed - baseline.time
+        guard span >= 0.4 else { return runway >= 2 ? .play : .measure }
+        // During pause, packet growth measures what the decoder receives.
+        // The upstream relay may read in bursts or already have data queued.
+        let supply = (bytes - baseline.bytes) / span / demand
+        if supply >= 1.2 { return .play }
+        // Cover two seconds of jitter plus the estimated shortfall over
+        // the next 24 seconds. Long-run bandwidth deficits cannot be cached away.
+        let target = min(6, 2 + max(0, 1 - supply) * 24)
+        if runway >= target { return .play }
+        return span >= 0.8 && bytes > baseline.bytes ? .prebuffer : .measure
     }
 }
 

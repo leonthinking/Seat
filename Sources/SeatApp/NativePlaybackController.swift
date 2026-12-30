@@ -321,6 +321,8 @@ final class NativePlaybackController: ObservableObject {
     private var seekingLocally: Bool { seekingOutro || manualSeekTarget != nil }
     private var startGate = PlaybackStartGate()
     @Published var preparing = true
+    @Published private(set) var isPrebuffering = false
+    private var skipPrebuffer = false
     @Published var errorMessage: String?
     @Published var syncMessage = "等待播放"
     @Published var playbackLabel = "正在准备"
@@ -491,6 +493,7 @@ final class NativePlaybackController: ObservableObject {
     func setPlaybackRequested(_ playing: Bool) {
         guard !switchingEpisode else { return }
         explicitPauseRequested = !playing
+        if playing && preparing { skipPrebuffer = true }
         if !playing { outroSkipTask?.cancel() }
         guard !stopped, !preparing, let engine = localEngine else { return }
         if playing {
@@ -538,6 +541,22 @@ final class NativePlaybackController: ObservableObject {
         guard !stopped, !preparing, !explicitPauseRequested else { return }
         guard !minimizePausePolicy.blocksAutomaticPlayback else { pauseForWindow(); return }
         if let engine = localEngine { engine.play() } else { player.play() }
+    }
+
+    func skipStartupBuffer() {
+        if isPrebuffering { skipPrebuffer = true }
+    }
+
+    /// Let the ordinary autoplay gate make the final decision, even when
+    /// the viewer skips the wait, closes the window or requests a pause.
+    private func prepareStartupBuffer(engine: LocalPlaybackEngine, bitrate: Double?) async throws {
+        defer { if isPrebuffering { isPrebuffering = false } }
+        try await engine.waitForStartupBuffer(estimatedBitrate: bitrate, shouldContinue: {
+            self.isActive && self.preparing && self.localEngine === engine && !self.skipPrebuffer
+                && !self.explicitPauseRequested && !self.minimizePausePolicy.blocksAutomaticPlayback
+        }, onWaiting: {
+            self.isPrebuffering = true
+        })
     }
 
     private func compatibilityPlaybackIntentChanged() {
@@ -606,9 +625,9 @@ final class NativePlaybackController: ObservableObject {
             if capability == .localDecoder {
                 let engine = try LocalPlaybackEngine()
                 localEngine = engine
+                let bitrate = item.initialPlaybackBitrate(for: negotiated.mediaSourceID)
                 try await engine.load(url: streamURL, startSeconds: Double(negotiated.resumeTicks) / 10_000_000,
-                                      estimatedBitrate: item.initialPlaybackBitrate(for: negotiated.mediaSourceID),
-                                      inputByteCount: playbackRelay?.inputByteCount)
+                                      estimatedBitrate: bitrate, inputByteCount: playbackRelay?.inputByteCount)
                 guard !stopped else { engine.shutdown(); return }
                 engine.setVolume(volume)
                 await applyInitialPlaybackRate(engine: engine)
@@ -616,6 +635,10 @@ final class NativePlaybackController: ObservableObject {
                 guard !stopped else { engine.shutdown(); return }
                 updateTracks(from: engine.snapshot)
                 try await applyInitialSeriesSkip(engine: engine)
+                if negotiated.method == .directPlay, !streamURL.isFileURL {
+                    try await prepareStartupBuffer(engine: engine, bitrate: bitrate)
+                    try Task.checkCancellation()
+                }
                 guard !stopped else { engine.shutdown(); return }
                 elapsedSeconds = engine.snapshot.seconds
                 durationSeconds = engine.snapshot.duration ?? item.durationSeconds
@@ -675,6 +698,8 @@ final class NativePlaybackController: ObservableObject {
                 Task { @MainActor in self?.sample() }
             }
             resumeAutomatically()
+        } catch is CancellationError where Task.isCancelled {
+            if !stopped { await stop() }
         } catch {
             guard !stopped, errorMessage == nil else { return }
             diagnostics.record(.playbackStart, error: player.currentItem?.error ?? error, engine: playbackEngine)
@@ -1616,7 +1641,7 @@ struct PlaybackStage<Video: View>: View {
 
     private var activityLabel: String? {
         if controller.stopping { return "正在保存进度" }
-        if controller.preparing { return "正在准备播放" }
+        if controller.preparing { return controller.isPrebuffering ? "正在预缓冲" : "正在准备播放" }
         guard controller.episodeRecoveryChoice == nil else { return nil }
         if controller.switchingEpisode || controller.loadingNextEpisode { return "正在切换单集" }
         if controller.localEngine != nil && controller.isActive && controller.isBuffering { return "正在缓冲" }
@@ -1658,12 +1683,25 @@ struct PlaybackStage<Video: View>: View {
                         .padding(min(32, available.size.width / 12))
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
                     } else if let activityLabel {
-                        ProgressView()
-                            .controlSize(.large)
-                            .tint(.white)
-                            .shadow(color: .black, radius: 2)
-                            .accessibilityLabel(activityLabel)
-                            .allowsHitTesting(false)
+                        VStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.large)
+                                .tint(.white)
+                                .shadow(color: .black, radius: 2)
+                                .accessibilityLabel(activityLabel)
+                                .allowsHitTesting(false)
+                            if controller.preparing && controller.isPrebuffering {
+                                Button("立即播放") { controller.skipStartupBuffer() }
+                                    .buttonStyle(.borderedProminent)
+                                    .accessibilityIdentifier("playback-skip-prebuffer")
+                                    .help("跳过本次预缓冲，不改变智能缓存设置。")
+                            }
+                        }
+                        // Center the actionable wait in the space between header and
+                        // dock. Keep its target still when the controls fade away.
+                        .offset(y: controller.isPrebuffering
+                                ? (headerHeight + (interaction.controlsAtTop ? dockHeight : -dockHeight)) / 2
+                                : 0)
                     }
                 }
                 .frame(width: available.size.width, height: available.size.height)
