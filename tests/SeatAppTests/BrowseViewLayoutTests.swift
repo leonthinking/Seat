@@ -6880,6 +6880,8 @@ final class BrowseViewLayoutTests: XCTestCase {
             let host = makeHost(model: model, size: size, detailPresentation: presentation,
                                 sidebarReport: { frames = $0 }, animateCarousel: true)
             defer { host.window.contentViewController = nil; host.window.close() }
+            let visit = HeroVisit()
+            if changingTone { visit.install(on: host.controller) }
             host.window.alphaValue = 0
             host.window.setFrameOrigin(NSPoint(x: -32000, y: -32000))
             host.window.orderFront(nil)
@@ -6891,6 +6893,36 @@ final class BrowseViewLayoutTests: XCTestCase {
             try await settleNavigationChange(view)
             let home = try XCTUnwrap(frames["home-hero-title"])
             func follow(_ action: String) async throws {
+                if changingTone {
+                    visit.clock.fraction = 0.1
+                    defer { visit.clock.fraction = nil }
+                    try pressAction(action, in: view)
+                    try await settleNavigationChange(view)
+                    var prior: HeroInk?
+                    for step in [0.1, 0.4, 0.49, 0.5, 0.51, 0.6, 0.9] {
+                        visit.clock.fraction = step
+                        try await settle(view)
+                        let image = try heroInk(XCTUnwrap(frames["moving-hero-title"]), in: view)
+                        let reds = stride(from: 0, to: image.pixels.count, by: 4).map { image.pixels[$0] }.sorted()
+                        // A uniform gray blend would hide the title on the
+                        // dissolving backdrop. A hard switch changes all glyphs at once.
+                        let background = Int(reds[reds.count / 2])
+                        let contrast = max(background - Int(reds[reds.count / 50]),
+                                           Int(reds[reds.count * 49 / 50]) - background)
+                        XCTAssertGreaterThan(contrast, 75, "\(id) \(action) \(step)")
+                        if (0.49...0.51).contains(step) {
+                            if let prior {
+                                XCTAssertLessThan(image.difference(from: prior), 15, "\(id) \(action)")
+                            }
+                            prior = image
+                        }
+                    }
+                    visit.clock.fraction = nil
+                    try await waitUntil("Complete the change of ink") { !presentation.isTransitioning }
+                    try await settle(view)
+                    XCTAssertNil(frames["moving-hero-title"])
+                    return
+                }
                 try pressAction(action, in: view)
                 let deadline = ProcessInfo.processInfo.systemUptime + 3
                 var singleTitleMoved = false
@@ -6899,7 +6931,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                     try await Task.sleep(for: .milliseconds(16))
                     view.layoutSubtreeIfNeeded()
                     singleTitleMoved = singleTitleMoved || frames["moving-hero-title"] != nil
-                    if !changingTone && id != "truncate" {
+                    if id != "truncate" {
                         // Both endpoints leave these strips clear. A short title crosses
                         // the gap above it. A wrapped title must stay out of the year column.
                         var strip = id == "short"
@@ -6943,6 +6975,257 @@ final class BrowseViewLayoutTests: XCTestCase {
         }
     }
 
+    // Hold the actual navigation transaction at fixed progress values. A late
+    // display tick must not let the test skip the middle of a transition.
+    private final class HeroClock: NSObject, CustomAnimation, @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Double?
+        var fraction: Double? {
+            get { lock.withLock { value } }
+            set { lock.withLock { value = newValue } }
+        }
+
+        func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
+            fraction.map { value.scaled(by: $0) }
+        }
+    }
+
+    private struct HeroPage: Equatable {
+        var boxes: [String: CGRect] = [:]
+        var text: [String: String] = [:]
+
+        init(_ title: FilmHeroBounds.Title?, _ labels: [FilmHeroCopyField: FilmHeroBounds.Label], _ proxy: GeometryProxy) {
+            if let title { boxes["title"] = proxy[title.bounds] }
+            for (key, slot) in labels {
+                boxes[key.rawValue] = proxy[slot.bounds]
+                text[key.rawValue] = slot.text
+            }
+        }
+    }
+
+    @MainActor
+    private final class HeroVisit {
+        let clock = HeroClock()
+        var home: HeroPage?
+        var detail: HeroPage?
+
+        func install(on controller: NSHostingController<AnyView>) {
+            controller.rootView = AnyView(controller.rootView
+                .backgroundPreferenceValue(FilmHeroBounds.self) { bounds in
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onChange(of: HeroPage(bounds.home, bounds.homeFields, proxy), initial: true) { _, page in
+                                self.home = page
+                            }
+                            .onChange(of: HeroPage(bounds.detail, bounds.detailFields, proxy), initial: true) { _, page in
+                                self.detail = page
+                            }
+                    }
+                }
+                .transaction { transaction in
+                    if self.clock.fraction != nil && transaction.animation != nil {
+                        transaction.animation = Animation(self.clock)
+                    }
+                })
+        }
+    }
+
+    // Capture the rendered region, including clipping. Compare pixels in the
+    // local coordinate system so motion itself does not count as a change.
+    private struct HeroInk {
+        let width: Int
+        let height: Int
+        let scale: CGFloat
+        let pixels: [UInt8]
+
+        var center: [UInt8] {
+            let index = (width * (height / 2) + width / 2) * 4
+            return Array(pixels[index..<(index + 3)])
+        }
+
+        func difference(from other: Self) -> Double {
+            let w = min(width, other.width), h = min(height, other.height)
+            var sum = 0
+            for y in 0..<h {
+                for x in 0..<w {
+                    let a = Int(pixels[(y * width + x) * 4])
+                    let b = Int(other.pixels[(y * other.width + x) * 4])
+                    sum += abs(a - b)
+                }
+            }
+            return Double(sum) / Double(w * h)
+        }
+
+        var lines: (count: Int, bottom: CGFloat) {
+            var count = 0, last = -height
+            for y in 0..<height {
+                var ink = 0
+                for x in 0..<width where pixels[(y * width + x) * 4] > 150 { ink += 1 }
+                guard ink >= 3 else { continue }
+                if CGFloat(y - last) > 4 * scale { count += 1 }
+                last = y
+            }
+            return (count, CGFloat(last + 1) / scale)
+        }
+    }
+
+    @MainActor
+    private func heroInk(_ rect: CGRect, in view: NSView) throws -> HeroInk {
+        var region = rect.integral
+        XCTAssertTrue(view.bounds.contains(region), "Moving text left the viewport: \(rect)")
+        if !view.isFlipped { region.origin.y = view.bounds.height - region.maxY }
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: region))
+        view.cacheDisplay(in: region, to: bitmap)
+        return HeroInk(width: bitmap.pixelsWide, height: bitmap.pixelsHigh,
+                       scale: CGFloat(bitmap.pixelsHigh) / region.height, pixels: try sRGBPixels(bitmap))
+    }
+
+    @MainActor
+    func testExpandedHeroAndSelectedVersionReturnWithoutMidpointCuts() async throws {
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        let id = "expanded-hero"
+        var row = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: false)
+        row["CommunityRating"] = 8.4
+        row["RunTimeTicks"] = 54_000_000_000
+        row["Overview"] = (1...13).map { "第\($0)行 一段展开后才能读完的简介" }.joined(separator: "\n")
+        row["ImageTags"] = ["Logo": "banner"]
+        row["ProductionYear"] = nil
+        var full = row
+        full["ProductionYear"] = 2026
+        full["ImageTags"] = ["Logo": "poster"]
+        full["MediaSources"] = [["Id": "short", "Name": "影院版", "RunTimeTicks": 54_000_000_000],
+                                ["Id": "long", "Name": "加长版", "RunTimeTicks": 72_000_000_000]]
+        full["CommunityRating"] = 9.7
+        fixture.server.configureArtwork(try solidArtwork(.black), itemID: id, delay: 0)
+        func logo(_ color: NSColor) throws -> Data {
+            let image = NSImage(size: NSSize(width: 240, height: 60), flipped: false) { rect in
+                color.setFill()
+                rect.insetBy(dx: 36, dy: 10).fill()
+                return true
+            }
+            return try XCTUnwrap(image.tiffRepresentation)
+        }
+        fixture.server.configureArtwork(try logo(.magenta), itemID: id, delay: 0, type: .logo)
+        let replacement = try logo(.cyan)
+        BrowseLayoutURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/Users/fixture-user/Items": return .init(body: ["Items": [row], "TotalRecordCount": 1])
+            case "/Users/fixture-user/Items/" + id: return .init(body: full)
+            default:
+                var reply = fixture.server.reply(to: request)
+                if request.url?.path == "/Items/\(id)/Images/Logo", request.url?.query?.contains("poster") == true {
+                    reply.imageData = replacement
+                }
+                return reply
+            }
+        }
+        let presentation = DetailPresentation()
+        var frames: [String: CGRect] = [:]
+        let visit = HeroVisit()
+        let host = makeHost(model: model, size: NSSize(width: 1400, height: 1000), detailPresentation: presentation,
+                            sidebarReport: { frames = $0 }, animateCarousel: true)
+        defer { visit.clock.fraction = nil; host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        visit.install(on: host.controller)
+        host.window.orderBack(nil)
+        model.refresh()
+        try await waitUntil("Load a banner with a long summary") {
+            frames["home-hero-metadata"] != nil && model.windowPalette?.itemID == id
+        }
+        try await settleNavigationChange(view)
+        try pressAction("home-featured-detail", in: view)
+        try await waitUntil("Load both cuts") { !model.detailLoading && frames["detail-version-strip"] != nil && !presentation.isTransitioning }
+        try await settleNavigationChange(view)
+        try pressAction("detail-version-option-1", in: view)
+        try pressAction("episode-overview-expansion", in: view)
+        try await settleNavigationChange(view)
+        let home = try XCTUnwrap(visit.home), detail = try XCTUnwrap(visit.detail)
+        XCTAssertEqual(home.text["duration"], "90 分钟")
+        XCTAssertEqual(detail.text["duration"], "120 分钟")
+        XCTAssertNotEqual(try XCTUnwrap(home.text["rating"]), try XCTUnwrap(detail.text["rating"]))
+        XCTAssertNil(home.text["year"])
+        XCTAssertEqual(detail.text["year"], "2026")
+        XCTAssertGreaterThan(try XCTUnwrap(detail.boxes["overview"]).height, 240)
+        XCTAssertEqual(model.detail?.artworkSources(for: .detailBackdrop),
+                       model.homeRecommendations.first?.artworkSources(for: .detailBackdrop))
+
+        func follow(_ action: String, entering: Bool) async throws {
+            visit.clock.fraction = 0.1
+            defer { visit.clock.fraction = nil }
+            try pressAction(action, in: view)
+            if entering {
+                try await waitUntil("The same picture receives its new logo and score") {
+                    frames["detail-hero-logo"] != nil &&
+                    visit.detail?.text["rating"] == detail.text["rating"] && !model.detailLoading
+                }
+            }
+            var middle: [String: [HeroInk]] = [:]
+            var logos: [[UInt8]] = []
+            var lastLines: (count: Int, bottom: CGFloat)?
+            for step in [0.1, 0.4, 0.49, 0.5, 0.51, 0.6, 0.9] {
+                visit.clock.fraction = step
+                try await settle(view)
+                XCTAssertTrue(presentation.isTransitioning && presentation.motion.stationary)
+                let p = entering ? step : 1 - step
+                func sample(_ field: String) throws -> HeroInk {
+                    try heroInk(XCTUnwrap(frames["moving-hero-" + field], "\(field) missing at \(step)"), in: view)
+                }
+                let title = try sample("title")
+                logos.append(title.center)
+                let overview = try XCTUnwrap(frames["moving-hero-overview"])
+                let lines = try sample("overview").lines
+                let start = try XCTUnwrap(home.boxes["overview"]).height
+                let end = try XCTUnwrap(detail.boxes["overview"]).height
+                XCTAssertEqual(overview.height, start + (end - start) * p, accuracy: 2)
+                XCTAssertGreaterThan(lines.bottom, overview.height - 25, "Empty lines appeared at \(step)")
+                if (0.49...0.51).contains(step) {
+                    if let lastLines {
+                        XCTAssertLessThanOrEqual(abs(lastLines.count - lines.count), 1)
+                        XCTAssertLessThan(abs(lastLines.bottom - lines.bottom), 25)
+                    }
+                    lastLines = lines
+                    for field in ["rating", "duration", "title"] {
+                        let image = try sample(field)
+                        XCTAssertGreaterThan(image.lines.count, 0, "Missing \(field) at \(step)")
+                        middle[field, default: []].append(image)
+                    }
+                }
+                if p > 0.85 {
+                    XCTAssertEqual(try sample("year").lines.count, 1, "Detail-only year should be visible")
+                } else if abs(p - 0.6) < 0.001 {
+                    XCTAssertEqual(try sample("year").lines.count, 0, "Leave room before fading in the year")
+                }
+            }
+            for (field, images) in middle {
+                for (a, b) in zip(images, images.dropFirst()) {
+                    XCTAssertLessThan(a.difference(from: b), 15, "Hard cut in \(field) on \(action)")
+                }
+            }
+            let ends = entering ? logos : Array(logos.reversed())
+            let banner = try XCTUnwrap(ends.first), poster = try XCTUnwrap(ends.last)
+            XCTAssertGreaterThan(banner[0], 220)
+            XCTAssertLessThan(banner[1], 30)
+            XCTAssertGreaterThan(poster[1], 220)
+            XCTAssertLessThan(poster[0], 30)
+            XCTAssertTrue(ends.allSatisfy { $0[2] > 210 }, "The common blue channel must not flash")
+            visit.clock.fraction = nil
+            try await waitUntil("Complete the controlled transition") { !presentation.isTransitioning }
+            try await settleNavigationChange(view)
+        }
+        try await follow("toolbar-back", entering: false)
+        XCTAssertEqual(visit.home?.text["duration"], "90 分钟")
+        try await follow("home-featured-detail", entering: true)
+        XCTAssertGreaterThan(try XCTUnwrap(visit.detail?.boxes["overview"]).height, 240)
+        await model.shutdown()
+    }
+
     @MainActor
     func testRecommendationFieldsStayVisibleDuringEntryAndBack() async throws {
         let app = NSApplication.shared
@@ -6974,79 +7257,71 @@ final class BrowseViewLayoutTests: XCTestCase {
                             sidebarReport: { frames = $0 }, animateCarousel: true)
         defer { host.window.contentViewController = nil; host.window.close() }
         let view = host.controller.view
+        let visit = HeroVisit()
+        visit.install(on: host.controller)
         host.window.orderBack(nil)
         model.refresh()
         try await waitUntil("Load a banner with all five shared fields") {
             frames["home-hero-metadata"] != nil && model.windowPalette?.itemID == id
         }
         let fields = ["title", "rating", "year", "kind", "duration", "overview"]
-        // A measured but transparent copy would pass geometry checks. Sample
-        // the actual ink on the black fixture in the very same animation frame.
-        func hasInk(_ rects: [CGRect]) throws -> Bool {
-            let bounds = rects.reduce(CGRect.null) { $0.union($1) }.integral
-            guard view.bounds.contains(bounds) else { return false }
-            var region = bounds
-            if !view.isFlipped { region.origin.y = view.bounds.height - bounds.maxY }
-            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: region))
-            view.cacheDisplay(in: region, to: bitmap)
-            let data = try sRGBPixels(bitmap)
-            let sx = CGFloat(bitmap.pixelsWide) / bounds.width
-            let sy = CGFloat(bitmap.pixelsHigh) / bounds.height
-            return rects.allSatisfy { rect in
-                let box = rect.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
-                var ink = 0
-                for y in Int(box.minY * sy)..<Int(box.maxY * sy) {
-                    for x in Int(box.minX * sx)..<Int(box.maxX * sx) {
-                        if data[(y * bitmap.pixelsWide + x) * 4] > 160 { ink += 1 }
-                    }
-                }
-                return CGFloat(ink) > rect.width * rect.height * sx * sy * 0.01
-            }
-        }
-        func follow(_ action: String, width: CGFloat) async throws -> [CGRect] {
-            var samples: [CGRect] = []
+        // The six labels exist on both pages in this fixture. Only the
+        // mounting and unmounting transactions can have no overlay.
+        func follow(_ action: String, width: CGFloat) async throws -> [[String: CGRect]] {
+            var samples: [[String: CGRect]] = []
+            visit.clock.fraction = 0.05
+            defer { visit.clock.fraction = nil }
             try pressAction(action, in: view)
-            let deadline = ProcessInfo.processInfo.systemUptime + 3
-            while presentation.isTransitioning && ProcessInfo.processInfo.systemUptime < deadline {
-                try await Task.sleep(for: .milliseconds(12))
-                view.layoutSubtreeIfNeeded()
-                let rects = fields.compactMap { frames["moving-hero-" + $0] }
-                guard !rects.isEmpty else { continue }
-                guard rects.count == fields.count else {
-                    XCTFail("Missing shared text on \(action), \(frames.keys)")
-                    continue
+            try await waitUntil("Mount the moving title before sampling") { frames["moving-hero-title"] != nil }
+            for index in 1...19 {
+                visit.clock.fraction = Double(index) / 20
+                try await settle(view)
+                XCTAssertTrue(presentation.isTransitioning)
+                var sample: [String: CGRect] = [:]
+                for key in fields {
+                    let context = "\(action) at \(width), step \(index), \(key)"
+                    let rect = try XCTUnwrap(frames["moving-hero-" + key], context)
+                    XCTAssertFalse(sample.values.contains { $0.intersects(rect.insetBy(dx: 1, dy: 1)) }, context)
+                    let ink = try heroInk(rect, in: view)
+                    let bright = stride(from: 0, to: ink.pixels.count, by: 4).count { ink.pixels[$0] > 160 }
+                    XCTAssertGreaterThan(bright, ink.width * ink.height / 100, context)
+                    sample[key] = rect
                 }
-                for (index, rect) in rects.enumerated() {
-                    XCTAssertFalse(rects.prefix(index).contains { $0.intersects(rect.insetBy(dx: 1, dy: 1)) },
-                                   "Shared text overlaps at \(width) on \(action) \(rects)")
-                }
-                if try hasInk(rects) {
-                    samples.append(rects[1])
-                    if samples.count == 3 {
-                        try savePreviewIfRequested(view, name: "hero-copy-\(Int(width))-\(action)")
-                    }
-                }
+                samples.append(sample)
+                if index == 10 { try savePreviewIfRequested(view, name: "hero-copy-\(Int(width))-\(action)") }
             }
+            visit.clock.fraction = nil
+            try await waitUntil("Unmount the finished transition") { !presentation.isTransitioning }
             try await settleNavigationChange(view)
-            XCTAssertFalse(presentation.isTransitioning)
             XCTAssertTrue(fields.allSatisfy { frames["moving-hero-" + $0] == nil })
             return samples
         }
         for width: CGFloat in [1400, 760] {
             host.window.setContentSize(.init(width: width, height: 870))
             try await settleNavigationChange(view)
-            let home = try XCTUnwrap(frames["home-hero-metadata"])
+            let home = try XCTUnwrap(visit.home).boxes
             let entering = try await follow("home-featured-detail", width: width)
-            let detail = try XCTUnwrap(frames["detail-hero-metadata"])
+            let detail = try XCTUnwrap(visit.detail).boxes
             let returning = try await follow("toolbar-back", width: width)
-            XCTAssertEqual(frames["home-hero-metadata"], home)
-            for sequence in [entering, Array(returning.reversed())] {
-                let distance = hypot(detail.minX - home.minX, detail.minY - home.minY)
-                XCTAssertGreaterThan(distance, 10)
-                XCTAssertTrue(sequence.contains { rating in
-                    hypot(rating.minX - home.minX, rating.minY - home.minY) > distance * 0.15 &&
-                        hypot(rating.minX - detail.minX, rating.minY - detail.minY) > distance * 0.15
-                }, "Missing visible intermediate frames at \(width) \(sequence)")
+            XCTAssertEqual(visit.home?.boxes, home)
+            for key in fields {
+                let a = try XCTUnwrap(home[key]), b = try XCTUnwrap(detail[key])
+                let distance = hypot(a.minX - b.minX, a.minY - b.minY)
+                for sequence in [entering, Array(returning.reversed())] {
+                    let path = [a] + (try sequence.map { try XCTUnwrap($0[key]) }) + [b]
+                    let context = "\(width) \(key) \(path.map { $0.origin })"
+                    for (from, to) in zip(path, path.dropFirst()) {
+                        XCTAssertLessThan(hypot(to.minX - from.minX, to.minY - from.minY), 0.3 * distance + 4, context)
+                        XCTAssertGreaterThanOrEqual(to.minX, min(a.minX, b.minX) - 2, context)
+                        XCTAssertLessThanOrEqual(to.minX, max(a.minX, b.minX) + 2, context)
+                    }
+                    if distance > 10 {
+                        XCTAssertTrue(path.contains {
+                            hypot($0.minX - a.minX, $0.minY - a.minY) > distance * 0.2 &&
+                            hypot($0.minX - b.minX, $0.minY - b.minY) > distance * 0.2
+                        }, context)
+                    }
+                }
             }
         }
         // Reverse before entry completes. The outgoing detail preference

@@ -269,7 +269,8 @@ struct MediaDetailView: View {
                 overview(cinematic: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .modifier(FilmHeroSupportingCopy(detail: true))
+            // Keep the targets measured by the moving fields stationary.
+            .modifier(FilmHeroSupportingCopy(detail: true, slide: 0))
         }
         .background(BrowseNavigationFrame(id: "detail-hero-info"))
     }

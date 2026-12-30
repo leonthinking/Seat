@@ -75,33 +75,64 @@ struct FilmHeroMetadata: View {
     }
 }
 
+// When a new rendition reverses contrast, a uniform gray midpoint would
+// disappear against the dissolving backdrop. Move a narrow blend across
+// the existing glyphs so most of the ink retains its original contrast.
+private func heroInk(_ home: Color, _ detail: Color, progress: CGFloat) -> AnyShapeStyle {
+    if home == detail || progress <= 0.3 { return AnyShapeStyle(home) }
+    if progress >= 0.7 { return AnyShapeStyle(detail) }
+    let edge = (progress - 0.3) / 0.4 * 1.08
+    return AnyShapeStyle(LinearGradient(stops: [
+        .init(color: detail, location: max(0, edge - 0.08)),
+        .init(color: home, location: min(1, edge))
+    ], startPoint: .leading, endPoint: .trailing))
+}
+
 struct FilmHeroText: View {
     let field: FilmHeroCopyField
     let text: String
     let isLight: Bool
     var progress: CGFloat = 0
     var expanded = false
+    var detailLight: Bool?
+    var changingValue = false
+
+    private func ink(light: Color, dark: Color) -> AnyShapeStyle {
+        heroInk(isLight ? light : dark, (detailLight ?? isLight) ? light : dark, progress: progress)
+    }
+
+    // Only replace the differing digits at minimum opacity. Never show
+    // intermediate runtimes or superimpose two different numbers.
+    private var valueOpacity: Double { changingValue ? min(1, abs(progress - 0.5) * 5) : 1 }
 
     var body: some View {
         if field == .overview {
             Text(text)
                 .font(.system(size: 14 - progress)).lineSpacing(4 + 2 * progress)
                 .lineLimit(expanded ? nil : 3)
-                .foregroundStyle(isLight ? Color.black.opacity(0.93 - progress * 0.08)
-                                         : .white.opacity(1 - progress * 0.07))
+                .fixedSize(horizontal: false, vertical: expanded)
+                .foregroundStyle(ink(light: .black.opacity(0.93 - progress * 0.08),
+                                     dark: .white.opacity(1 - progress * 0.07)))
+                .opacity(valueOpacity)
         } else {
             HStack(spacing: 5) {
                 if field == .rating {
                     Image(systemName: "star.fill")
-                        .foregroundStyle(isLight ? Color(red: 0.58, green: 0.32, blue: 0) : .yellow)
-                    Text(text).bold()
+                        .foregroundStyle(ink(light: Color(red: 0.58, green: 0.32, blue: 0), dark: .yellow))
+                    Text(text).bold().opacity(valueOpacity)
+                } else if field == .duration, changingValue, text.hasSuffix(" 分钟") {
+                    HStack(spacing: 0) {
+                        Text(String(text.dropLast(" 分钟".count))).opacity(valueOpacity)
+                        Text(" 分钟").fixedSize()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 } else {
-                    Text(text)
+                    Text(text).opacity(valueOpacity)
                 }
             }
             .lineLimit(1).minimumScaleFactor(0.8)
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(isLight ? Color.black.opacity(0.93) : .white)
+            .foregroundStyle(ink(light: .black.opacity(0.93), dark: .white))
         }
     }
 }
@@ -230,10 +261,9 @@ struct FilmHeroOverlay: View {
         var body: some View {
             if let home, let detail {
                 let title = interpolate(home.rect, detail.rect)
-                let style = progress < 0.5 ? home : detail
-                FilmHeroTitle(name: style.name, width: style.width, logo: style.logo,
-                              isLight: style.isLight, isDetail: true, reportsFrame: false)
-                    .foregroundStyle(style.isLight ? Color.black.opacity(0.93) : .white)
+                heading(home, detail)
+                    .foregroundStyle(heroInk(home.isLight ? .black.opacity(0.93) : .white,
+                                             detail.isLight ? .black.opacity(0.93) : .white, progress: progress))
                     .frame(width: title.width, height: title.height, alignment: .bottomLeading)
                     .clipped()
                     .background(SeatSidebarGeometry(id: "moving-hero-title"))
@@ -250,6 +280,26 @@ struct FilmHeroOverlay: View {
                         label(field, home: home, detail: detail, row: row, offset: offset)
                     }
                 }
+            }
+        }
+
+        private func title(_ value: Endpoint) -> FilmHeroTitle {
+            FilmHeroTitle(name: value.name, width: value.width, logo: value.logo,
+                          isLight: value.isLight, isDetail: true, reportsFrame: false)
+        }
+
+        @ViewBuilder private func heading(_ home: Endpoint, _ detail: Endpoint) -> some View {
+            if home.logo?.source != detail.logo?.source || (home.logo == nil && home.name != detail.name) {
+                // Premultiplied colors must add to one, including transparent
+                // margins. Normal source-over would dim shared opaque pixels.
+                let mix = min(1, max(0, (progress - 0.2) / 0.6))
+                ZStack(alignment: .bottomLeading) {
+                    title(home).opacity(1 - mix)
+                    title(detail).opacity(mix).blendMode(.plusLighter)
+                }
+                .drawingGroup(colorMode: .linear)
+            } else {
+                title(progress < 0.5 ? home : detail)
             }
         }
 
@@ -278,8 +328,11 @@ struct FilmHeroOverlay: View {
                     return value.rect.offsetBy(dx: row.minX - origin.minX, dy: row.minY - origin.minY)
                 }()
                 let opacity = a == nil ? max(0, 3 * progress - 2) : b == nil ? max(0, 1 - 3 * progress) : 1
-                FilmHeroText(field: field, text: value.text, isLight: progress < 0.5 ? home.isLight : detail.isLight,
-                             progress: progress, expanded: value.expanded)
+                // Keep the full paragraph laid out throughout an expanded
+                // visit. The measured rectangle alone reveals or clips lines.
+                FilmHeroText(field: field, text: value.text, isLight: home.isLight, progress: progress,
+                             expanded: a?.expanded == true || b?.expanded == true,
+                             detailLight: detail.isLight, changingValue: a != nil && b != nil && a?.text != b?.text)
                     .frame(width: rect.width, height: rect.height, alignment: .topLeading)
                     .clipped()
                     .background(SeatSidebarGeometry(id: "moving-hero-" + field.rawValue))
@@ -299,17 +352,18 @@ struct FilmHeroSupportingCopy: ViewModifier {
     @Environment(\.heroAtHome) private var atHome
     let detail: Bool
     var shieldsBanner = false
+    var slide: CGFloat = 18
 
     private struct Fade: ViewModifier, Animatable {
         var animatableData: Double
         let shieldsBanner: Bool
+        let slide: CGFloat
+
         func body(content: Content) -> some View {
-            // Split the trip into thirds. Leave only the title visible
-            // while it crosses the old metadata and the new action stack.
             let visibility = min(1, max(0, animatableData * 3 - 2))
             content
                 .geometryGroup()
-                .offset(x: 18 * (1 - visibility))
+                .offset(x: slide * (1 - visibility))
                 .opacity(visibility)
                 // Hidden playback controls must not respond to a second
                 // click. On return, the indicator still shields the banner.
@@ -319,7 +373,7 @@ struct FilmHeroSupportingCopy: ViewModifier {
 
     func body(content: Content) -> some View {
         let visible = link == nil || (detail ? !atHome : link?.displayingDetail != true)
-        content.modifier(Fade(animatableData: visible ? 1 : 0, shieldsBanner: shieldsBanner))
+        content.modifier(Fade(animatableData: visible ? 1 : 0, shieldsBanner: shieldsBanner, slide: slide))
     }
 }
 
