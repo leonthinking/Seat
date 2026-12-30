@@ -2,7 +2,7 @@ import SwiftUI
 import SeatCore
 
 /// Keep layout, hit targets and accessibility inside their original views.
-/// A single noninteractive title travels between the two measured baselines.
+/// Each shared field travels once between its measured endpoints.
 struct FilmHeroLink {
     let itemID: String
     let displayingDetail: Bool
@@ -20,9 +20,18 @@ struct FilmHeroBounds: PreferenceKey {
         let bounds: Anchor<CGRect>
     }
 
+    struct Label {
+        let itemID: String
+        let text: String
+        let expanded: Bool
+        let bounds: Anchor<CGRect>
+    }
+
     struct Value {
         var home: Title?
         var detail: Title?
+        var homeFields: [FilmHeroCopyField: Label] = [:]
+        var detailFields: [FilmHeroCopyField: Label] = [:]
     }
 
     static var defaultValue: Value { Value() }
@@ -30,20 +39,97 @@ struct FilmHeroBounds: PreferenceKey {
         let next = nextValue()
         value.home = next.home ?? value.home
         value.detail = next.detail ?? value.detail
+        value.homeFields.merge(next.homeFields) { _, latest in latest }
+        value.detailFields.merge(next.detailFields) { _, latest in latest }
+    }
+}
+
+enum FilmHeroCopyField: String, CaseIterable {
+    case rating, year, kind, duration, overview
+}
+
+/// The media kind is common to both pages. Genres and age ratings are
+/// detail-only, and must never be matched to the kind by position.
+struct FilmHeroMetadata: View {
+    let item: MediaItem
+    let isLight: Bool
+    let detail: Bool
+    var current = true
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let rating = item.communityRating {
+                label(.rating, rating.formatted(.number.precision(.fractionLength(1))))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("评分 \(rating.formatted())")
+            }
+            if let year = MediaDetailInformation.year(item) { label(.year, year) }
+            label(.kind, item.type == "Series" ? "剧集" : item.type == "Episode" ? "单集" : "影片")
+            if let duration = MediaDetailInformation.duration(item) { label(.duration, duration) }
+        }
+    }
+
+    private func label(_ field: FilmHeroCopyField, _ text: String) -> some View {
+        FilmHeroText(field: field, text: text, isLight: isLight)
+            .movingField(field, text: text, for: item.id, detail: detail, current: current)
+    }
+}
+
+struct FilmHeroText: View {
+    let field: FilmHeroCopyField
+    let text: String
+    let isLight: Bool
+    var progress: CGFloat = 0
+    var expanded = false
+
+    var body: some View {
+        if field == .overview {
+            Text(text)
+                .font(.system(size: 14 - progress)).lineSpacing(4 + 2 * progress)
+                .lineLimit(expanded ? nil : 3)
+                .foregroundStyle(isLight ? Color.black.opacity(0.93 - progress * 0.08)
+                                         : .white.opacity(1 - progress * 0.07))
+        } else {
+            HStack(spacing: 5) {
+                if field == .rating {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(isLight ? Color(red: 0.58, green: 0.32, blue: 0) : .yellow)
+                    Text(text).bold()
+                } else {
+                    Text(text)
+                }
+            }
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(isLight ? Color.black.opacity(0.93) : .white)
+        }
+    }
+}
+
+extension View {
+    func movingField(_ field: FilmHeroCopyField, text: String, for itemID: String, detail: Bool,
+                     current: Bool, expanded: Bool = false) -> some View {
+        modifier(FilmHeroMarker(itemID: itemID, current: current) { bounds in
+            let slot = FilmHeroBounds.Label(itemID: itemID, text: text, expanded: expanded, bounds: bounds)
+            return detail ? .init(detailFields: [field: slot]) : .init(homeFields: [field: slot])
+        })
     }
 }
 
 extension FilmHeroTitle {
     func movingTitle(for itemID: String, current: Bool = true) -> some View {
-        modifier(FilmHeroMarker(itemID: itemID, title: self, current: current))
+        modifier(FilmHeroMarker(itemID: itemID, current: current) { bounds in
+            let slot = FilmHeroBounds.Title(itemID: itemID, title: self, bounds: bounds)
+            return isDetail ? .init(detail: slot) : .init(home: slot)
+        })
     }
 }
 
 private struct FilmHeroMarker: ViewModifier {
     @Environment(\.filmHeroLink) private var link
     let itemID: String
-    let title: FilmHeroTitle
     let current: Bool
+    let measure: (Anchor<CGRect>) -> FilmHeroBounds.Value
 
     func body(content: Content) -> some View {
         content
@@ -51,9 +137,7 @@ private struct FilmHeroMarker: ViewModifier {
                 $0.opacity(current && link?.itemID == itemID ? 0 : 1)
             }
             .anchorPreference(key: FilmHeroBounds.self, value: .bounds) { bounds in
-                guard current else { return FilmHeroBounds.defaultValue }
-                let slot = FilmHeroBounds.Title(itemID: itemID, title: title, bounds: bounds)
-                return title.isDetail ? .init(detail: slot) : .init(home: slot)
+                current ? measure(bounds) : .init()
             }
     }
 }
@@ -71,106 +155,145 @@ struct FilmHeroOverlay: View {
 
     // SwiftUI removes an outgoing preference at the start of Back. Remember
     // its layout, not the pixels, for the duration of this visit.
-    private struct Heading: Equatable {
+    private struct Label: Equatable {
+        let text: String
+        let expanded: Bool
+        let rect: CGRect
+    }
+
+    private struct Endpoint: Equatable {
         let name: String
         let width: CGFloat
         let isLight: Bool
         let rect: CGRect
         weak var logo: PosterCache.Entry?
+        let fields: [FilmHeroCopyField: Label]
+        let row: CGRect
 
-        init(_ title: FilmHeroTitle, rect: CGRect) {
-            name = title.name
-            width = title.width
-            isLight = title.isLight
-            self.rect = rect
-            logo = title.logo
+        init(_ slot: FilmHeroBounds.Title, fields: [FilmHeroCopyField: FilmHeroBounds.Label], in proxy: GeometryProxy) {
+            name = slot.title.name
+            width = slot.title.width
+            isLight = slot.title.isLight
+            rect = proxy[slot.bounds]
+            logo = slot.title.logo
+            self.fields = fields.compactMapValues {
+                guard $0.itemID == slot.itemID else { return nil }
+                return Label(text: $0.text, expanded: $0.expanded, rect: proxy[$0.bounds])
+            }
+            row = self.fields.filter { $0.key != .overview }.values.reduce(.null) { $0.union($1.rect) }
         }
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.name == rhs.name && lhs.width == rhs.width && lhs.isLight == rhs.isLight
-                && lhs.rect == rhs.rect && lhs.logo === rhs.logo
-        }
-
-        func matches(_ other: Heading) -> Bool {
-            if let logo { return logo.source == other.logo?.source }
-            // A higher-resolution image can reverse the title's contrast.
-            // On Back, start with the ink still visible in Detail.
-            return other.logo == nil && isLight == other.isLight && name == other.name && rect.size == other.rect.size
-        }
-
-        @MainActor func copy(detail: Bool) -> some View {
-            FilmHeroTitle(name: name, width: width, logo: logo,
-                          isLight: isLight, isDetail: detail, reportsFrame: false)
-                .foregroundStyle(isLight ? Color.black.opacity(0.93) : .white)
-                .frame(width: rect.width, height: rect.height, alignment: .bottomLeading)
+                && lhs.rect == rhs.rect && lhs.logo === rhs.logo && lhs.fields == rhs.fields
         }
     }
 
-    // Recording geometry must not issue another transaction in the middle
-    // of a matched position animation.
+    // Recording geometry must not issue another transaction during travel.
     private final class LayoutMemory {
-        var lastDetail: Heading?
+        var lastDetail: Endpoint?
     }
     @State private var memory = LayoutMemory()
 
     var body: some View {
         GeometryReader { proxy in
-            let source = bounds.home.map { Heading($0.title, rect: proxy[$0.bounds]) }
+            let source = bounds.home.map { Endpoint($0, fields: bounds.homeFields, in: proxy) }
             let live = bounds.detail.flatMap { $0.itemID == bounds.home?.itemID
-                ? Heading($0.title, rect: proxy[$0.bounds]) : nil }
+                ? Endpoint($0, fields: bounds.detailFields, in: proxy) : nil }
             // A revoked backdrop can replace the cinematic heading with a
-            // compact one during entry. Never reuse a cached heading then.
+            // compact one during entry. Never reuse a cached endpoint then.
             let active = link != nil && link?.itemID == bounds.home?.itemID
             let returning = active && link?.displayingDetail == false
             let destination = live ?? (returning ? memory.lastDetail : nil)
-            // Keep the zero-position animation endpoint mounted on Home.
-            StagedTitles(home: source, detail: active ? destination : nil,
-                         animatableData: live == nil ? 0 : 1)
+            StagedCopy(home: source, detail: active ? destination : nil,
+                       animatableData: live == nil ? 0 : 1)
                 .onChange(of: destination, initial: true) { _, value in memory.lastDetail = value }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    // A wrapped or truncated headline cannot travel unchanged across the
-    // metadata column. Slide each endpoint in its own measured text box,
-    // finishing the first fade before revealing the other layout.
-    private struct StagedTitles: View, Animatable {
-        let home: Heading?
-        let detail: Heading?
+    private struct StagedCopy: View, Animatable {
+        let home: Endpoint?
+        let detail: Endpoint?
         var animatableData: Double
+
+        private var progress: CGFloat { min(1, max(0, animatableData)) }
+
+        private func interpolate(_ a: CGRect, _ b: CGRect) -> CGRect {
+            // Clear the action column before the supporting row rises beside the title.
+            let x = 1 - (1 - progress) * (1 - progress)
+            return CGRect(x: a.minX + (b.minX - a.minX) * x, y: a.minY + (b.minY - a.minY) * progress,
+                          width: a.width + (b.width - a.width) * x, height: a.height + (b.height - a.height) * progress)
+        }
 
         var body: some View {
             if let home, let detail {
-                if home.matches(detail) {
-                    let dx = detail.rect.minX - home.rect.minX
-                    let dy = detail.rect.maxY - home.rect.maxY
-                    home.copy(detail: false)
-                        .background(SeatSidebarGeometry(id: "moving-hero-title"))
-                        .geometryGroup()
-                        .position(x: home.rect.midX + dx * animatableData,
-                                  y: home.rect.midY + dy * animatableData)
-                        .transition(.identity)
-                } else {
-                    title(home, detail: false, progress: animatableData)
-                    title(detail, detail: true, progress: 1 - animatableData)
+                let title = interpolate(home.rect, detail.rect)
+                let style = progress < 0.5 ? home : detail
+                FilmHeroTitle(name: style.name, width: style.width, logo: style.logo,
+                              isLight: style.isLight, isDetail: true, reportsFrame: false)
+                    .foregroundStyle(style.isLight ? Color.black.opacity(0.93) : .white)
+                    .frame(width: title.width, height: title.height, alignment: .bottomLeading)
+                    .clipped()
+                    .background(SeatSidebarGeometry(id: "moving-hero-title"))
+                    .geometryGroup()
+                    .position(x: title.midX, y: title.midY)
+                    .transition(.identity)
+                if !home.row.isNull, !detail.row.isNull {
+                    let row = interpolate(home.row, detail.row)
+                    // In a stacked layout the row is always below the title.
+                    // In two columns, let it rise once it clears the title.
+                    let clearance = min(1, max(0, (row.minX - title.maxX) / 24))
+                    let offset = max(0, title.maxY + 6 - row.minY) * (1 - clearance)
+                    ForEach(FilmHeroCopyField.allCases, id: \.self) { field in
+                        label(field, home: home, detail: detail, row: row, offset: offset)
+                    }
                 }
             }
         }
 
-        private func title(_ heading: Heading, detail: Bool, progress: Double) -> some View {
-            let fade = min(1, max(0, progress * 2))
-            return heading.copy(detail: detail)
-                .geometryGroup()
-                .position(x: heading.rect.midX + 18 * fade, y: heading.rect.midY)
-                .opacity(1 - fade)
-                .transition(.identity)
+        @ViewBuilder private func label(_ field: FilmHeroCopyField, home: Endpoint, detail: Endpoint,
+                                        row: CGRect, offset: CGFloat) -> some View {
+            let a = home.fields[field]
+            let b = detail.fields[field]
+            if let value = (progress < 0.5 ? a : b) ?? a ?? b {
+                let rect: CGRect = {
+                    if let a, let b {
+                        var frame = interpolate(a.rect, b.rect)
+                        if field != .overview {
+                            // A late rating or year changes the positions of the
+                            // following labels. Open/close that gap only while
+                            // the unmatched labels are fully transparent.
+                            let spacing = min(1, max(0, 3 * progress - 1))
+                            let start = a.rect.minX - home.row.minX
+                            let end = b.rect.minX - detail.row.minX
+                            frame.origin.x = row.minX + start + (end - start) * spacing
+                            frame.size.width = a.rect.width + (b.rect.width - a.rect.width) * spacing
+                        }
+                        return frame
+                    }
+                    // Keep an unpaired label with its own row while it fades.
+                    let origin = a == nil ? detail.row : home.row
+                    return value.rect.offsetBy(dx: row.minX - origin.minX, dy: row.minY - origin.minY)
+                }()
+                let opacity = a == nil ? max(0, 3 * progress - 2) : b == nil ? max(0, 1 - 3 * progress) : 1
+                FilmHeroText(field: field, text: value.text, isLight: progress < 0.5 ? home.isLight : detail.isLight,
+                             progress: progress, expanded: value.expanded)
+                    .frame(width: rect.width, height: rect.height, alignment: .topLeading)
+                    .clipped()
+                    .background(SeatSidebarGeometry(id: "moving-hero-" + field.rawValue))
+                    .geometryGroup()
+                    .position(x: rect.midX, y: rect.midY + offset)
+                    .opacity(opacity)
+                    .transition(.identity)
+            }
         }
     }
 }
 
-/// Fade supporting copy before its layout crosses the other column. The
-/// shared title stays in focus for the entire journey.
+/// Only controls and detail-only copy fade. Leave the measured text boxes
+/// in place so their anchors remain stable during the dissolve.
 struct FilmHeroSupportingCopy: ViewModifier {
     @Environment(\.filmHeroLink) private var link
     @Environment(\.heroAtHome) private var atHome
@@ -293,7 +416,7 @@ struct FilmHeroTitle: View {
             Text(name)
                 .font(.system(size: width < 800 ? 36 : 48, weight: .bold))
                 .lineLimit(isDetail ? nil : 2)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: reportsFrame)
                 .textSelection(.disabled)
                 .opacity(logo == nil ? 1 : 0)
             if let logo {

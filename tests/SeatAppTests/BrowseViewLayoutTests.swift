@@ -976,7 +976,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                 XCTAssertGreaterThan(try renderedContrast(expanded, in: text, viewSize: size, darkGlyphs: true), 4.5,
                                      "\(key) title must stay legible over \(color) artwork")
             }
-            for key in ["sidebar-toggle", "toolbar-refresh", "toolbar-more"] {
+            for key in ["sidebar-toggle", "toolbar-search", "toolbar-more"] {
                 let control = try XCTUnwrap(sidebarFrames[key])
                 let region = control.insetBy(dx: 9, dy: 8)
                 XCTAssertGreaterThan(try renderedContrast(expanded, in: region, viewSize: size,
@@ -984,7 +984,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                                      "\(key) must stay legible over \(color) artwork")
             }
             if color == .white {
-                for key in ["toolbar-library", "toolbar-refresh", "toolbar-more"] {
+                for key in ["toolbar-library", "toolbar-search", "toolbar-more"] {
                     let control = try XCTUnwrap(sidebarFrames[key])
                     let fill = try renderedColor(expanded, at: CGPoint(x: control.midX, y: control.minY + 6), viewSize: size)
                     XCTAssertGreaterThan(fill.brightnessComponent, 0.65,
@@ -1223,8 +1223,9 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     private func assertArtworkToolbarIcons(_ bitmap: NSBitmapImageRep, size: NSSize, frames: [String: CGRect],
-                                           collapsed: Bool, light: Bool, context: String) throws {
-        var keys = ["toolbar-refresh", "toolbar-more"]
+                                           home: Bool, collapsed: Bool, light: Bool, context: String) throws {
+        var keys = [home ? "toolbar-search" : "toolbar-refresh", "toolbar-more"]
+        XCTAssertNil(frames[home ? "toolbar-refresh" : "toolbar-search"], context)
         if collapsed {
             keys.append("sidebar-toggle")
             if frames["toolbar-history"] != nil { keys.append("toolbar-history") }
@@ -1289,7 +1290,8 @@ final class BrowseViewLayoutTests: XCTestCase {
                 try savePreviewIfRequested(view, name: "landmarks-\(scenario)-\(name)")
                 let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
                 view.cacheDisplay(in: view.bounds, to: bitmap)
-                try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, collapsed: collapsed, light: true,
+                try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, home: model.detail == nil,
+                                              collapsed: collapsed, light: true,
                                               context: "\(scenario) \(name)")
                 for y: CGFloat in [2, 5, 7] {
                     let top = try renderedColor(bitmap, at: CGPoint(x: frame.minX + frame.width * 0.30, y: y),
@@ -1870,7 +1872,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             view.cacheDisplay(in: view.bounds, to: bitmap)
             XCTAssertNil(frames["detail-hero-logo"], "A film without a logo must keep readable text")
             // These solid patches invert the picture behind both toolbar ends.
-            try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, collapsed: false, light: !light, context: id)
+            try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, home: false, collapsed: false, light: !light, context: id)
             // Both points are in the same solid patch above the title. A
             // rectangular tint beyond the glyphs would veil only the first.
             let overTitle = try renderedColor(bitmap, at: CGPoint(x: toolbar.midX, y: toolbar.minY - 4), viewSize: size)
@@ -1906,7 +1908,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             try savePreviewIfRequested(view, name: id + "-collapsed")
             XCTAssertNotNil(frames["toolbar-history"])
             view.cacheDisplay(in: view.bounds, to: bitmap)
-            try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, collapsed: true, light: !light, context: id)
+            try assertArtworkToolbarIcons(bitmap, size: size, frames: frames, home: false, collapsed: true, light: !light, context: id)
             XCTAssertEqual(fixture.server.unexpectedPaths, [])
         }
     }
@@ -5140,7 +5142,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                 XCTAssertEqual(buttons.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), .aqua)
                 let server = try XCTUnwrap(sourcePicker(in: view))
                 XCTAssertEqual(server.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), expected)
-                try assertArtworkToolbarIcons(image, size: toolbar.size, frames: frames, collapsed: true,
+                try assertArtworkToolbarIcons(image, size: toolbar.size, frames: frames, home: true, collapsed: true,
                                               light: expected == .aqua, context: phase)
                 // On macOS 27 cacheDisplay excludes the entire selected glass
                 // segment, including its title. Check each label in its
@@ -5259,20 +5261,20 @@ final class BrowseViewLayoutTests: XCTestCase {
             let view = host.controller.view
             try await settle(view)
             let tabs = try XCTUnwrap(frames["toolbar-tabs"])
-            let refresh = try XCTUnwrap(frames["toolbar-refresh"])
+            let primaryAction = try XCTUnwrap(frames["toolbar-search"])
             let more = try XCTUnwrap(frames["toolbar-more"])
-            XCTAssertNil(frames["toolbar-search"])
-            XCTAssertEqual(tabs.height, refresh.height, accuracy: 0.5)
+            XCTAssertNil(frames["toolbar-refresh"])
+            XCTAssertEqual(tabs.height, primaryAction.height, accuracy: 0.5)
             XCTAssertEqual(tabs.midX, try XCTUnwrap(frames["content"]).midX, accuracy: 0.5)
             XCTAssertEqual(more.maxX, width - 12, accuracy: 0.5)
-            XCTAssertEqual(more.minX, refresh.maxX + 8, accuracy: 0.5)
-            XCTAssertLessThan(tabs.maxX, refresh.minX)
+            XCTAssertEqual(more.minX, primaryAction.maxX + 8, accuracy: 0.5)
+            XCTAssertLessThan(tabs.maxX, primaryAction.minX)
             XCTAssertGreaterThanOrEqual(try XCTUnwrap(frames["sidebar-toggle"]).minX, 93.5)
             func checkAnchors() throws {
                 XCTAssertEqual(frames["toolbar-tabs"], tabs, "Width \(width), collapsed \(collapsed), route \(model.page)")
-                XCTAssertEqual(frames["toolbar-refresh"], refresh)
+                XCTAssertEqual(frames[model.page == "home" ? "toolbar-search" : "toolbar-refresh"], primaryAction)
                 XCTAssertEqual(frames["toolbar-more"], more)
-                XCTAssertNil(frames["toolbar-search"])
+                XCTAssertNil(frames[model.page == "home" ? "toolbar-refresh" : "toolbar-search"])
                 XCTAssertNil(frames["toolbar-history"], "Top-level tabs never display history")
                 XCTAssertEqual(frames["toolbar-source"] != nil, collapsed && width >= 900)
                 if model.page == "home" {
@@ -5305,7 +5307,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertNil(frames["toolbar-search"])
             XCTAssertNil(frames["toolbar-tabs"])
             XCTAssertNil(frames["toolbar-library"])
-            XCTAssertEqual(frames["toolbar-refresh"], refresh)
+            XCTAssertEqual(frames["toolbar-refresh"], primaryAction)
             XCTAssertEqual(frames["toolbar-more"], more)
             model.navigateBack()
             try await settle(view)
@@ -5396,13 +5398,13 @@ final class BrowseViewLayoutTests: XCTestCase {
                 try await settle(host.controller.view)
                 let toolbar = try XCTUnwrap(frames["navigation-toolbar"])
                 let source = try XCTUnwrap(frames["toolbar-source"])
-                let refresh = try XCTUnwrap(frames["toolbar-refresh"])
+                let primaryAction = try XCTUnwrap(frames[route == "home" ? "toolbar-search" : "toolbar-refresh"])
                 XCTAssertLessThanOrEqual(toolbar.height, 54, "Navigation must stay compact instead of returning to a large glass panel")
                 XCTAssertGreaterThanOrEqual(toolbar.height, 44)
                 XCTAssertGreaterThan(source.width, 80, "A long source must retain readable space")
-                XCTAssertGreaterThanOrEqual(refresh.width, 30)
-                XCTAssertGreaterThanOrEqual(refresh.height, 30)
-                for control in [source, refresh] {
+                XCTAssertGreaterThanOrEqual(primaryAction.width, 30)
+                XCTAssertGreaterThanOrEqual(primaryAction.height, 30)
+                for control in [source, primaryAction] {
                     XCTAssertTrue(toolbar.insetBy(dx: -1, dy: -1).contains(control), "Toolbar controls must remain within the actual header")
                 }
                 XCTAssertLessThanOrEqual(toolbar.maxX, size.width + 0.5)
@@ -5411,8 +5413,8 @@ final class BrowseViewLayoutTests: XCTestCase {
                 XCTAssertEqual(toolbar.maxX, size.width, accuracy: 0.5)
                 XCTAssertGreaterThanOrEqual(source.minX, try XCTUnwrap(frames["sidebar-toggle"]).maxX + 8)
                 let trailing = try XCTUnwrap(frames[route == "library" ? "toolbar-search" : "toolbar-more"])
-                XCTAssertNil(frames[route == "library" ? "toolbar-more" : "toolbar-search"])
-                XCTAssertEqual(trailing.minX, refresh.maxX + 8, accuracy: 0.5)
+                XCTAssertNil(frames[route == "home" ? "toolbar-refresh" : route == "library" ? "toolbar-more" : "toolbar-search"])
+                XCTAssertEqual(trailing.minX, primaryAction.maxX + 8, accuracy: 0.5)
                 if route == "library" {
                     XCTAssertGreaterThan(trailing.width, 80, "The mounted search field must leave room to type")
                 } else {
@@ -5426,7 +5428,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                 XCTAssertEqual(frames["toolbar-tabs"] != nil, tabsVisible)
                 if tabsVisible { XCTAssertEqual(frames["toolbar-tabs"], frames["toolbar-title"]) }
                 if let mode = frames["toolbar-display"] {
-                    XCTAssertLessThanOrEqual(mode.maxX, refresh.minX)
+                    XCTAssertLessThanOrEqual(mode.maxX, primaryAction.minX)
                     XCTAssertGreaterThanOrEqual(mode.minX, try XCTUnwrap(frames["toolbar-title"]).maxX)
                 }
                 XCTAssertEqual(frames["toolbar-history"] != nil, route == "detail")
@@ -5436,7 +5438,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                 }
                 let heading = try XCTUnwrap(frames["toolbar-title"])
                 XCTAssertGreaterThanOrEqual(heading.minX, frames["toolbar-history"]?.maxX ?? go.maxX)
-                XCTAssertLessThanOrEqual(heading.maxX, refresh.minX)
+                XCTAssertLessThanOrEqual(heading.maxX, primaryAction.minX)
                 XCTAssertEqual(frames["toolbar-library"] != nil, route == "home")
                 if route == "home" { try assertLibraryNextToSidebar(frames) }
                 let rendered = try XCTUnwrap(host.controller.view.bitmapImageRepForCachingDisplay(in: host.controller.view.bounds))
@@ -5553,11 +5555,11 @@ final class BrowseViewLayoutTests: XCTestCase {
                                    "Presentation clamping and collapse must not rewrite the stored preference")
                     let toolbar = try XCTUnwrap(frames["navigation-toolbar"])
                     let toggle = try XCTUnwrap(frames["sidebar-toggle"])
-                    let refresh = try XCTUnwrap(frames["toolbar-refresh"])
+                    let primaryAction = try XCTUnwrap(frames[route == "home" ? "toolbar-search" : "toolbar-refresh"])
                     XCTAssertEqual(toggle.width, 36, accuracy: 0.5)
                     XCTAssertEqual(toggle.height, 36, accuracy: 0.5)
                     XCTAssertTrue(toolbar.insetBy(dx: -0.5, dy: -0.5).contains(toggle))
-                    XCTAssertTrue(toolbar.insetBy(dx: -0.5, dy: -0.5).contains(refresh))
+                    XCTAssertTrue(toolbar.insetBy(dx: -0.5, dy: -0.5).contains(primaryAction))
                     if let anchoredToggle {
                         XCTAssertEqual(toggle, anchoredToggle, "The same window point must toggle the sidebar on every route")
                     } else {
@@ -5738,19 +5740,19 @@ final class BrowseViewLayoutTests: XCTestCase {
             let show = try XCTUnwrap(frames["sidebar-toggle"])
             let source = try XCTUnwrap(frames["toolbar-source"])
             let more = try XCTUnwrap(frames["toolbar-more"])
-            XCTAssertNil(frames["toolbar-search"])
-            let refresh = try XCTUnwrap(frames["toolbar-refresh"])
+            XCTAssertNil(frames["toolbar-refresh"])
+            let primaryAction = try XCTUnwrap(frames["toolbar-search"])
             let picker = try XCTUnwrap(frames["toolbar-library"])
             try assertLibraryNextToSidebar(frames)
-            for control in [show, picker, source, more, refresh] {
+            for control in [show, picker, source, more, primaryAction] {
                 XCTAssertGreaterThanOrEqual(control.minX, 0)
                 XCTAssertLessThanOrEqual(control.maxX, size.width)
                 XCTAssertGreaterThanOrEqual(control.minY, 0)
                 XCTAssertGreaterThanOrEqual(control.height, 30)
             }
             XCTAssertGreaterThanOrEqual(source.minX, show.maxX + 8)
-            XCTAssertGreaterThanOrEqual(refresh.minX, source.maxX)
-            XCTAssertEqual(more.minX, refresh.maxX + 8, accuracy: 0.5)
+            XCTAssertGreaterThanOrEqual(primaryAction.minX, source.maxX)
+            XCTAssertEqual(more.minX, primaryAction.maxX + 8, accuracy: 0.5)
             let requests = fixture.server.heroArtworkRequestsByItem
             try savePreviewIfRequested(host.controller.view, name: "stage2-hero-collapsed-\(Int(size.width))")
             scroll.contentView.scroll(to: CGPoint(x: 0, y: 160))
@@ -5761,7 +5763,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertEqual(frames["toolbar-source"], source)
             XCTAssertEqual(frames["toolbar-library"], picker)
             XCTAssertEqual(frames["toolbar-more"], more)
-            XCTAssertEqual(frames["toolbar-refresh"], refresh)
+            XCTAssertEqual(frames["toolbar-search"], primaryAction)
             preferences = model.applicationPreferences
             preferences.sidebarCollapsed = false
             XCTAssertTrue(model.updateApplicationPreferences(preferences))
@@ -5831,7 +5833,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertEqual(toggle.midY, toolbar.midY, accuracy: 0.5,
                            "The entire row must remain centered even when the title bar is compact")
             XCTAssertNil(frames["toolbar-history"])
-            for key in ["toolbar-title", "toolbar-library", "toolbar-refresh", "toolbar-more"] {
+            for key in ["toolbar-title", "toolbar-library", "toolbar-search", "toolbar-more"] {
                 let control = try XCTUnwrap(frames[key]).offsetBy(dx: nativeRoot.minX, dy: nativeRoot.minY)
                 XCTAssertEqual(control.midY, toggle.midY, accuracy: 0.5)
             }
@@ -6263,7 +6265,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             try await settleNavigationChange(view)
             XCTAssertNotNil(frames["toolbar-library"])
             XCTAssertNotNil(frames["toolbar-more"])
-            XCTAssertNil(frames["toolbar-search"])
+            XCTAssertNil(frames["toolbar-refresh"])
             XCTAssertEqual(frames["toolbar-source"] != nil, collapsed)
             XCTAssertEqual(sourcePicker(in: view) != nil, collapsed, "Only mount the fallback picker while the sidebar is collapsed")
             XCTAssertNil(frames["toolbar-history"])
@@ -6315,9 +6317,9 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertTrue(model.canNavigateForward)
             XCTAssertNil(frames["toolbar-history"])
             XCTAssertNotNil(frames["toolbar-library"])
-            XCTAssertNotNil(frames["toolbar-refresh"])
+            XCTAssertNotNil(frames["toolbar-search"])
             XCTAssertNotNil(frames["toolbar-more"])
-            XCTAssertNil(frames["toolbar-search"])
+            XCTAssertNil(frames["toolbar-refresh"])
             XCTAssertEqual(frames["toolbar-source"] != nil, collapsed)
             XCTAssertEqual(sourcePicker(in: view) != nil, collapsed, "Only mount the fallback picker while the sidebar is collapsed")
         }
@@ -6412,7 +6414,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             }
             return node.subviews.lazy.compactMap { results(in: $0) }.first
         }
-        try await chooseToolbarAction("搜索当前片库", in: view)
+        try pressAction("toolbar-search", in: view)
         try await waitUntil("The search command should mount the native editor") {
             view.layoutSubtreeIfNeeded()
             return self.nativeTextFields(in: view).contains { $0 is NSSearchField }
@@ -6439,7 +6441,7 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testMoreMenuOpensNativeSearchAndCancelReturnsToTheSameTab() async throws {
+    func testHomeSearchButtonFocusesNativeFieldAndMoreMenuRefreshesAfterCancel() async throws {
         let app = NSApplication.shared
         let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
         let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
@@ -6455,16 +6457,17 @@ final class BrowseViewLayoutTests: XCTestCase {
         host.window.orderFront(nil)
         try await settleNavigationChange(view)
         XCTAssertTrue(accessibilityIdentifiers(in: view).contains("toolbar-more"))
-        XCTAssertFalse(accessibilityIdentifiers(in: view).contains("toolbar-search"))
+        XCTAssertTrue(accessibilityIdentifiers(in: view).contains("toolbar-search"))
         XCTAssertFalse(accessibilityIdentifiers(in: view).contains("toolbar-back"))
         let browser = try XCTUnwrap(tabs(in: view))
         XCTAssertEqual(browser.choices.map(\.id), ["home", "favorites"])
-        try await chooseToolbarAction("搜索当前片库", in: view)
+        try pressAction("toolbar-search", in: view)
         try await settleNavigationChange(view)
         XCTAssertEqual(model.page, "searchLibrary")
         XCTAssertNil(navigation.searchRequest)
         let field = try XCTUnwrap(nativeTextFields(in: view).compactMap { $0 as? NSSearchField }.first)
         XCTAssertTrue(field.sendsWholeSearchString)
+        XCTAssertTrue(try XCTUnwrap(field.currentEditor()) === host.window.firstResponder)
         XCTAssertNil(field.searchMenuTemplate)
         XCTAssertNil(field.recentsAutosaveName)
         let scopes = try XCTUnwrap(tabs(in: view))
@@ -6501,6 +6504,12 @@ final class BrowseViewLayoutTests: XCTestCase {
         let restored = try XCTUnwrap(tabs(in: view))
         XCTAssertEqual(restored.choices.map(\.id), ["home", "favorites"])
         XCTAssertTrue(accessibilityIdentifiers(in: view).contains("toolbar-tabs"))
+        let revision = model.manualArtworkRefresh
+        let entries = try await chooseToolbarAction("刷新媒体库", in: view)
+        XCTAssertEqual(model.manualArtworkRefresh, revision + 1)
+        XCTAssertEqual(entries.filter { $0 == "刷新媒体库" }.count, 1)
+        XCTAssertFalse(entries.contains("搜索当前片库"))
+        XCTAssertTrue(entries.contains("前进"))
         XCTAssertEqual(restored.selectedSegment, 0)
         await model.shutdown()
     }
@@ -6910,10 +6919,7 @@ final class BrowseViewLayoutTests: XCTestCase {
                 } else if id == "wrap" {
                     XCTAssertLessThan(maximumInk, 0.02, "The heading must not intrude into the summary on \(action)")
                 }
-                if !changingTone || action == "toolbar-back" {
-                    XCTAssertEqual(singleTitleMoved, id == "short",
-                                   "Only matching layout and ink can reuse the banner title on \(action) for \(id)")
-                }
+                XCTAssertTrue(singleTitleMoved, "The title must remain present on \(action) for \(id)")
                 try await settle(view)
                 XCTAssertNil(frames["moving-hero-title"])
             }
@@ -6935,6 +6941,129 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertTrue(fixture.server.unexpectedPaths.isEmpty)
             await model.shutdown()
         }
+    }
+
+    @MainActor
+    func testRecommendationFieldsStayVisibleDuringEntryAndBack() async throws {
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+        let fixture = makeAPIFixture()
+        defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
+        let model = fixture.model
+        let id = "moving-copy"
+        var row = detailArtworkMovie(id: id, hasBackdrop: true, hasPoster: false)
+        row["CommunityRating"] = 8.4
+        row["RunTimeTicks"] = 54_000_000_000
+        row["Genres"] = ["Drama", "Science Fiction"]
+        row["OfficialRating"] = "PG"
+        row["Overview"] = String(repeating: "这是一段足够长、需要换行的简介。", count: 10)
+        fixture.server.configureArtwork(try solidArtwork(.black), itemID: id, delay: 0)
+        BrowseLayoutURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/Users/fixture-user/Items": return .init(body: ["Items": [row], "TotalRecordCount": 1])
+            case "/Users/fixture-user/Items/" + id: return .init(body: row)
+            default: return fixture.server.reply(to: request)
+            }
+        }
+        let presentation = DetailPresentation()
+        var frames: [String: CGRect] = [:]
+        let host = makeHost(model: model, size: NSSize(width: 1400, height: 870), detailPresentation: presentation,
+                            sidebarReport: { frames = $0 }, animateCarousel: true)
+        defer { host.window.contentViewController = nil; host.window.close() }
+        let view = host.controller.view
+        host.window.orderBack(nil)
+        model.refresh()
+        try await waitUntil("Load a banner with all five shared fields") {
+            frames["home-hero-metadata"] != nil && model.windowPalette?.itemID == id
+        }
+        let fields = ["title", "rating", "year", "kind", "duration", "overview"]
+        // A measured but transparent copy would pass geometry checks. Sample
+        // the actual ink on the black fixture in the very same animation frame.
+        func hasInk(_ rects: [CGRect]) throws -> Bool {
+            let bounds = rects.reduce(CGRect.null) { $0.union($1) }.integral
+            guard view.bounds.contains(bounds) else { return false }
+            var region = bounds
+            if !view.isFlipped { region.origin.y = view.bounds.height - bounds.maxY }
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: region))
+            view.cacheDisplay(in: region, to: bitmap)
+            let data = try sRGBPixels(bitmap)
+            let sx = CGFloat(bitmap.pixelsWide) / bounds.width
+            let sy = CGFloat(bitmap.pixelsHigh) / bounds.height
+            return rects.allSatisfy { rect in
+                let box = rect.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+                var ink = 0
+                for y in Int(box.minY * sy)..<Int(box.maxY * sy) {
+                    for x in Int(box.minX * sx)..<Int(box.maxX * sx) {
+                        if data[(y * bitmap.pixelsWide + x) * 4] > 160 { ink += 1 }
+                    }
+                }
+                return CGFloat(ink) > rect.width * rect.height * sx * sy * 0.01
+            }
+        }
+        func follow(_ action: String, width: CGFloat) async throws -> [CGRect] {
+            var samples: [CGRect] = []
+            try pressAction(action, in: view)
+            let deadline = ProcessInfo.processInfo.systemUptime + 3
+            while presentation.isTransitioning && ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(for: .milliseconds(12))
+                view.layoutSubtreeIfNeeded()
+                let rects = fields.compactMap { frames["moving-hero-" + $0] }
+                guard !rects.isEmpty else { continue }
+                guard rects.count == fields.count else {
+                    XCTFail("Missing shared text on \(action), \(frames.keys)")
+                    continue
+                }
+                for (index, rect) in rects.enumerated() {
+                    XCTAssertFalse(rects.prefix(index).contains { $0.intersects(rect.insetBy(dx: 1, dy: 1)) },
+                                   "Shared text overlaps at \(width) on \(action) \(rects)")
+                }
+                if try hasInk(rects) {
+                    samples.append(rects[1])
+                    if samples.count == 3 {
+                        try savePreviewIfRequested(view, name: "hero-copy-\(Int(width))-\(action)")
+                    }
+                }
+            }
+            try await settleNavigationChange(view)
+            XCTAssertFalse(presentation.isTransitioning)
+            XCTAssertTrue(fields.allSatisfy { frames["moving-hero-" + $0] == nil })
+            return samples
+        }
+        for width: CGFloat in [1400, 760] {
+            host.window.setContentSize(.init(width: width, height: 870))
+            try await settleNavigationChange(view)
+            let home = try XCTUnwrap(frames["home-hero-metadata"])
+            let entering = try await follow("home-featured-detail", width: width)
+            let detail = try XCTUnwrap(frames["detail-hero-metadata"])
+            let returning = try await follow("toolbar-back", width: width)
+            XCTAssertEqual(frames["home-hero-metadata"], home)
+            for sequence in [entering, Array(returning.reversed())] {
+                let distance = hypot(detail.minX - home.minX, detail.minY - home.minY)
+                XCTAssertGreaterThan(distance, 10)
+                XCTAssertTrue(sequence.contains { rating in
+                    hypot(rating.minX - home.minX, rating.minY - home.minY) > distance * 0.15 &&
+                        hypot(rating.minX - detail.minX, rating.minY - detail.minY) > distance * 0.15
+                }, "Missing visible intermediate frames at \(width) \(sequence)")
+            }
+        }
+        // Reverse before entry completes. The outgoing detail preference
+        // disappears immediately and must not leave any moving copy behind.
+        try pressAction("home-featured-detail", in: view)
+        try await waitUntil("The first animated frame mounts the history control") {
+            view.layoutSubtreeIfNeeded()
+            return frames["moving-hero-year"] != nil && frames["toolbar-history"] != nil
+        }
+        XCTAssertTrue(presentation.isTransitioning)
+        try pressAction("toolbar-back", in: view)
+        try await waitUntil("A rapid reversal restores the original banner") {
+            view.layoutSubtreeIfNeeded()
+            return model.detail == nil && !presentation.isTransitioning && frames["home-hero-metadata"] != nil
+        }
+        XCTAssertTrue(fields.allSatisfy { frames["moving-hero-" + $0] == nil })
+        await model.shutdown()
     }
 
     @MainActor
@@ -9067,15 +9196,15 @@ final class BrowseViewLayoutTests: XCTestCase {
         assertSingleMenu("toolbar-more")
         if #available(macOS 26, *) {
             let controls = nodes(in: host.controller.view)
-            for id in ["sidebar-toggle", "toolbar-refresh", "toolbar-more"] {
+            for id in ["sidebar-toggle", "toolbar-search", "toolbar-more"] {
                 let button = try XCTUnwrap(controls.first { ($0 as AnyObject).accessibilityIdentifier?() == id }, id)
                 let frame = try XCTUnwrap((button as AnyObject).accessibilityFrame?())
                 XCTAssertEqual(frame.width, 36, accuracy: 0.5, id)
                 XCTAssertEqual(frame.height, 36, accuracy: 0.5, id)
             }
         }
-        XCTAssertTrue(home.contains("toolbar-refresh"))
-        XCTAssertFalse(home.contains("toolbar-search"))
+        XCTAssertTrue(home.contains("toolbar-search"))
+        XCTAssertFalse(home.contains("toolbar-refresh"))
         XCTAssertFalse(home.contains("toolbar-back"))
         XCTAssertFalse(home.contains("toolbar-forward"))
         XCTAssertFalse(home.contains("toolbar-go"))
@@ -9092,8 +9221,8 @@ final class BrowseViewLayoutTests: XCTestCase {
         assertSingleMenu("toolbar-go")
         assertSingleMenu("toolbar-library")
         assertSingleMenu("toolbar-more")
-        XCTAssertTrue(compact.contains("toolbar-refresh"))
-        XCTAssertFalse(compact.contains("toolbar-search"))
+        XCTAssertTrue(compact.contains("toolbar-search"))
+        XCTAssertFalse(compact.contains("toolbar-refresh"))
         XCTAssertFalse(compact.contains("sidebar-source"))
         XCTAssertFalse(compact.contains("navigation-favorites"))
         preferences.sidebarCollapsed = false
@@ -9381,7 +9510,8 @@ final class BrowseViewLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func chooseToolbarAction(_ title: String, in view: NSView, menuID: String = "toolbar-more") async throws {
+    @discardableResult
+    private func chooseToolbarAction(_ title: String, in view: NSView, menuID: String = "toolbar-more") async throws -> [String] {
         let picker = ToolbarMenuSelection(title: title)
         let center = NotificationCenter.default
         center.addObserver(picker, selector: #selector(ToolbarMenuSelection.menuOpened(_:)),
@@ -9390,6 +9520,7 @@ final class BrowseViewLayoutTests: XCTestCase {
         try pressAction(menuID, in: view)
         try await waitUntil("Expected enabled menu item \(title)") { picker.performed || !picker.entries.isEmpty }
         XCTAssertTrue(picker.performed, "Expected \(title), got \(picker.entries)")
+        return picker.entries
     }
 
     @MainActor
