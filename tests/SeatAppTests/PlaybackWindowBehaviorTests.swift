@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import MediaPlayer
 import XCTest
 import SeatCore
 import SeatPlayback
@@ -345,8 +346,9 @@ final class PlaybackWindowBehaviorTests: XCTestCase {
         XCTAssertEqual(pauses, 1)
     }
 
-    private func makeController(preferences: ApplicationPreferences = .init(), naturallyEnded: Bool = false) throws -> NativePlaybackController {
-        let item = try JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"movie","Name":"Test","Type":"Movie"}"#.utf8))
+    private func makeController(preferences: ApplicationPreferences = .init(), naturallyEnded: Bool = false,
+                                episode: MediaItem? = nil) throws -> NativePlaybackController {
+        let item = try episode ?? JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"movie","Name":"Test","Type":"Movie"}"#.utf8))
         let connection = ServerConnection(kind: .emby, name: "test", baseURL: URL(string: "https://example.test")!, serverID: "s", userID: "u", username: "test")
         var completion = PlaybackCompletionGate()
         if naturallyEnded { _ = completion.beginNaturalEnd(started: true, stopped: false, failed: false) }
@@ -377,5 +379,179 @@ final class PlaybackWindowBehaviorTests: XCTestCase {
         guard finished.wait(timeout: .now() + 30) == .success else { process.terminate(); throw LocalPlaybackError.timeout }
         guard process.terminationStatus == 0 else { throw LocalPlaybackError.invalidSubtitle }
         return (directory, movie)
+    }
+}
+
+@MainActor
+private final class RecordingMediaCenter: PlaybackMediaCenter {
+    var handler: (@MainActor (PlaybackMediaCommand) -> MPRemoteCommandHandlerStatus)?
+    var installations = 0
+    var publications = 0
+    var clears = 0
+    var previous = false
+    var next = false
+    var info = [String: Any]()
+    var state = MPNowPlayingPlaybackState.stopped
+
+    func install(_ perform: @escaping @MainActor (PlaybackMediaCommand) -> MPRemoteCommandHandlerStatus) {
+        XCTAssertNil(handler, "Only one set of command handlers may be installed")
+        installations += 1
+        handler = perform
+    }
+
+    func setNavigation(previous: Bool, next: Bool) {
+        self.previous = previous
+        self.next = next
+    }
+
+    func publish(_ info: [String: Any], state: MPNowPlayingPlaybackState) {
+        publications += 1
+        self.info = info
+        self.state = state
+    }
+
+    func clear() {
+        clears += 1
+        handler = nil
+        info = [:]
+        state = .stopped
+    }
+}
+
+extension PlaybackWindowBehaviorTests {
+    func testNowPlayingTracksLocalPlaybackAndExplicitMediaResumeWhileMinimized() async throws {
+        _ = NSApplication.shared
+        let (directory, movie) = try fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let center = RecordingMediaCenter()
+        let session = PlaybackNowPlaying(center: center)
+        var prefs = ApplicationPreferences()
+        prefs.pauseWhenMinimized = true
+        let owner = try makeController(preferences: prefs)
+        session.attach(to: owner)
+        let engine = try LocalPlaybackEngine()
+        try await engine.load(url: movie)
+        engine.setVolume(0)
+        await owner.restorePreferences(engine: engine, mediaSourceID: "source")
+        owner.preparing = false
+        engine.onChange = { [weak owner] in owner?.sample() }
+        owner.sample()
+        XCTAssertNil(center.handler, "A loaded frame alone must not take control")
+        owner.resumeAutomatically()
+        try await waitUntil { center.state == .playing && owner.elapsedSeconds > 0.1 }
+        let handle = try XCTUnwrap(center.handler)
+        XCTAssertEqual(center.info[MPMediaItemPropertyTitle] as? String, owner.item.name)
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyMediaType] as? UInt, MPNowPlayingInfoMediaType.video.rawValue)
+        XCTAssertEqual(center.info[MPMediaItemPropertyPlaybackDuration] as? Double ?? 0, 8, accuracy: 0.2)
+        XCTAssertFalse(center.previous || center.next)
+        let count = center.publications
+        for _ in 0..<10 { owner.sample() }
+        XCTAssertEqual(count, center.publications)
+        XCTAssertEqual(handle(.pause), .success)
+        XCTAssertEqual(handle(.pause), .success)
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertEqual(center.state, .paused)
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+        await owner.seek(to: 3)
+        let position = engine.snapshot.seconds
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? -1, position, accuracy: 0.1)
+        XCTAssertEqual(handle(.previous), .noSuchContent)
+        XCTAssertEqual(handle(.next), .noSuchContent)
+        XCTAssertEqual(engine.snapshot.seconds, position)
+        XCTAssertEqual(handle(.toggle), .success)
+        try await waitUntil { center.state == .playing && engine.snapshot.seconds > position }
+        owner.setWindowMiniaturized(true)
+        XCTAssertEqual(center.state, .paused)
+        XCTAssertEqual(handle(.play), .success)
+        XCTAssertEqual(handle(.play), .success)
+        owner.updateInterfacePreferences(prefs)
+        owner.sample()
+        XCTAssertFalse(engine.snapshot.paused, "A fresh sample must not reverse a media key resume")
+        owner.setWindowMiniaturized(false)
+        owner.setWindowMiniaturized(true)
+        XCTAssertTrue(engine.snapshot.paused, "The next minimization must pause again")
+        XCTAssertEqual(center.installations, 1)
+        await owner.seek(to: 7.3)
+        XCTAssertEqual(handle(.toggle), .success)
+        try await waitUntil { engine.snapshot.ended && center.handler == nil }
+        XCTAssertEqual(center.state, .stopped)
+        await owner.stop()
+        XCTAssertEqual(center.clears, 1)
+        XCTAssertNil(center.handler)
+        XCTAssertTrue(center.info.isEmpty)
+        XCTAssertEqual(handle(.toggle), .noActionableNowPlayingItem)
+    }
+
+    func testNowPlayingRoutesSystemPlayerEpisodesOnceAndRejectsOldWindowCommands() async throws {
+        _ = NSApplication.shared
+        let (directory, movie) = try fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let center = RecordingMediaCenter()
+        let session = PlaybackNowPlaying(center: center)
+        let episodes = try (1...2).map { index in
+            try JSONDecoder().decode(MediaItem.self, from: Data("""
+                {"Id":"e\(index)","Name":"Part \(index)","Type":"Episode","SeriesId":"s","ParentIndexNumber":1,"IndexNumber":\(index)}
+                """.utf8))
+        }
+        let sequence = EpisodeSequence(seriesID: "s", episodes: episodes)
+        var prefs = ApplicationPreferences()
+        prefs.pauseWhenMinimized = true
+        let first = try makeController(preferences: prefs, episode: episodes[0])
+        let second = try makeController(preferences: prefs, episode: episodes[1])
+        var selections = [String]()
+        for owner in [first, second] {
+            owner.episodeSequence = sequence
+            owner.autoPlayNextEpisode = false
+            owner.onSelectEpisode = { [weak owner] id, restart in
+                XCTAssertFalse(restart)
+                selections.append(id)
+                _ = owner?.beginEpisodeSwitch()
+            }
+            owner.player.isMuted = true
+            owner.player.replaceCurrentItem(with: AVPlayerItem(url: movie))
+            try await waitUntil { owner.player.currentItem?.status == .readyToPlay }
+            owner.preparing = false
+        }
+        let window = PlaybackWindowController(controller: first, nowPlaying: session, onClosing: { _ in }, onClose: { _ in })
+        defer { window.window?.delegate = nil; window.close() }
+        first.resumeAutomatically()
+        try await waitUntil { first.sample(); return center.state == .playing }
+        XCTAssertFalse(center.previous)
+        XCTAssertTrue(center.next, "Manual navigation is independent of autoplay")
+        let old = try XCTUnwrap(center.handler)
+        XCTAssertEqual(old(.previous), .noSuchContent)
+        XCTAssertEqual(old(.toggle), .success)
+        XCTAssertEqual(first.player.rate, 0)
+        XCTAssertEqual(center.state, .paused)
+        first.setWindowMiniaturized(true)
+        XCTAssertEqual(old(.play), .success)
+        try await waitUntil { first.player.timeControlStatus == .playing }
+        first.setWindowMiniaturized(false)
+        first.setWindowMiniaturized(true)
+        XCTAssertEqual(first.player.rate, 0)
+        XCTAssertEqual(old(.previous), .noSuchContent)
+        first.resumeAutomatically()
+        XCTAssertEqual(first.player.rate, 0)
+        XCTAssertEqual(old(.next), .success)
+        XCTAssertEqual(old(.next), .noActionableNowPlayingItem)
+        XCTAssertEqual(selections, ["e2"])
+        window.replaceController(second)
+        XCTAssertNil(center.handler)
+        second.resumeAutomatically()
+        try await waitUntil { second.sample(); return center.state == .playing }
+        await first.stop()
+        XCTAssertEqual(old(.pause), .noActionableNowPlayingItem)
+        XCTAssertGreaterThan(second.player.rate, 0)
+        XCTAssertEqual(center.info[MPMediaItemPropertyTitle] as? String, second.item.name)
+        XCTAssertTrue(center.previous)
+        XCTAssertFalse(center.next)
+        XCTAssertEqual(center.installations, 2)
+        XCTAssertEqual(center.handler?(.next), .noSuchContent)
+        XCTAssertEqual(center.handler?(.previous), .success)
+        XCTAssertEqual(selections, ["e2", "e1"])
+        window.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window.window))
+        XCTAssertNil(center.handler)
+        await second.stop()
+        XCTAssertEqual(center.clears, 2)
     }
 }

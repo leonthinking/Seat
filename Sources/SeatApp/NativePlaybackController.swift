@@ -210,6 +210,7 @@ final class NativePlaybackController: ObservableObject {
     var onOpeningAspectRatio: ((CGFloat) -> Void)?
     var onMinimizePause: (() -> Void)?
     private var minimizePausePolicy: PlaybackMinimizePausePolicy
+    weak var nowPlaying: PlaybackNowPlaying?
     let player = AVPlayer()
     @Published private(set) var localEngine: LocalPlaybackEngine? {
         didSet { localEngine?.updateCacheSettings(interfacePreferences.playbackCache) }
@@ -488,18 +489,22 @@ final class NativePlaybackController: ObservableObject {
         session.move(to: self)
     }
 
-    /// AVKit play/pause commands express a desired state, including when mpv
+    /// AVKit and system commands express a desired state, including when mpv
     /// happens to be temporarily paused to skip the outro or load an episode.
-    func setPlaybackRequested(_ playing: Bool) {
+    func setPlaybackRequested(_ playing: Bool, fromMediaCommand: Bool = false) {
         guard !switchingEpisode else { return }
         explicitPauseRequested = !playing
         if playing && preparing { skipPrebuffer = true }
         if !playing { outroSkipTask?.cancel() }
-        guard !stopped, !preparing, let engine = localEngine else { return }
+        guard !stopped, !preparing else { return }
+        let paused = localEngine?.snapshot.paused ?? (player.rate == 0)
+        guard playing == paused else { return }
         if playing {
-            guard engine.snapshot.paused, minimizePausePolicy.requestExplicitPlayback() else { return }
-            engine.play()
-        } else if !engine.snapshot.paused { engine.pause() }
+            guard minimizePausePolicy.requestExplicitPlayback(fromMediaCommand: fromMediaCommand) else { return }
+            if let engine = localEngine { engine.play() } else { player.play() }
+        } else {
+            if let engine = localEngine { engine.pause() } else { player.pause() }
+        }
         sample(force: true)
     }
 
@@ -533,6 +538,7 @@ final class NativePlaybackController: ObservableObject {
         if player.rate != 0 || player.timeControlStatus != .paused { player.pause() }
         if let engine = localEngine, !engine.snapshot.paused { engine.pause() }
         isPaused = true
+        nowPlaying?.update(self, advancing: false)
     }
 
     /// All application-owned resumes pass this gate, including delayed loads
@@ -560,13 +566,16 @@ final class NativePlaybackController: ObservableObject {
     }
 
     private func compatibilityPlaybackIntentChanged() {
-        guard localEngine == nil, player.rate != 0 else { return }
+        guard localEngine == nil else { return }
+        defer { if nowPlaying != nil { sample() } }
+        guard player.rate != 0 else { return }
         guard !stopped, !preparing, minimizePausePolicy.requestExplicitPlayback() else {
             if minimizePausePolicy.blocksAutomaticPlayback || stopped { pauseForWindow() }
             return
         }
         // The system AVPlayerView's Play control bypasses togglePause. Once
         // restored, that explicit action releases the same pause latch.
+        explicitPauseRequested = false
     }
 
     static func capability(for mode: PlaybackMode) -> PlaybackCapability {
@@ -763,6 +772,7 @@ final class NativePlaybackController: ObservableObject {
             durationSeconds = duration.isFinite && duration > 0 ? duration : item.durationSeconds
             isPaused = paused; updateBuffering(player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
         }
+        nowPlaying?.update(self, advancing: playing && !seeking)
         guard seconds.isFinite, seconds >= 0, !seeking else { return }
         if !didStart {
             guard startGate.observe(seconds: seconds, playing: playing, seeking: seeking) else { return }
@@ -863,9 +873,10 @@ final class NativePlaybackController: ObservableObject {
         }
     }
 
-    func togglePause() {
-        guard !stopped, !preparing, let engine = localEngine else { return }
-        setPlaybackRequested(outroSkipTask == nil && engine.snapshot.paused)
+    func togglePause(fromMediaCommand: Bool = false) {
+        guard !stopped, !preparing else { return }
+        let paused = localEngine?.snapshot.paused ?? (player.rate == 0)
+        setPlaybackRequested(outroSkipTask == nil && paused, fromMediaCommand: fromMediaCommand)
     }
 
     private var seekDuration: Double { localEngine?.snapshot.duration ?? durationSeconds }
@@ -1396,10 +1407,15 @@ final class NativePlaybackController: ObservableObject {
         if pictureInPicture?.waitingForEpisode == true { pictureInPicture?.stop() }
     }
 
-    func selectEpisode(id: String, fromBeginning: Bool = false) {
+    func selectEpisode(id: String, fromBeginning: Bool = false, fromMediaCommand: Bool = false) {
         guard canSelectEpisode, episodeSequence?.orderedEpisodes.contains(where: { $0.id == id }) == true,
               fromBeginning || id != item.id || !isActive else { return }
         onSelectEpisode?(id, fromBeginning)
+        // An accepted media-key selection starts the requested episode even
+        // when minimization paused the previous one. A rejected key is inert.
+        if fromMediaCommand && switchingEpisode {
+            minimizePausePolicy.requestExplicitPlayback(fromMediaCommand: true)
+        }
     }
     func beginEpisodeSwitch() -> UUID {
         aiSubtitles.suspend()
@@ -1457,6 +1473,7 @@ final class NativePlaybackController: ObservableObject {
     }
 
     func stop(naturalEnd: Bool = false, forEpisodeSwitch switchID: UUID? = nil) async {
+        nowPlaying?.detach(from: self)
         if !naturalEnd { cancelAutomaticContinuation() }
         if !naturalEnd && (switchID == nil || switchID != episodeSwitchID) { cancelEpisodeSwitch() }
         if let stopTask { await stopTask.value; return }
@@ -1559,6 +1576,8 @@ private struct NativeVideoView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
+        // Both playback engines use Seat's single set of remote commands.
+        view.updatesNowPlayingInfoCenter = false
         view.player = player
         view.controlsStyle = controlsStyle
         view.showsFullScreenToggleButton = true
@@ -1860,6 +1879,7 @@ private struct PlaybackOverlayVisibility: ViewModifier {
 @MainActor
 final class PlaybackWindowController: NSWindowController, NSWindowDelegate {
     private var controller: NativePlaybackController
+    private let nowPlaying: PlaybackNowPlaying
     private let onClosing: (NativePlaybackController) -> Void
     private let onClose: (NativePlaybackController) -> Void
     private let geometry = PlaybackWindowGeometryController()
@@ -1872,9 +1892,11 @@ final class PlaybackWindowController: NSWindowController, NSWindowDelegate {
     private var appliedInitialWindowMode = false
     var canReplaceController: Bool { !closing && !approvedClose && window != nil }
     init(controller: NativePlaybackController, openingScreen: NSRect? = nil,
+         nowPlaying: PlaybackNowPlaying? = nil,
          onClosing: @escaping (NativePlaybackController) -> Void,
          onClose: @escaping (NativePlaybackController) -> Void) {
         self.controller = controller; self.onClosing = onClosing; self.onClose = onClose
+        self.nowPlaying = nowPlaying ?? .shared
         self.behavior = PlaybackWindowBehavior(keepOnTop: controller.playbackDefaults.keepPlaybackWindowOnTop)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 720),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -1950,6 +1972,7 @@ final class PlaybackWindowController: NSWindowController, NSWindowDelegate {
         interaction.attach(to: window, controller: next)
     }
     private func bindWindowActions() {
+        nowPlaying.attach(to: controller)
         controller.setWindowOnTop(behavior.keepOnTop)
         controller.onToggleWindowOnTop = { [weak self] in self?.behavior.togglePin() }
         controller.onFitWindowToVideo = { [weak self] ratio in self?.geometry.fitToVideo(aspectRatio: ratio) }
@@ -1993,6 +2016,7 @@ final class PlaybackWindowController: NSWindowController, NSWindowDelegate {
         if approvedClose { return true }
         guard !closing else { return false }
         closing = true
+        nowPlaying.detach(from: controller)
         controller.onOpeningAspectRatio = nil
         geometry.cancelOpeningFit()
         controller.cancelAutomaticContinuation(); onClosing(controller)
@@ -2000,6 +2024,7 @@ final class PlaybackWindowController: NSWindowController, NSWindowDelegate {
         return false
     }
     func windowWillClose(_ notification: Notification) {
+        nowPlaying.detach(from: controller)
         controller.cancelAutomaticContinuation(); controller.onToggleWindowOnTop = nil
         controller.onFitWindowToVideo = nil
         controller.onOpeningAspectRatio = nil
