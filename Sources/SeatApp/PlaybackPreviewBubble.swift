@@ -4,6 +4,7 @@ import AppKit
 /// hit testing and the bubble use the same scale, in the slider's points.
 /// Reading knobRect alone would anchor a hover to the live playhead.
 struct PlaybackPreviewTrack {
+    let centerY: CGFloat
     private let start: CGFloat
     private let span: CGFloat
     private let minimum: Double
@@ -13,8 +14,11 @@ struct PlaybackPreviewTrack {
     init?(_ slider: NSSlider) {
         guard !slider.isVertical, let cell = slider.cell as? NSSliderCell else { return nil }
         let track = cell.trackRect.insetBy(dx: cell.knobThickness / 2, dy: 0)
-        guard !track.isEmpty, track.width.isFinite, slider.minValue.isFinite,
+        guard !track.isEmpty, track.width.isFinite, track.midY.isFinite, slider.minValue.isFinite,
               slider.maxValue.isFinite, slider.minValue < slider.maxValue else { return nil }
+        // PlaybackTimelineCell draws both the normal and highlighted rail
+        // around this centre. The slider's bounds are a larger hit target.
+        centerY = track.midY
         let rtl = slider.userInterfaceLayoutDirection == .rightToLeft
         start = rtl ? track.maxX : track.minX
         span = rtl ? -track.width : track.width
@@ -30,6 +34,8 @@ struct PlaybackPreviewTrack {
 /// SwiftUI sizing, even for a timeline inside the compact controls popover.
 @MainActor
 final class PlaybackPreviewBubble: NSView {
+    enum Direction { case above, below, automatic }
+
     private let clock = NSTextField(labelWithString: "")
     private let thumbnail = NSImageView()
     private let content = NSView()
@@ -89,13 +95,16 @@ final class PlaybackPreviewBubble: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func present(at seconds: Double, on slider: NSSlider, image: CGImage?) {
-        guard let host = superview else { return }
-        let track = slider.convert(slider.bounds, to: host)
-        let x = PlaybackPreviewTrack(slider)?.x(at: seconds) ?? slider.bounds.midX
-        let anchor = slider.convert(NSPoint(x: x, y: slider.bounds.midY), to: host).x
+        guard let host = superview as? PlaybackPreviewSurface, let track = PlaybackPreviewTrack(slider) else {
+            canShowThumbnail = false
+            isHidden = true
+            return
+        }
+        let anchor = slider.convert(NSPoint(x: track.x(at: seconds), y: track.centerY), to: host)
+        let visible = host.bounds.intersection(host.visibleRect)
         clock.stringValue = PlaybackTimeLabel.clock(seconds)
         func placement(hasImage: Bool) -> NSRect {
-            Self.placement(in: host.bounds, flipped: host.isFlipped, track: track, anchor: anchor,
+            Self.placement(in: visible, flipped: host.isFlipped, anchor: anchor, direction: host.direction,
                            clockWidth: clock.intrinsicContentSize.width, hasImage: hasImage)
         }
         let expanded = placement(hasImage: true)
@@ -108,9 +117,12 @@ final class PlaybackPreviewBubble: NSView {
         if frame != position { frame = position }
         isHidden = position.isEmpty
         let showsImage = bounds.height > 28
-        clock.frame = NSRect(x: 0, y: showsImage ? 5 : 6, width: bounds.width, height: 17)
+        // Keep the clock on the edge nearest the rail. The image grows
+        // away from it, including when the controls are above the video.
+        let above = host.isFlipped ? position.midY < anchor.y : position.midY > anchor.y
+        clock.frame = NSRect(x: 0, y: above ? 6 : bounds.height - 23, width: bounds.width, height: 17)
         thumbnail.isHidden = !showsImage
-        thumbnail.frame = NSRect(x: 6, y: 26, width: max(0, bounds.width - 12), height: max(0, bounds.height - 32))
+        thumbnail.frame = NSRect(x: 6, y: above ? 26 : 6, width: max(0, bounds.width - 12), height: max(0, bounds.height - 32))
         let visibleImage = showsImage ? image : nil
         if visibleImage !== displayedImage {
             displayedImage = visibleImage
@@ -118,29 +130,39 @@ final class PlaybackPreviewBubble: NSView {
         }
     }
 
-    static func placement(in rect: NSRect, flipped: Bool, track: NSRect,
-                          anchor: CGFloat, clockWidth: CGFloat, hasImage: Bool) -> NSRect {
+    static func placement(in rect: NSRect, flipped: Bool, anchor: NSPoint, direction: Direction = .automatic,
+                          clockWidth: CGFloat, hasImage: Bool) -> NSRect {
         guard rect.width >= clockWidth + 20, rect.height >= 40 else { return .zero }
         let available = rect.insetBy(dx: 6, dy: 6)
-        let gap: CGFloat = 5
-        // In the main player the track is outside the safe area between the
-        // captions and the dock. In the compact popover it is inside.
-        let beforeEnd = min(available.maxY, track.minY - gap)
-        let afterStart = max(available.minY, track.maxY + gap)
+        // Round the shared edge once. The top dock's button row can put
+        // the track outside the host, so also respect the host boundary.
+        let gap: CGFloat = 11.5
+        let beforeEnd = min(available.maxY, (anchor.y - gap).rounded())
+        let afterStart = max(available.minY, (anchor.y + gap).rounded())
         let before = beforeEnd - available.minY
         let after = available.maxY - afterStart
-        let capacity = max(before, after)
+        let aboveRoom = flipped ? before : after
+        let belowRoom = flipped ? after : before
+        let maxImageWidth = min(144, available.width - 12)
+        // Only the compact popover can choose either side. A short player
+        // must shrink to a clock instead of crossing onto the button row.
+        let above: Bool
+        switch direction {
+        case .above: above = true
+        case .below: above = false
+        case .automatic:
+            let preferredHeight = 32 + floor(maxImageWidth * 9 / 16)
+            above = aboveRoom >= preferredHeight || aboveRoom >= belowRoom
+        }
+        let capacity = above ? aboveRoom : belowRoom
         guard capacity >= 28 else { return .zero }
-        let imageWidth = min(144, available.width - 12, floor((capacity - 32) * 16 / 9))
-        // Pick the side for the full bubble while the clock is still waiting
-        // for its first frame, so the preview never jumps across the slider.
+        let imageWidth = min(maxImageWidth, floor((capacity - 32) * 16 / 9))
         let fullHeight: CGFloat = imageWidth >= 64 ? 32 + floor(imageWidth * 9 / 16) : 28
         let show = hasImage && fullHeight > 28
         let width = min(available.width, max(clockWidth + 22, show ? imageWidth + 12 : 72))
         let height: CGFloat = show ? fullHeight : 28
-        let onLowerAxis = flipped ? before >= fullHeight : after < fullHeight
-        let x = min(available.maxX - width, max(available.minX, anchor - width / 2))
-        let y = onLowerAxis ? beforeEnd - height : afterStart
-        return NSRect(x: x.rounded(), y: y.rounded(), width: width, height: height)
+        let x = min(available.maxX - width, max(available.minX, (anchor.x - width / 2).rounded()))
+        let y = above == flipped ? beforeEnd - height : afterStart
+        return NSRect(x: x, y: y, width: width, height: height)
     }
 }

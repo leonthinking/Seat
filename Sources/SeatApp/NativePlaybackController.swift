@@ -1637,7 +1637,6 @@ struct PlaybackStage<Video: View>: View {
     @ViewBuilder var video: Video
     @State private var dockHeight: CGFloat = 0
     @State private var headerHeight: CGFloat = 0
-    @State private var aiCaptionHeight: CGFloat = 0
 
     private var activityLabel: String? {
         if controller.stopping { return "正在保存进度" }
@@ -1662,9 +1661,6 @@ struct PlaybackStage<Video: View>: View {
                         AISubtitleOverlay(session: controller.aiSubtitles, presentation: controller.subtitlePresentation,
                                           hasOriginal: controller.selectedSubtitleTrackID != nil,
                                           topInset: top + 8, bottomInset: bottom)
-                            .onControlFramesChange { frames in
-                                aiCaptionHeight = frames["ai-caption-block"]?.height ?? 0
-                            }
                             .opacity(controller.isInPictureInPicture ? 0 : 1)
                             .accessibilityHidden(controller.isInPictureInPicture)
                             .onChange(of: bottom / max(1, available.size.height), initial: true) { _, fraction in
@@ -1706,10 +1702,8 @@ struct PlaybackStage<Video: View>: View {
                 }
                 .frame(width: available.size.width, height: available.size.height)
                 .overlay(alignment: .top) { overlays(width: available.size.width) }
-                .playbackPreviewOverlay(controller.timelinePreview, avoiding: PlaybackPreviewArea(
-                    size: available.size, top: top, bottom: bottom, aiHeight: aiCaptionHeight,
-                    originalFontSize: controller.selectedSubtitleTrackID == nil ? nil : controller.subtitlePresentation.normalized.fontSize,
-                    text: controller.localEngine?.snapshot.subtitleText))
+                .playbackPreviewOverlay(controller.timelinePreview, topInset: top,
+                                        direction: interaction.controlsAtTop ? .below : .above)
             }
         }
         .preferredColorScheme(.dark)
