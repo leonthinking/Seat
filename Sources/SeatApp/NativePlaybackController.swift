@@ -211,6 +211,8 @@ final class NativePlaybackController: ObservableObject {
     var onMinimizePause: (() -> Void)?
     private var minimizePausePolicy: PlaybackMinimizePausePolicy
     weak var nowPlaying: PlaybackNowPlaying?
+    var playbackPosterRevision = UUID()
+    var episodeSwitchAllowed: (() -> Bool)?
     let player = AVPlayer()
     @Published private(set) var localEngine: LocalPlaybackEngine? {
         didSet { localEngine?.updateCacheSettings(interfacePreferences.playbackCache) }
@@ -265,6 +267,35 @@ final class NativePlaybackController: ObservableObject {
     private var episodeSwitchID: UUID?
     var canSelectEpisode: Bool {
         item.type == "Episode" && episodeSequence != nil && !preparing && !stopping && !switchingEpisode
+    }
+    var canNavigateFromMediaCenter: Bool {
+        canSelectEpisode && onSelectEpisode != nil && (episodeSwitchAllowed?() ?? true)
+    }
+
+    func refreshMediaNavigation() {
+        nowPlaying?.refreshMetadata(for: self)
+    }
+
+    func loadNowPlayingArtwork() async throws -> CGImage? {
+        // Use this playback's authenticated client and the same request keys
+        // as the 600-point poster and episode cards, even after browsing away.
+        let width = 600
+        var tried = Set<MediaArtworkSource>()
+        for role in [MediaArtworkRole.poster, .landscape] {
+            try Task.checkCancellation()
+            let sources = item.artworkSources(for: role).filter { tried.insert($0).inserted }
+            guard !sources.isEmpty else { continue }
+            let key = MediaPoster.requestKey(connection: connection, revision: playbackPosterRevision,
+                                             item: item, role: role, requestWidth: width)
+            // A missing or undecodable image returns nil. Authorization and
+            // certificate failures throw and must end the entire lookup.
+            if let entry = try await PosterCache.shared.requestEntry(key: key, sources: sources, client: client,
+                                                                   role: role, requestWidth: width),
+               let image = entry.image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                return image
+            }
+        }
+        return nil
     }
     var onPlaybackStopped: ((MediaItem) -> Void)?
     var onNaturalCompletion: ((NativePlaybackController) async -> Void)?
@@ -772,7 +803,7 @@ final class NativePlaybackController: ObservableObject {
             durationSeconds = duration.isFinite && duration > 0 ? duration : item.durationSeconds
             isPaused = paused; updateBuffering(player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
         }
-        nowPlaying?.update(self, advancing: playing && !seeking)
+        nowPlaying?.update(self, advancing: playing && !seeking, force: force)
         guard seconds.isFinite, seconds >= 0, !seeking else { return }
         if !didStart {
             guard startGate.observe(seconds: seconds, playing: playing, seeking: seeking) else { return }
@@ -1423,12 +1454,14 @@ final class NativePlaybackController: ObservableObject {
         cancelManualSeek()
         cancelAutomaticContinuation()
         let id = UUID(); episodeSwitchID = id; switchingEpisode = true
+        nowPlaying?.refreshMetadata(for: self)
         episodeRecoveryChoice = nil; nextEpisodeMessage = nil
         return id
     }
     func isEpisodeSwitchCurrent(_ id: UUID) -> Bool { episodeSwitchID == id }
     func cancelEpisodeSwitch() {
         episodeSwitchID = nil; switchingEpisode = false; episodeRecoveryChoice = nil
+        nowPlaying?.refreshMetadata(for: self)
         onChooseEpisodeRecovery = nil; onCancelEpisodeRecovery = nil
     }
     func chooseEpisodeRecovery(local: Bool) { onChooseEpisodeRecovery?(local) }

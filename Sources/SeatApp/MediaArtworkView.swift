@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ImageIO
 import SwiftUI
 import SeatCore
@@ -91,6 +92,7 @@ final class PosterCache {
         var subscribers = 0
     }
     private let cache = NSCache<NSString, Entry>()
+    let invalidated = PassthroughSubject<UUID, Never>()
     private var visibleLogo: VisibleLogo?
     private var pendingLogos: [String: LogoRequest] = [:]
     private var connectionGenerations: [String: UUID] = [:]
@@ -110,6 +112,7 @@ final class PosterCache {
         // Revocation is infrequent. Clearing this bounded cache avoids retaining an unbounded
         // index of every image key ever seen after NSCache has already evicted the image.
         cache.removeAllObjects()
+        invalidated.send(connectionID)
     }
     func load(key: String, item: MediaItem, client: MediaServerClient,
               role: MediaArtworkRole = .poster, requestWidth: Int = 600) async -> NSImage? {
@@ -450,9 +453,14 @@ struct MediaPoster: View {
     @State private var homeArtwork: HomeArtworkSnapshot?
     @MainActor static func requestKey(model: ApplicationModel, item: MediaItem, role: MediaArtworkRole,
                                       requestWidth: Int, libraryID: String = "") -> String {
-        let connection = model.connection
-        return artworkMemoryKey([connection?.id.uuidString ?? "", connection?.serverID ?? "",
-            connection?.userID ?? "", connection?.baseURL.absoluteString ?? "", model.posterRevision.uuidString,
+        requestKey(connection: model.connection, revision: model.posterRevision, item: item, role: role,
+                   requestWidth: requestWidth, libraryID: libraryID)
+    }
+
+    static func requestKey(connection: ServerConnection?, revision: UUID, item: MediaItem, role: MediaArtworkRole,
+                           requestWidth: Int, libraryID: String = "") -> String {
+        artworkMemoryKey([connection?.id.uuidString ?? "", connection?.serverID ?? "",
+            connection?.userID ?? "", connection?.baseURL.absoluteString ?? "", revision.uuidString,
             item.id, role.rawValue, String(role.boundedWidth(requestWidth)), libraryID],
             sources: item.artworkSources(for: role))
     }

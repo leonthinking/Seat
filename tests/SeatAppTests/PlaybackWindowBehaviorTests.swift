@@ -347,13 +347,13 @@ final class PlaybackWindowBehaviorTests: XCTestCase {
     }
 
     private func makeController(preferences: ApplicationPreferences = .init(), naturallyEnded: Bool = false,
-                                episode: MediaItem? = nil) throws -> NativePlaybackController {
+                                episode: MediaItem? = nil, api: MediaServerClient? = nil) throws -> NativePlaybackController {
         let item = try episode ?? JSONDecoder().decode(MediaItem.self, from: Data(#"{"Id":"movie","Name":"Test","Type":"Movie"}"#.utf8))
-        let connection = ServerConnection(kind: .emby, name: "test", baseURL: URL(string: "https://example.test")!, serverID: "s", userID: "u", username: "test")
+        let connection = api?.connection ?? ServerConnection(kind: .emby, name: "test", baseURL: URL(string: "https://example.test")!, serverID: "s", userID: "u", username: "test")
         var completion = PlaybackCompletionGate()
         if naturallyEnded { _ = completion.beginNaturalEnd(started: true, stopped: false, failed: false) }
         return NativePlaybackController(item: item, connection: connection,
-            client: MediaServerClient(connection: connection, token: "", deviceID: "test"),
+            client: api ?? MediaServerClient(connection: connection, token: "", deviceID: "test"),
             applicationPreferences: preferences, completionGate: completion) { _, _ in true }
     }
 
@@ -419,6 +419,77 @@ private final class RecordingMediaCenter: PlaybackMediaCenter {
 }
 
 extension PlaybackWindowBehaviorTests {
+    func testNowPlayingNavigationRespectsThePlayerAccountAndPendingUpdates() async throws {
+        final class Storage: ApplicationPersisting {
+            func load() throws -> SavedApplication { .init() }
+            func save(_ data: SavedApplication) throws {}
+        }
+        let episodes = try (1...3).map { n in
+            try JSONDecoder().decode(MediaItem.self, from: Data("""
+            {"Id":"e\(n)","Name":"Part \(n)","Type":"Episode","SeriesId":"s","ParentIndexNumber":1,"IndexNumber":\(n)}
+            """.utf8))
+        }
+        let player = try makeController(episode: episodes[1])
+        let offline = coverClient(player.connection)
+        let model = ApplicationModel(storage: Storage(), credentials: .init(read: { _ in "fixture" },
+            save: { _, _ in }, remove: { _ in }), clientFactory: { _, _, _ in offline })
+        let a = player.connection
+        var b = a
+        b.id = UUID()
+        b.serverID = "other"
+        b.userID = "other"
+        model.saved.connections = [a, b]
+        model.saved.selectedID = a.id
+        model.player = player
+        player.episodeSequence = EpisodeSequence(seriesID: "s", episodes: episodes)
+        player.preparing = false
+        player.onSelectEpisode = { [weak model, weak player] id, restart in
+            guard let player else { return }
+            model?.requestEpisodeSwitch(to: id, from: player, fromBeginning: restart)
+        }
+        let center = RecordingMediaCenter()
+        let session = PlaybackNowPlaying(center: center)
+        session.attach(to: player)
+        session.update(player, advancing: true)
+        let command = try XCTUnwrap(center.handler)
+        XCTAssertTrue(center.previous && center.next)
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int, 3)
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 1)
+        model.saved.selectedID = b.id
+        XCTAssertFalse(center.previous || center.next)
+        XCTAssertEqual(command(.next), .noSuchContent)
+        XCTAssertFalse(player.switchingEpisode)
+        try await waitUntil { center.info[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int == 1 }
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 0)
+        model.saved.selectedID = a.id
+        XCTAssertTrue(center.previous && center.next)
+        try await waitUntil { center.info[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int == 3 }
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 1)
+        model.saved.pendingUserStates = [.init(connectionID: a.id, serverID: a.serverID, userID: a.userID,
+            itemID: "e2", itemType: "Episode", action: .favorite(true), affectedIDs: [])]
+        XCTAssertTrue(model.userStateNeedsRefresh)
+        XCTAssertFalse(center.previous || center.next)
+        try await waitUntil { center.info[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int == 1 }
+        let rejected = await Task.detached { SystemMediaCenter.dispatch(.previous, perform: command) }.value
+        XCTAssertEqual(rejected, .noSuchContent)
+        XCTAssertFalse(player.switchingEpisode)
+        model.saved.pendingUserStates = []
+        XCTAssertTrue(center.previous && center.next)
+        player.onSelectEpisode = { _, _ in }
+        XCTAssertEqual(command(.next), .commandFailed)
+        model.detail = episodes[1]
+        model.toggleFavorite(episodes[1])
+        XCTAssertTrue(model.userStateBusy)
+        XCTAssertFalse(center.previous || center.next)
+        XCTAssertEqual(command(.previous), .noSuchContent)
+        try await waitUntil { !model.userStateBusy }
+        model.saved.pendingUserStates = []
+        XCTAssertTrue(center.previous && center.next)
+        session.detach(from: player)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(center.info.isEmpty, "A pending queue refresh must not republish a closed player")
+    }
+
     func testNowPlayingTracksLocalPlaybackAndExplicitMediaResumeWhileMinimized() async throws {
         _ = NSApplication.shared
         let (directory, movie) = try fixture()
@@ -455,6 +526,17 @@ extension PlaybackWindowBehaviorTests {
         await owner.seek(to: 3)
         let position = engine.snapshot.seconds
         XCTAssertEqual(center.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? -1, position, accuracy: 0.1)
+        let slider = PlaybackSeekSlider()
+        slider.maxValue = 8
+        slider.seek = { owner.requestSeek(to: $0) }
+        slider.trackDrag {
+            slider.doubleValue = 3.4
+            slider.valueChanged()
+        }
+        try await waitUntil { owner.manualSeekTarget == nil }
+        XCTAssertEqual(engine.snapshot.seconds, 3.4, accuracy: 0.05)
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? -1, engine.snapshot.seconds, accuracy: 0.05)
+        await owner.seek(to: position)
         XCTAssertEqual(handle(.previous), .noSuchContent)
         XCTAssertEqual(handle(.next), .noSuchContent)
         XCTAssertEqual(engine.snapshot.seconds, position)
@@ -472,6 +554,8 @@ extension PlaybackWindowBehaviorTests {
         XCTAssertTrue(engine.snapshot.paused, "The next minimization must pause again")
         XCTAssertEqual(center.installations, 1)
         await owner.seek(to: 7.3)
+        await owner.seek(to: 8)
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? -1, engine.snapshot.seconds, accuracy: 0.05)
         XCTAssertEqual(handle(.toggle), .success)
         try await waitUntil { engine.snapshot.ended && center.handler == nil }
         XCTAssertEqual(center.state, .stopped)
@@ -496,8 +580,14 @@ extension PlaybackWindowBehaviorTests {
         let sequence = EpisodeSequence(seriesID: "s", episodes: episodes)
         var prefs = ApplicationPreferences()
         prefs.pauseWhenMinimized = true
-        let first = try makeController(preferences: prefs, episode: episodes[0])
-        let second = try makeController(preferences: prefs, episode: episodes[1])
+        var withPoster = episodes
+        for i in withPoster.indices { withPoster[i].imageTags = ["Primary": "art"] }
+        let checked = try coverClient(makeController().connection)
+        let red = try coverImage(.red), blue = try coverImage(.blue)
+        MediaCoverProtocol.reply = { request in (200, request.url?.path.contains("e1") == true ? red : blue) }
+        defer { MediaCoverProtocol.reply = nil }
+        let first = try makeController(preferences: prefs, episode: withPoster[0], api: checked)
+        let second = try makeController(preferences: prefs, episode: withPoster[1], api: checked)
         var selections = [String]()
         for owner in [first, second] {
             owner.episodeSequence = sequence
@@ -518,11 +608,19 @@ extension PlaybackWindowBehaviorTests {
         try await waitUntil { first.sample(); return center.state == .playing }
         XCTAssertFalse(center.previous)
         XCTAssertTrue(center.next, "Manual navigation is independent of autoplay")
+        try await waitUntil { center.info[MPMediaItemPropertyArtwork] != nil }
+        try checkCover(center, red: true)
         let old = try XCTUnwrap(center.handler)
         XCTAssertEqual(old(.previous), .noSuchContent)
         XCTAssertEqual(old(.toggle), .success)
         XCTAssertEqual(first.player.rate, 0)
         XCTAssertEqual(center.state, .paused)
+        for seconds in [3.0, 3.4] {
+            await first.player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            first.sample()
+        }
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? -1, 3.4, accuracy: 0.05)
+        try checkCover(center, red: true)
         first.setWindowMiniaturized(true)
         XCTAssertEqual(old(.play), .success)
         try await waitUntil { first.player.timeControlStatus == .playing }
@@ -539,6 +637,8 @@ extension PlaybackWindowBehaviorTests {
         XCTAssertNil(center.handler)
         second.resumeAutomatically()
         try await waitUntil { second.sample(); return center.state == .playing }
+        try await waitUntil { center.info[MPMediaItemPropertyArtwork] != nil }
+        try checkCover(center, red: false)
         await first.stop()
         XCTAssertEqual(old(.pause), .noActionableNowPlayingItem)
         XCTAssertGreaterThan(second.player.rate, 0)
@@ -553,5 +653,230 @@ extension PlaybackWindowBehaviorTests {
         XCTAssertNil(center.handler)
         await second.stop()
         XCTAssertEqual(center.clears, 2)
+    }
+}
+
+/// This session intercepts all image requests, including a delayed response
+/// from an episode which is no longer the owner of the system media session.
+private final class MediaCoverProtocol: URLProtocol, @unchecked Sendable {
+    @MainActor static var reply: ((URLRequest) async throws -> (Int, Data))?
+    private var loading: Task<Void, Never>?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        loading = Task { @MainActor [self] in
+            do {
+                guard let reply = Self.reply else { throw URLError(.badURL) }
+                let (status, bytes) = try await reply(request)
+                guard !Task.isCancelled else { return }
+                let response = HTTPURLResponse(url: request.url!, statusCode: status,
+                    httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "image/png"])!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: bytes)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                if !Task.isCancelled { client?.urlProtocol(self, didFailWithError: error) }
+            }
+        }
+    }
+    override func stopLoading() { loading?.cancel() }
+}
+
+extension PlaybackWindowBehaviorTests {
+    private func coverClient(_ connection: ServerConnection) -> MediaServerClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MediaCoverProtocol.self]
+        config.urlCache = nil
+        return MediaServerClient(connection: connection, token: "fixture-only", deviceID: "test",
+                                 session: URLSession(configuration: config))
+    }
+
+    private func coverItem(id: String = "movie", primary: Bool = true, backdrop: Bool = true) throws -> MediaItem {
+        var row: [String: Any] = ["Id": id, "Name": id, "Type": "Movie"]
+        if primary { row["ImageTags"] = ["Primary": "v1"] }
+        if backdrop { row["BackdropImageTags"] = ["v2"] }
+        return try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+
+    private func coverImage(_ color: NSColor, wide: Bool = false) throws -> Data {
+        let size = wide ? CGSize(width: 180, height: 90) : CGSize(width: 90, height: 150)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            rect.fill()
+            color.setFill()
+            CGRect(x: rect.midX - 45, y: rect.midY - 45, width: 90, height: 90).fill()
+            return true
+        }
+        return try XCTUnwrap(image.tiffRepresentation)
+    }
+
+    private func checkCover(_ center: RecordingMediaCenter, red: Bool, line: UInt = #line) throws {
+        let cover = try XCTUnwrap(center.info[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork, line: line)
+        XCTAssertEqual(cover.bounds.width, cover.bounds.height, line: line)
+        for side: CGFloat in [24, 64] {
+            let size = CGSize(width: side, height: side)
+            let image = try XCTUnwrap(cover.image(at: size), line: line)
+            XCTAssertEqual(image.size, size, line: line)
+            let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)))
+            // At both corners the original image was black. A square center
+            // crop retains color there, stretching the whole poster would not.
+            for xy in [3, bitmap.pixelsWide / 2, bitmap.pixelsWide - 4] {
+                let pixel = try XCTUnwrap(bitmap.colorAt(x: xy, y: xy)?.usingColorSpace(.sRGB))
+                XCTAssertGreaterThan(red ? pixel.redComponent : pixel.blueComponent, 0.85, line: line)
+                XCTAssertLessThan(red ? pixel.blueComponent : pixel.redComponent, 0.15, line: line)
+            }
+        }
+    }
+
+    func testNowPlayingArtworkPublishesOnceWhilePausedAndUsesTheLatestClock() async throws {
+        let (directory, movie) = try fixture()
+        defer { try? FileManager.default.removeItem(at: directory); MediaCoverProtocol.reply = nil }
+        let center = RecordingMediaCenter()
+        let session = PlaybackNowPlaying(center: center)
+        let connection = try makeController().connection
+        let owner = try makeController(episode: coverItem(), api: coverClient(connection))
+        let red = try coverImage(.red)
+        var paths = [String]()
+        var release = false
+        MediaCoverProtocol.reply = { request in
+            paths.append(request.url!.path)
+            while !release { try await Task.sleep(for: .milliseconds(10)) }
+            return (200, red)
+        }
+        session.attach(to: owner)
+        let engine = try LocalPlaybackEngine()
+        engine.setVolume(0)
+        try await engine.load(url: movie)
+        await owner.restorePreferences(engine: engine, mediaSourceID: "fixture")
+        owner.preparing = false
+        engine.onChange = { [weak owner] in owner?.sample() }
+        owner.resumeAutomatically()
+        try await waitUntil { center.state == .playing && !paths.isEmpty }
+        XCTAssertNil(center.info[MPMediaItemPropertyArtwork])
+        XCTAssertEqual(center.handler?(.pause), .success)
+        await owner.seek(to: 2.5)
+        let count = center.publications
+        release = true
+        try await waitUntil { center.info[MPMediaItemPropertyArtwork] != nil }
+        try checkCover(center, red: true)
+        XCTAssertEqual(center.state, .paused)
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+        XCTAssertEqual(center.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, owner.elapsedSeconds)
+        for _ in 0..<10 { owner.sample() }
+        XCTAssertEqual(center.publications, count + 1)
+        XCTAssertEqual(center.handler?(.play), .success)
+        await owner.setPlaybackRate(1.5)
+        try await waitUntil { owner.sample(); return center.info[MPNowPlayingInfoPropertyPlaybackRate] as? Double == 1.5 }
+        try checkCover(center, red: true)
+        await owner.seek(to: 4)
+        try checkCover(center, red: true)
+        XCTAssertEqual(paths, ["/Items/movie/Images/Primary"])
+        PosterCache.shared.remove(connectionID: UUID())
+        try checkCover(center, red: true)
+        _ = owner.beginEpisodeSwitch()
+        PosterCache.shared.remove(connectionID: connection.id)
+        XCTAssertNil(center.info[MPMediaItemPropertyArtwork])
+        owner.cancelEpisodeSwitch()
+        XCTAssertEqual(center.info[MPMediaItemPropertyTitle] as? String, "movie")
+        owner.sample(force: true)
+        XCTAssertNil(center.info[MPMediaItemPropertyArtwork])
+        await owner.stop()
+        XCTAssertTrue(center.info.isEmpty)
+    }
+
+    func testNowPlayingUsesOnlyDeclaredFallbacksAndStopsAtAccessDenial() async throws {
+        defer { MediaCoverProtocol.reply = nil }
+        let blue = try coverImage(.blue, wide: true)
+        for mode in ["missing", "404", "decode", "forbidden", "certificate", "none", "revoked"] {
+            let item = try coverItem(primary: mode != "missing" && mode != "none", backdrop: mode != "none")
+            let owner = try makeController(episode: item, api: coverClient(makeController().connection))
+            let center = RecordingMediaCenter()
+            let session = PlaybackNowPlaying(center: center)
+            var paths = [String]()
+            MediaCoverProtocol.reply = { request in
+                let path = request.url!.path
+                paths.append(path)
+                if path.contains("/Backdrop") { return (200, blue) }
+                switch mode {
+                case "decode": return (200, Data("not an image".utf8))
+                case "forbidden": return (403, Data())
+                case "certificate": throw URLError(.serverCertificateUntrusted)
+                case "revoked":
+                    PosterCache.shared.remove(connectionID: owner.connection.id)
+                    return (200, blue)
+                default: return (404, Data())
+                }
+            }
+            owner.preparing = false
+            session.attach(to: owner)
+            session.update(owner, advancing: true)
+            let succeeds = ["missing", "404", "decode"].contains(mode)
+            if succeeds {
+                try await waitUntil { center.info[MPMediaItemPropertyArtwork] != nil }
+                try checkCover(center, red: false)
+                XCTAssertEqual(paths.count, mode == "missing" ? 1 : 2)
+                XCTAssertTrue(paths.last?.contains("/Backdrop") == true)
+            } else {
+                if mode != "none" { try await waitUntil { !paths.isEmpty } }
+                try await Task.sleep(for: .milliseconds(100))
+                XCTAssertNil(center.info[MPMediaItemPropertyArtwork], mode)
+                XCTAssertEqual(paths.count, mode == "none" ? 0 : 1, mode)
+            }
+            session.detach(from: owner)
+            XCTAssertTrue(center.info.isEmpty)
+        }
+    }
+
+    func testNowPlayingIsolatesIdenticalItemIDsAndDiscardsStaleArtwork() async throws {
+        defer { MediaCoverProtocol.reply = nil }
+        let a = try makeController().connection
+        var b = a
+        b.userID = "another"
+        let red = try coverImage(.red), blue = try coverImage(.blue)
+        let item = try coverItem()
+        let revision = UUID()
+        var requests = 0
+        var blocked: CheckedContinuation<Void, Never>?
+        defer { blocked?.resume() }
+        var finished = false
+        MediaCoverProtocol.reply = { _ in
+            requests += 1
+            if requests == 1 { return (200, red) }
+            if requests == 2 { return (200, blue) }
+            await withCheckedContinuation { blocked = $0 }
+            finished = true
+            return (200, red)
+        }
+        let center = RecordingMediaCenter()
+        let session = PlaybackNowPlaying(center: center)
+        func start(_ source: ServerConnection, _ movie: MediaItem) throws -> NativePlaybackController {
+            let owner = try makeController(episode: movie, api: coverClient(source))
+            owner.playbackPosterRevision = revision
+            owner.preparing = false
+            session.attach(to: owner)
+            session.update(owner, advancing: true)
+            return owner
+        }
+        let first = try start(a, item)
+        try await waitUntil { center.info[MPMediaItemPropertyArtwork] != nil }
+        try checkCover(center, red: true)
+        let second = try start(b, item)
+        try await waitUntil { center.info[MPMediaItemPropertyArtwork] != nil }
+        try checkCover(center, red: false)
+        let late = try start(a, coverItem(id: "late"))
+        try await waitUntil { blocked != nil }
+        let cached = try start(b, item)
+        try await waitUntil { center.info[MPMediaItemPropertyArtwork] != nil }
+        let count = center.publications
+        blocked?.resume()
+        blocked = nil
+        try await waitUntil { finished }
+        XCTAssertEqual(center.publications, count)
+        XCTAssertEqual(requests, 3)
+        try checkCover(center, red: false)
+        let empty = try start(a, coverItem(id: "noart", primary: false, backdrop: false))
+        XCTAssertNil(center.info[MPMediaItemPropertyArtwork])
+        for owner in [first, second, late, cached, empty] { await owner.stop() }
+        XCTAssertTrue(center.info.isEmpty)
     }
 }
