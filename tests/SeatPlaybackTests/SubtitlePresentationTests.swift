@@ -285,7 +285,23 @@ final class SubtitlePresentationTests: XCTestCase {
         XCTAssertEqual(try engine.captureFrameEvidence().sampleSHA256, authored)
         try await engine.selectSubtitleTrack(id: srt.id)
         try await eventually { engine.pendingTrackCommandCount == 0 }
-        XCTAssertLessThanOrEqual(try bottomOfCaption(engine), 0.65)
+        // Track and style command acknowledgements are not proof that the
+        // paused decoder has drawn a valid caption. Check the intended cue
+        // and actual first bright-caption frame, then assert its position.
+        do {
+            let srtBottom = try await firstReadyCaption(
+                ready: {
+                    engine.snapshot.selectedSubtitleTrackID == srt.id
+                        && engine.snapshot.subtitleText?.contains("First subtitle") == true
+                        && engine.pendingTrackCommandCount == 0
+                },
+                probe: { try captionBottomIfPresent(engine) })
+            XCTAssertLessThanOrEqual(srtBottom, 0.65)
+        } catch {
+            let state = engine.snapshot
+            print("Caption readiness failed: intended SID \(srt.id), selected SID \(String(describing: state.selectedSubtitleTrackID)), cue \(String(describing: state.subtitleText)), pending \(engine.pendingTrackCommandCount), loaded \(state.loaded), dimensions \(state.videoWidth)x\(state.videoHeight), seeking \(state.seeking), paused \(state.paused), error \(error)")
+            throw error
+        }
         engine.setSubtitleBottomInset(0.25)
         try await engine.selectSubtitleTrack(id: ass.id)
         try await eventually { engine.pendingTrackCommandCount == 0 }
@@ -312,21 +328,93 @@ final class SubtitlePresentationTests: XCTestCase {
         XCTAssertEqual(engine.pendingTrackCommandCount, 0)
     }
 
+    private enum CaptionEvidenceError: Error, Equatable {
+        case invalidPixelLayout
+        case noBrightCaption
+        case trackCueNotReady
+        case captureExceededReadinessDeadline
+    }
+
+    // A readiness wait must never select a frame by the asserted position.
+    // Return the first actual caption, even if its position is wrong; malformed
+    // images or decoder capture failures must still fail immediately.
+    private func firstReadyCaption(timeout: Duration = .seconds(1), ready: () -> Bool,
+                                   probe: () throws -> Double?) async throws -> Double {
+        let deadline = ContinuousClock.now + timeout
+        var sawReady = false
+        while ContinuousClock.now < deadline {
+            if ready() {
+                sawReady = true
+                if let bottom = try probe() {
+                    guard ContinuousClock.now < deadline else { throw CaptionEvidenceError.captureExceededReadinessDeadline }
+                    return bottom
+                }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw sawReady ? CaptionEvidenceError.noBrightCaption : CaptionEvidenceError.trackCueNotReady
+    }
+
+    func testCaptionReadinessReturnsFirstRenderedPositionWithoutFiltering() async throws {
+        var checks = 0
+        var samples: [Double?] = [nil, 0.9, 0.5]
+        let first = try await firstReadyCaption(
+            ready: { checks += 1; return checks > 1 },
+            probe: { samples.removeFirst() })
+        XCTAssertEqual(first, 0.9)
+        XCTAssertEqual(samples, [0.5])
+        XCTAssertEqual(checks, 3)
+    }
+
+    func testCaptionReadinessDoesNotSwallowStructuralCaptureError() async throws {
+        do {
+            _ = try await firstReadyCaption(ready: { true }, probe: { throw CaptionEvidenceError.invalidPixelLayout })
+            XCTFail("Invalid frame must fail, not be retried as an absent caption")
+        } catch {
+            XCTAssertEqual(error as? CaptionEvidenceError, .invalidPixelLayout)
+        }
+    }
+
+    func testCaptionReadinessFailsWhenCaptionNeverAppears() async throws {
+        do {
+            _ = try await firstReadyCaption(timeout: .milliseconds(30), ready: { true }, probe: { nil })
+            XCTFail("A missing caption must not satisfy readiness")
+        } catch {
+            XCTAssertEqual(error as? CaptionEvidenceError, .noBrightCaption)
+        }
+    }
+
+    func testCaptionReadinessDoesNotProbeBeforeTrackAndCueAreReady() async throws {
+        var probes = 0
+        do {
+            _ = try await firstReadyCaption(timeout: .milliseconds(30), ready: { false }, probe: { probes += 1; return 0.5 })
+            XCTFail("Wrong or unresolved subtitle track must not satisfy readiness")
+        } catch {
+            XCTAssertEqual(error as? CaptionEvidenceError, .trackCueNotReady)
+        }
+        XCTAssertEqual(probes, 0)
+    }
+
     // The navy fixture has no bright pixels except its captions. Inspect the
     // actual offscreen render, not the command value or the current cue text.
     private func bottomOfCaption(_ engine: LocalPlaybackEngine) throws -> Double {
+        guard let position = try captionBottomIfPresent(engine) else { throw CaptionEvidenceError.noBrightCaption }
+        return position
+    }
+
+    private func captionBottomIfPresent(_ engine: LocalPlaybackEngine) throws -> Double? {
         let image = try XCTUnwrap(engine.thumbnailImage().cgImage(forProposedRect: nil, context: nil, hints: nil))
         let data = try XCTUnwrap(image.dataProvider?.data)
         let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
         guard image.bitsPerPixel == 32, image.bytesPerRow >= image.width * 4,
-              CFDataGetLength(data) >= image.height * image.bytesPerRow else { throw LocalPlaybackError.noVideoFrame }
+              CFDataGetLength(data) >= image.height * image.bytesPerRow else { throw CaptionEvidenceError.invalidPixelLayout }
         for y in (0..<image.height).reversed() {
             let row = bytes.advanced(by: image.bytesPerRow * y)
             for x in 0..<image.width where row[4 * x + 1] > 180 {
                 return Double(y + 1) / Double(image.height)
             }
         }
-        throw LocalPlaybackError.noVideoFrame
+        return nil
     }
 
     private func eventually(_ condition: () -> Bool) async throws {
