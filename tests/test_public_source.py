@@ -1,5 +1,6 @@
 """Regressions for publishing the public source without its private work history."""
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -129,6 +130,125 @@ class PhysicalMacRegressionTests(unittest.TestCase):
                 mac_regression.validate_log(complete + line.encode() + b"\n")
 
 
+class MergedRegressionTests(unittest.TestCase):
+    repository = "owner/Seat"
+    base, head, candidate, final, tree = (char * 40 for char in "abcde")
+    digest = "f" * 64
+    source_status = f"commits/{candidate}/statuses?per_page=100"
+    target_status = f"commits/{final}/statuses?per_page=100"
+
+    def setUp(self):
+        def commit(sha):
+            return {"sha": sha, "tree": {"sha": self.tree}, "parents": [{"sha": self.base}, {"sha": self.head}]}
+
+        repo = {"full_name": self.repository}
+        self.push = {"ref": "refs/heads/main", "before": self.base, "after": self.final,
+                     "forced": False, "repository": repo}
+        self.pr = {"state": "closed", "number": 37, "merged_at": "2026-01-01T12:10:00Z",
+                   "merge_commit_sha": self.final, "head": {"sha": self.head},
+                   "base": {"sha": self.base, "ref": "main", "repo": repo}}
+        passed = {"status": "completed", "conclusion": "success"}
+        self.run = dict(passed, id=8402, run_number=17, run_attempt=2, path=".github/workflows/ci.yml",
+                        updated_at="2026-01-01T12:09:01Z",
+                        head_sha=self.head, event="pull_request", repository=repo)
+        self.history = {"workflow_runs": [self.run], "total_count": 1}
+        # A rerun of failed jobs keeps earlier successes from the same workflow run.
+        self.jobs = {name: dict(passed, name=name, run_id=8402, head_sha=self.head, steps=[],
+                                completed_at="2026-01-01T12:00:00Z")
+                     for name in ("hosted-regression", "system-player", "physical-mac", "pr-full-regression")}
+        self.step = dict(passed, name=f"Verify physical Mac refs/pull/37/merge at {self.candidate}")
+        self.jobs["physical-mac"].update(steps=[self.step], completed_at="2026-01-01T12:08:00Z")
+        self.jobs["pr-full-regression"]["completed_at"] = "2026-01-01T12:09:00Z"
+        self.owner = {"context": mac_regression.CONTEXT, "creator": {"login": "owner"}, "state": "success",
+                      "created_at": "2026-01-01T12:07:00Z",
+                      "description": "Full regression passed; log SHA-256 " + self.digest}
+        self.api = {
+            f"git/commits/{self.final}": commit(self.final),
+            f"commits/{self.final}/pulls": [self.pr],
+            f"actions/workflows/ci.yml/runs?head_sha={self.head}&event=pull_request&per_page=100": self.history,
+            "actions/runs/8402/jobs?filter=latest&per_page=100": {"jobs": list(self.jobs.values()), "total_count": 4},
+            f"git/commits/{self.candidate}": commit(self.candidate),
+            self.source_status: [self.owner], self.target_status: [],
+        }
+
+    def check_reuse(self, expected=False, **overrides):
+        with tempfile.TemporaryDirectory() as folder:
+            event, output, summary = (Path(folder) / name for name in ("event", "output", "summary"))
+            event.write_text(json.dumps(self.push))
+            output.touch()
+            summary.touch()
+            env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+                   "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+            replies = {f"repos/{self.repository}/{path}": value for path, value in self.api.items()}
+
+            def read(tool, action, endpoint):
+                self.assertEqual((tool, action), ("gh", "api"))
+                self.assertIn(endpoint, replies)
+                if replies[endpoint] is None:
+                    raise subprocess.CalledProcessError(1, [tool, action, endpoint])
+                return json.dumps(replies[endpoint])
+
+            with mock.patch.dict("os.environ", {**env, **overrides}, clear=True), mock.patch("sys.stdout"), \
+                    mock.patch.object(mac_regression, "output", side_effect=read) as api:
+                mac_regression.reuse_merge(self.repository, self.final)
+            self.assertEqual("reused=true" in output.read_text().splitlines(), expected)
+            if expected:
+                self.assertEqual({call.args[-1] for call in api.call_args_list}, replies.keys())
+                receipt = summary.read_text()
+                for field in ("#37", self.candidate, self.final, self.tree, "8402", self.digest):
+                    self.assertIn(field, receipt)
+
+    def test_same_merge_tree_reuses_a_successful_pr_and_records_the_source(self):
+        self.check_reuse(expected=True)
+        earlier = dict(self.run, id=8401, run_number=16, updated_at="2026-01-01T11:00:00Z", conclusion="failure")
+        self.history.update(workflow_runs=[earlier, self.run], total_count=2)
+        self.check_reuse(expected=True)
+        earlier["updated_at"] = "2026-01-01T12:09:30Z"
+        self.check_reuse()
+
+    def test_only_the_first_regular_main_push_can_reuse(self):
+        for env in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_REF": "refs/tags/v1.0.0"},
+                    {"GITHUB_RUN_ATTEMPT": "2"}):
+            with self.subTest(env=env):
+                self.check_reuse(**env)
+        for change in ({"forced": True}, {"before": self.head}, {"after": self.candidate}):
+            with self.subTest(change=change), mock.patch.dict(self.push, change):
+                self.check_reuse()
+
+    def test_changed_merge_or_stale_pr_checks_require_fresh_regression(self):
+        source = self.api[f"git/commits/{self.candidate}"]
+        target = self.api[f"git/commits/{self.final}"]
+        for label, record, change in (
+            ("tree", source, {"tree": {"sha": "0" * 40}}),
+            ("reversed parents", source, {"parents": source["parents"][::-1]}),
+            ("squash", target, {"parents": target["parents"][:1]}),
+            ("different merge", self.pr, {"merge_commit_sha": self.candidate}),
+            ("other workflow", self.run, {"path": ".github/workflows/other.yml"}),
+            ("incomplete history", self.history, {"total_count": 101}),
+            ("failed run", self.run, {"conclusion": "failure"}),
+            ("failed summary", self.jobs["pr-full-regression"], {"conclusion": "failure"}),
+            ("after merge", self.jobs["physical-mac"], {"completed_at": "2026-01-01T12:11:00Z"}),
+            ("different run", self.jobs["system-player"], {"run_id": 8401}),
+            ("skipped job", self.jobs["hosted-regression"], {"conclusion": "skipped"}),
+            ("wrong PR", self.step, {"name": f"Verify physical Mac refs/pull/38/merge at {self.candidate}"}),
+            ("failed step", self.step, {"conclusion": "failure"}),
+        ):
+            with self.subTest(label=label), mock.patch.dict(record, change):
+                self.check_reuse()
+
+    def test_missing_or_superseded_reports_prevent_reuse(self):
+        for key, reports in (
+            (self.source_status, []),
+            (self.source_status, [dict(self.owner, creator={"login": "other"})]),
+            (self.source_status, [dict(self.owner, state="pending"), self.owner]),
+            (self.source_status, [dict(self.owner, created_at="2026-01-01T12:09:00Z")]),
+            (self.target_status, [dict(self.owner, state="failure")]),
+            (self.target_status, None),
+        ):
+            with self.subTest(key=key, reports=reports), mock.patch.dict(self.api, {key: reports}):
+                self.check_reuse()
+
+
 class PublicSourceTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -202,7 +322,7 @@ class PublicSourceTests(unittest.TestCase):
                          "icon/Seat.xcassets/SeatAccent.colorset/Contents.json",
                          "Sources/SeatApp/BrowseSearchField.swift",
                          "scripts/test.sh", "scripts/mac-regression.py", ".github/workflows/ci.yml",
-                         ".github/workflows/release.yml", "scripts/package-release.sh",
+                         ".github/workflows/main.yml", ".github/workflows/release.yml", "scripts/package-release.sh",
                          "scripts/verify-installed-app.swift", "scripts/verify-libmpv.swift", "scripts/test-release-decoder.py",
                          "tests/fixtures/hevc-ac3.mkv", "docs/decoder-sources.md",
                          "scripts/decoder-sources.py", "scripts/decoder-sources.lock.json", "scripts/prepare-decoder.py"):

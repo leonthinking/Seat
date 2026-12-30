@@ -1,7 +1,5 @@
 name: macOS
 on:
-  push:
-    branches: [main]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   merge_group:
@@ -94,7 +92,9 @@ jobs:
         with:
           ref: ${{ steps.verifier.outputs.ref }}
           persist-credentials: false
-      - name: Require full regression on a Mac with accelerated OpenGL
+      # The PR ref and tested SHA remain discoverable in the successful
+      # job's metadata even after GitHub removes the temporary merge ref.
+      - name: Verify physical Mac ${{ github.ref }} at ${{ github.sha }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"

@@ -73,10 +73,11 @@ class PublicReleaseTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         ci = (workflows / "ci.yml").read_text()
         release = (workflows / "release.yml").read_text()
-        # Pushes to feature branches no longer duplicate PR builds; a manual
-        # run is available before a PR. Release tags invoke the same workflow.
+        # Main pushes have their own evidence check. PRs, the merge queue,
+        # manual runs and release tags enter full CI directly.
         triggers = ci.split("\njobs:\n", 1)[0]
-        self.assertIn("  push:\n    branches: [main]", triggers)
+        self.assertNotIn("\n  push:", triggers)
+        self.assertNotIn("reuse-merge", ci + release)
         for event in ("pull_request", "merge_group", "workflow_dispatch", "workflow_call"):
             self.assertIn(f"\n  {event}:\n", triggers)
         self.assertNotIn("paths-ignore:", ci)
@@ -89,6 +90,25 @@ class PublicReleaseTests(unittest.TestCase):
         self.assertIn("github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))", physical)
         self.assertIn('scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"', physical)
         self.assertIn('scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"', release)
+
+    def test_only_verified_main_pushes_can_omit_the_second_run(self):
+        workflows = ROOT / ".github/workflows"
+        main = (workflows / "main.yml").read_text()
+        ci = (workflows / "ci.yml").read_text()
+        self.assertIn("Verify physical Mac ${{ github.ref }} at ${{ github.sha }}", ci)
+        self.assertIn("on:\n  push:\n    branches: [main]\npermissions:", main)
+        self.assertNotIn(": write", main)
+        self.assertNotIn("continue-on-error", main)
+        proof, fallback = main.split("\n  full-regression:\n")
+        for permission in ("contents", "statuses", "actions", "pull-requests"):
+            self.assertIn(permission + ": read", proof)
+        self.assertIn("persist-credentials: false", proof)
+        self.assertIn('scripts/mac-regression.py reuse-merge "$GITHUB_REPOSITORY" "$GITHUB_SHA"', proof)
+        self.assertIn("reused: ${{ steps.proof.outputs.reused }}", proof)
+        self.assertIn("needs: merge-evidence", fallback)
+        self.assertIn("!cancelled() && (needs.merge-evidence.result != 'success' || "
+                      "needs.merge-evidence.outputs.reused != 'true')", fallback)
+        self.assertIn("uses: ./.github/workflows/ci.yml", fallback)
 
     def test_combined_mac_job_retains_both_lanes_in_order_and_isolation(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
