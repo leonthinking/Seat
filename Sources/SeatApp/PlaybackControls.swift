@@ -90,6 +90,7 @@ struct PlaybackTrackMenuPresentation {
 final class PlaybackSeekSlider: NSSlider {
     var preview: (Double?) -> Void = { _ in }
     var seek: (Double) -> Void = { _ in }
+    var seekStep: ((PlaybackSeekDirection) -> Void)?
     var pendingPosition: () -> Double? = { nil }
     var preferences = ApplicationPreferences()
     private(set) var isDragging = false
@@ -217,10 +218,23 @@ final class PlaybackSeekSlider: NSSlider {
         _ = commit(value.doubleValue)
     }
     override func accessibilityPerformIncrement() -> Bool {
-        commit(PlaybackSeekDirection.forward.target(from: pendingPosition() ?? doubleValue, preferences: preferences))
+        step(.forward)
     }
     override func accessibilityPerformDecrement() -> Bool {
-        commit(PlaybackSeekDirection.backward.target(from: pendingPosition() ?? doubleValue, preferences: preferences))
+        step(.backward)
+    }
+
+    private func step(_ direction: PlaybackSeekDirection) -> Bool {
+        guard isEnabled, !isDragging else { return false }
+        guard let seekStep else {
+            return commit(direction.target(from: pendingPosition() ?? doubleValue, preferences: preferences))
+        }
+        endHover()
+        // Focused arrows belong to AppKit, so the window monitor has already
+        // passed this event through. Do not also commit an absolute slider seek.
+        seekStep(direction)
+        if let pending = pendingPosition() { doubleValue = pending }
+        return true
     }
 
     private func commit(_ value: Double) -> Bool {
@@ -235,12 +249,32 @@ final class PlaybackSeekSlider: NSSlider {
 /// Keep AppKit's tracking rect, focus ring, keyboard and VoiceOver behavior.
 /// Only the painted rail and playhead differ from a system volume slider.
 private final class PlaybackTimelineCell: NSSliderCell {
+    private let accent = NSColor(srgbRed: 0.92, green: 0, blue: 0.23, alpha: 1)
+    private var digits: NSAttributedString?
+    private var expansion: CGFloat = 0
+
+    func updateMarker(label: String?, expansion: CGFloat) {
+        // Hold the outgoing digits while the playhead closes. A new step
+        // during the animation can replace them without restarting the morph.
+        let text = expansion > 0 ? label ?? digits?.string : nil
+        guard text != digits?.string || expansion != self.expansion else { return }
+        if text != digits?.string {
+            digits = text.map {
+                NSAttributedString(string: $0, attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+                    .foregroundColor: NSColor.white
+                ])
+            }
+        }
+        self.expansion = expansion
+        controlView?.needsDisplay = true
+    }
+
     override func drawBar(inside rect: NSRect, flipped: Bool) {
         let height: CGFloat = isHighlighted ? 5 : 3
         let rail = NSRect(x: rect.minX, y: rect.midY - height / 2, width: rect.width, height: height)
         let path = NSBezierPath(roundedRect: rail, xRadius: height / 2, yRadius: height / 2)
-        // Confine contrast to the rail itself, including the edge of the
-        // white elapsed segment when the picture behind it is also white.
+        // Confine contrast to the rail itself, including on bright video.
         NSColor.black.withAlphaComponent(0.68).setFill()
         path.fill()
         outline(path)
@@ -250,26 +284,59 @@ private final class PlaybackTimelineCell: NSSliderCell {
         let head = min(rail.maxX, max(rail.minX, knobRect(flipped: flipped).midX))
         NSGraphicsContext.saveGraphicsState()
         path.addClip()
-        NSColor.white.setFill()
+        accent.setFill()
         NSRect(x: rail.minX, y: rail.minY, width: head - rail.minX, height: rail.height).fill()
         NSGraphicsContext.restoreGraphicsState()
     }
 
     override func drawKnob(_ knobRect: NSRect) {
-        guard isEnabled else { return }
-        let size = isHighlighted ? CGSize(width: 5, height: 16) : CGSize(width: 3, height: 12)
-        let marker = NSRect(x: knobRect.midX - size.width / 2, y: knobRect.midY - size.height / 2,
-                            width: size.width, height: size.height)
-        let path = NSBezierPath(roundedRect: marker, xRadius: 1.5, yRadius: 1.5)
+        guard isEnabled, let slider = controlView as? PlaybackSeekSlider else { return }
+        let fraction = slider.isDragging || digits == nil ? 0 : expansion
+        let dot: CGFloat = isHighlighted ? 14 : 12
+        let size = digits?.size() ?? .zero
+        let fullWidth = max(44, ceil(size.width) + 18)
+        let width = min(slider.bounds.width - 2, dot + (fullWidth - dot) * fraction)
+        let height = min(slider.bounds.height - 2, dot + (24 - dot) * fraction)
+        guard width > 0, height > 0 else { return }
+        // Constrain only the paint. The native knob and preview track still
+        // agree on the precise timestamp at both ends of the movie.
+        let x = min(slider.bounds.maxX - width - 1, max(slider.bounds.minX + 1, knobRect.midX - width / 2))
+        let y = min(slider.bounds.maxY - height - 1, max(slider.bounds.minY + 1, knobRect.midY - height / 2))
+        let marker = NSRect(x: x, y: y, width: width, height: height)
+        let path = NSBezierPath(roundedRect: marker, xRadius: height / 2, yRadius: height / 2)
         outline(path)
-        NSColor.white.setFill()
+        accent.setFill()
         path.fill()
+        guard let digits, fraction > 0, size.width > 0 else { return }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        let scale = min(fraction, (width - 4) / size.width)
+        guard scale > 0 else { return }
+        let transform = NSAffineTransform()
+        transform.translateX(by: marker.midX, yBy: marker.midY)
+        transform.scale(by: scale)
+        transform.concat()
+        digits.draw(at: NSPoint(x: -size.width / 2, y: -size.height / 2))
     }
 
     private func outline(_ path: NSBezierPath) {
         NSColor.black.withAlphaComponent(0.48).setStroke()
         path.lineWidth = 1.5
         path.stroke()
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var playheadExpansion: CGFloat = 0
+}
+
+// Interpolate in SwiftUI and pass each frame to the existing native cell.
+// An NSViewRepresentable only receives the destination of an animation.
+private struct PlayheadExpansion: ViewModifier, Animatable {
+    var animatableData: CGFloat
+
+    func body(content: Content) -> some View {
+        content.environment(\.playheadExpansion, animatableData)
     }
 }
 
@@ -283,12 +350,16 @@ struct PlaybackTimelineSlider: NSViewRepresentable {
     let pendingPosition: () -> Double?
     let preview: (Double?) -> Void
     let seek: (Double) -> Void
+    var seekStep: ((PlaybackSeekDirection) -> Void)?
+    var feedback: String?
+    @Environment(\.playheadExpansion) private var expansion
     @Environment(\.isEnabled) private var isEnabled
 
     func makeNSView(context: Context) -> PlaybackSeekSlider {
         let slider = PlaybackSeekSlider()
         slider.cell = PlaybackTimelineCell()
         slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        slider.setContentHuggingPriority(.defaultLow, for: .vertical)
         slider.isVertical = false
         slider.isContinuous = true
         slider.target = slider
@@ -319,6 +390,9 @@ struct PlaybackTimelineSlider: NSViewRepresentable {
             preview(value)
         }
         slider.seek = seek
+        slider.seekStep = seekStep
+        (slider.cell as? PlaybackTimelineCell)?.updateMarker(label: feedback,
+            expansion: slider.isEnabled && !slider.isDragging ? expansion : 0)
     }
 }
 
@@ -580,6 +654,7 @@ struct LocalPlaybackControls: View {
     }
 
     private var timeline: some View {
+        let feedback = controller.seekFeedback?.label
         let elapsed = PlaybackTimeLabel.playhead(position, dragging: scrubPosition != nil)
         let trailing = hasDuration ? PlaybackTimeLabel.trailing(elapsed: position, duration: controller.durationSeconds,
                                                                display: timeDisplay) : "–:––"
@@ -597,12 +672,16 @@ struct LocalPlaybackControls: View {
                 interaction.canHoverTimeline && panel == nil && controller.canSeek
                     && !controller.isInPictureInPicture && !controller.stopping
             }, preferences: controller.interfacePreferences, pendingPosition: { controller.manualSeekTarget }, preview: { value in
+                if value != nil { controller.clearSeekFeedback() }
                 scrubPosition = value
                 interaction.setScrubbing(value != nil)
-            }, seek: { value in controller.requestSeek(to: value) })
+            }, seek: { value in controller.requestSeek(to: value) }, seekStep: { controller.requestSeek($0) },
+            feedback: feedback)
+            .modifier(PlayheadExpansion(animatableData: feedback == nil ? 0 : 1))
+            .animation(material.allowsAnimation ? .easeInOut(duration: 0.16) : nil, value: feedback != nil)
             .disabled(!controller.canSeek)
             .accessibilityLabel("播放进度")
-            .frame(height: 20)
+            .frame(height: 24)
             .background(SeatSidebarGeometry(id: "hud-seek"))
             Button {
                 timeDisplayOverride = alternate

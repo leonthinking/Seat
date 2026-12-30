@@ -318,6 +318,8 @@ final class NativePlaybackController: ObservableObject {
     private var seekingOutro = false
     @Published private(set) var manualSeekTarget: Double?
     private var manualSeekTask: Task<Void, Never>?
+    @Published private(set) var seekFeedback: PlaybackSeekFeedback?
+    private var feedbackExpiry: Task<Void, Never>?
     private var seekingLocally: Bool { seekingOutro || manualSeekTarget != nil }
     private var startGate = PlaybackStartGate()
     @Published var preparing = true
@@ -833,6 +835,7 @@ final class NativePlaybackController: ObservableObject {
                                                          settings: seriesSkipSettings, playing: playing, seeking: seeking) else { return }
         // Claim synchronously: mpv callbacks and the periodic timer may sample the same frame.
         outroSkipClaimed = true
+        clearSeekFeedback()
         seekingOutro = true
         aiSubtitles.suspend()
         localEngine?.pause()
@@ -874,14 +877,47 @@ final class NativePlaybackController: ObservableObject {
     }
 
     func requestSeek(_ direction: PlaybackSeekDirection) {
-        requestSeek(to: direction.target(from: manualSeekTarget ?? elapsedSeconds, preferences: interfacePreferences))
+        let origin = manualSeekTarget ?? elapsedSeconds
+        let destination = direction.target(from: origin, preferences: interfacePreferences)
+        requestSeek(to: destination, stepOrigin: origin)
+    }
+
+    func clearSeekFeedback() {
+        feedbackExpiry?.cancel()
+        feedbackExpiry = nil
+        if seekFeedback != nil { seekFeedback = nil }
+    }
+
+    private func registerStep(_ delta: Double) {
+        let feedback = PlaybackSeekFeedback(delta: delta, previous: seekFeedback)
+        seekFeedback = feedback
+        feedbackExpiry?.cancel()
+        feedbackExpiry = Task { [weak self] in
+            do { try await Task.sleep(until: feedback.deadline, clock: .continuous) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.seekFeedback = nil
+            self?.feedbackExpiry = nil
+        }
     }
 
     /// Register each UI action synchronously so another key or click can build on
     /// the requested position while the decoder still reports its previous frame.
     func requestSeek(to seconds: Double) {
+        requestSeek(to: seconds, stepOrigin: nil)
+    }
+
+    private func requestSeek(to seconds: Double, stepOrigin: Double?) {
         guard canSeek, seconds.isFinite, let engine = localEngine else { return }
         let target = min(max(0, seekDuration - 0.5), max(0, seconds))
+        if let origin = stepOrigin {
+            // A forward press inside the reserved EOF margin must not rewind
+            // or cancel a pending seek that already reached the limit.
+            guard seconds > origin ? target > origin : target < origin else { return }
+            registerStep(target - origin)
+        } else {
+            clearSeekFeedback()
+        }
         manualSeekTask?.cancel()
         manualSeekTarget = target
         aiSubtitles.suspend()
@@ -918,6 +954,7 @@ final class NativePlaybackController: ObservableObject {
     }
 
     private func cancelManualSeek() {
+        clearSeekFeedback()
         manualSeekTask?.cancel()
         manualSeekTask = nil
         manualSeekTarget = nil
@@ -1383,6 +1420,7 @@ final class NativePlaybackController: ObservableObject {
     }
     private func failPlayback(_ event: SeatErrorLog.Event = .playbackInterrupted, error: Error? = nil) {
         guard !stopped, errorMessage == nil else { return }
+        clearSeekFeedback()
         diagnostics.record(event, error: error ?? player.currentItem?.error, engine: playbackEngine)
         errorMessage = "播放中断。请检查网络或返回详情重新播放。进度保存状态可在「播放信息」中查看。"
         if !switchingEpisode, isInPictureInPicture { pictureInPicture?.finishContinuation() }

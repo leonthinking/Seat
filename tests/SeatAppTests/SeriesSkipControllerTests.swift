@@ -51,6 +51,7 @@ final class SeriesSkipControllerTests: XCTestCase {
             try await engine.load(url: movie, startSeconds: start)
             await owner.restorePreferences(engine: engine, mediaSourceID: "source")
             try await owner.applyInitialSeriesSkip(engine: engine)
+            XCTAssertNil(owner.seekFeedback)
             XCTAssertEqual(engine.snapshot.seconds, max(start, 2), accuracy: 0.15)
             XCTAssertTrue(engine.snapshot.paused)
             owner.preparing = false
@@ -135,6 +136,62 @@ final class SeriesSkipControllerTests: XCTestCase {
         XCTAssertFalse(owner.canAutomaticallyContinue)
     }
 
+    func testSeekFeedbackExtendsOnlyTheLatestWindowAndTracksSignedDistance() {
+        let start = ContinuousClock.now
+        var feedback: PlaybackSeekFeedback?
+        func tap(_ delta: Double, at ms: Int, _ label: String, line: UInt = #line) {
+            feedback = PlaybackSeekFeedback(delta: delta, previous: feedback,
+                                            now: start.advanced(by: .milliseconds(ms)))
+            XCTAssertEqual(feedback?.label, label, line: line)
+        }
+        tap(10, at: 0, "+10")
+        tap(10, at: 799, "+20")
+        tap(-10, at: 1598, "+10")
+        tap(-10, at: 1600, "0")
+        tap(-10, at: 1700, "−10")
+        tap(60, at: 2500, "+60")
+        tap(-5, at: 2650, "+55")
+        tap(-0.5, at: 3500, "−0.5")
+    }
+
+    func testSeekFeedbackClampsBothEdgesAndClearsOnFailureAndClose() async throws {
+        _ = NSApplication.shared
+        let (directory, movie) = try fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try controller()
+        let engine = try LocalPlaybackEngine()
+        try await engine.load(url: movie)
+        await owner.restorePreferences(engine: engine, mediaSourceID: "fixture")
+        owner.preparing = false
+        owner.sample()
+        owner.requestSeek(to: 2)
+        owner.requestSeek(.backward)
+        XCTAssertEqual(owner.manualSeekTarget, 0)
+        XCTAssertEqual(owner.seekFeedback?.label, "−2")
+        let firstDeadline = try XCTUnwrap(owner.seekFeedback?.deadline)
+        owner.requestSeek(.backward)
+        XCTAssertEqual(owner.seekFeedback?.deadline, firstDeadline, "Blocked steps cannot keep feedback alive")
+        owner.requestSeek(.forward)
+        XCTAssertEqual(owner.seekFeedback?.label, "+8")
+        owner.requestSeek(.forward)
+        let limit = try XCTUnwrap(engine.snapshot.duration) - 0.5
+        XCTAssertEqual(owner.manualSeekTarget, limit)
+        XCTAssertEqual(try XCTUnwrap(owner.seekFeedback?.seconds), limit - 2, accuracy: 1e-6)
+        let lastDeadline = try XCTUnwrap(owner.seekFeedback?.deadline)
+        owner.requestSeek(.forward)
+        XCTAssertEqual(owner.seekFeedback?.deadline, lastDeadline)
+        try await waitUntil { owner.manualSeekTarget == nil }
+        XCTAssertEqual(try XCTUnwrap(owner.seekFeedback?.seconds), limit - 2, accuracy: 1e-6)
+        owner.requestSeek(.backward)
+        XCTAssertEqual(try XCTUnwrap(owner.seekFeedback?.seconds), limit - 12, accuracy: 1e-6)
+        // Fail the latest request before its asynchronous engine call starts.
+        engine.shutdown()
+        try await waitUntil { owner.errorMessage != nil }
+        XCTAssertNil(owner.seekFeedback)
+        await owner.stop()
+        XCTAssertNil(owner.manualSeekTarget)
+    }
+
     func testRapidSeeksAccumulateFromLastRequestAndNewestAbsoluteSeekWins() async throws {
         _ = NSApplication.shared
         let (directory, movie) = try fixture()
@@ -156,13 +213,16 @@ final class SeriesSkipControllerTests: XCTestCase {
         slider.preferences = preferences
         slider.pendingPosition = { owner.manualSeekTarget }
         slider.seek = { owner.requestSeek(to: $0) }
+        slider.seekStep = { owner.requestSeek($0) }
         owner.requestSeek(to: 1)
         owner.requestSeek(.forward)
         // The NSSlider can still show an older sample when a focused key press arrives.
         slider.doubleValue = 0
         XCTAssertTrue(slider.accessibilityPerformIncrement())
         XCTAssertEqual(owner.manualSeekTarget, 11)
+        XCTAssertEqual(owner.seekFeedback?.label, "+10")
         try await waitUntil { owner.manualSeekTarget == nil }
+        XCTAssertEqual(owner.seekFeedback?.label, "+10", "Decoder completion does not end a burst")
         XCTAssertEqual(engine.snapshot.seconds, 11, accuracy: 0.15)
 
         // Replace a request after mpv starts processing it, before its async
@@ -174,7 +234,9 @@ final class SeriesSkipControllerTests: XCTestCase {
             if !replaced, owner.manualSeekTarget == 3 {
                 replaced = true
                 owner.requestSeek(.backward)
+                XCTAssertEqual(owner.seekFeedback?.label, "−3")
                 owner.requestSeek(to: 7)
+                XCTAssertNil(owner.seekFeedback)
             }
         }
         owner.requestSeek(to: 3)
@@ -185,7 +247,10 @@ final class SeriesSkipControllerTests: XCTestCase {
         XCTAssertNil(owner.errorMessage)
 
         owner.requestSeek(to: 9)
+        owner.requestSeek(.backward)
+        XCTAssertNotNil(owner.seekFeedback)
         let selection = owner.beginEpisodeSwitch()
+        XCTAssertNil(owner.seekFeedback)
         owner.requestSeek(to: 10)
         XCTAssertNil(owner.manualSeekTarget)
         XCTAssertFalse(owner.canSeek)
@@ -215,6 +280,7 @@ final class SeriesSkipControllerTests: XCTestCase {
                 Task {
                     // The automatic outro pauses before its seek. Intervene at that
                     // exact boundary, as a click on a chapter/timeline could do.
+                    XCTAssertNil(owner.seekFeedback)
                     owner.requestSeek(to: 3)
                     rewound = true
                 }
@@ -335,6 +401,7 @@ final class SeriesSkipControllerTests: XCTestCase {
         XCTAssertEqual(owner.durationSeconds, 0)
         XCTAssertFalse(owner.canSeek)
         owner.requestSeek(.forward)
+        XCTAssertNil(owner.seekFeedback)
         await owner.seek(to: 30)
         XCTAssertNil(owner.manualSeekTarget)
         XCTAssertNil(owner.errorMessage, "An unknown duration must never send a seek to zero to the decoder")

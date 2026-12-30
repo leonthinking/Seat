@@ -36,6 +36,30 @@ struct PlaybackControlsVisibility {
     }
 }
 
+/// Only the distance commanded by each step belongs to the gesture. Between
+/// presses the decoder may finish a seek, advance normally, or still be busy.
+struct PlaybackSeekFeedback {
+    let seconds: Double
+    let deadline: ContinuousClock.Instant
+
+    init(delta: Double, previous: Self?, now: ContinuousClock.Instant = .now) {
+        let carried = previous.flatMap { now < $0.deadline ? $0.seconds : nil } ?? 0
+        seconds = carried + delta
+        deadline = now.advanced(by: .milliseconds(800))
+    }
+
+    var label: String {
+        // Preserve partial steps at the ends, including the decoder's final
+        // half-second margin. Remove only floating point noise at whole steps.
+        let value = abs(seconds - seconds.rounded()) < 1e-8 ? seconds.rounded() : seconds
+        guard value != 0 else { return "0" }
+        let sign = value < 0 ? "−" : "+"
+        guard abs(value) >= 0.01 else { return sign + "<0.01" }
+        return sign + abs(value).formatted(.number.grouping(.never).precision(.fractionLength(0...2))
+            .rounded(rule: .towardZero))
+    }
+}
+
 /// The transport buttons, keyboard shortcuts and help use the same live intervals.
 enum PlaybackSeekDirection: CaseIterable {
     case backward, forward
@@ -439,7 +463,8 @@ final class PlaybackInteractionController: NSResponder, ObservableObject {
         let idleEligible = controller.localEngine != nil && ready && !controller.isPaused && !controller.isBuffering
         policy.update(.init(activePlayback: idleEligible,
                             keyWindow: window.isKeyWindow,
-                            blocked: controlsHover.isHovered || scrubbing || trackingSystemPress || popoverOpen || !trackingMenus.isEmpty
+                            blocked: controlsHover.isHovered || scrubbing || controller.seekFeedback != nil
+                                || trackingSystemPress || popoverOpen || !trackingMenus.isEmpty
                                 || window.attachedSheet != nil || NSApp.modalWindow != nil
                                 || NSWorkspace.shared.isVoiceOverEnabled
                                 || (window.isKeyWindow && usingKeyboardFocus && PlaybackControlFocus(window: window) != nil),
