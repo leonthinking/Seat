@@ -103,6 +103,10 @@ final class PlaybackPreviewController {
         bubble = nil
     }
 
+    func isHovering(on owner: NSSlider) -> Bool {
+        mode != .drag && slider === owner
+    }
+
     func cancelHover(for owner: NSSlider? = nil) {
         guard mode != .drag, slider != nil, owner == nil || slider === owner else { return }
         cancel()

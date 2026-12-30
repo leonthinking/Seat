@@ -1,0 +1,30 @@
+name: Main regression
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  statuses: read
+jobs:
+  merge-evidence:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
+      actions: read
+      pull-requests: read
+    outputs:
+      reused: ${{ steps.proof.outputs.reused }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the merged PR and its original regression results
+        id: proof
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/mac-regression.py reuse-merge "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+  full-regression:
+    needs: merge-evidence
+    if: ${{ !cancelled() && (needs.merge-evidence.result != 'success' || needs.merge-evidence.outputs.reused != 'true') }}
+    uses: ./.github/workflows/ci.yml

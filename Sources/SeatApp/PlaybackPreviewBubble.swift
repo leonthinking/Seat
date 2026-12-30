@@ -16,9 +16,11 @@ struct PlaybackPreviewTrack {
         let track = cell.trackRect.insetBy(dx: cell.knobThickness / 2, dy: 0)
         guard !track.isEmpty, track.width.isFinite, track.midY.isFinite, slider.minValue.isFinite,
               slider.maxValue.isFinite, slider.minValue < slider.maxValue else { return nil }
-        // PlaybackTimelineCell draws both the normal and highlighted rail
-        // around this centre. The slider's bounds are a larger hit target.
-        centerY = track.midY
+        // The knob travels along trackRect, but drawBar(inside:flipped:)
+        // paints barRect. Their Y centres can differ on a taller slider.
+        let bar = cell.barRect(flipped: slider.isFlipped)
+        guard bar.midY.isFinite else { return nil }
+        centerY = bar.midY
         let rtl = slider.userInterfaceLayoutDirection == .rightToLeft
         start = rtl ? track.maxX : track.minX
         span = rtl ? -track.width : track.width

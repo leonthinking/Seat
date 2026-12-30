@@ -180,6 +180,60 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         }
     }
 
+    func testWideWindowHoverStaysOnThePaintedRailWhenOnlyTheControlsMove() throws {
+        let preview = PlaybackPreviewController()
+        let (window, slider, host) = fixture(preview)
+        defer { preview.stop(); window.close() }
+        window.setContentSize(NSSize(width: 2304, height: 980))
+        let surface = try XCTUnwrap(find(PlaybackPreviewSurface.self, in: host))
+        surface.frame = host.bounds
+        surface.direction = .above
+        slider.frame = NSRect(x: 87, y: 68, width: 2114, height: 20)
+        slider.maxValue = 10_267
+        slider.doubleValue = 2_611
+        slider.canPreviewFrames = { false }
+        host.layoutSubtreeIfNeeded()
+        slider.updateTrackingAreas()
+        let track = try XCTUnwrap(PlaybackPreviewTrack(slider))
+        let target = 7_100.25
+        let location = NSPoint(x: track.x(at: target), y: track.centerY)
+        let pointer = slider.convert(location, to: nil)
+        try move(to: location, on: slider)
+        let bubble = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: surface))
+        let clock = try XCTUnwrap(find(NSTextField.self, in: bubble))
+        // The control can settle inside its hit area without any new mouse
+        // event or change to the size of the separate overlay.
+        for offset: CGFloat in [0, -6, 4, 0] {
+            slider.setFrameOrigin(NSPoint(x: 87, y: 68 + offset))
+            host.layoutSubtreeIfNeeded()
+            slider.updateTrackingAreas()
+            XCTAssertTrue(slider.bounds.contains(slider.convert(pointer, from: nil)))
+            let frame = bubble.convert(bubble.bounds, to: nil)
+            let rail = slider.convert(NSPoint(x: location.x, y: try XCTUnwrap(PlaybackPreviewTrack(slider)).centerY), to: nil)
+            XCTAssertTrue(bubble.superview === surface)
+            XCTAssertEqual(clock.stringValue, "1:58:20")
+            XCTAssertEqual(frame.midX, pointer.x, accuracy: 0.5)
+            XCTAssertTrue((10...12).contains(frame.minY - rail.y), "Rail \(rail.y), bottom \(frame.minY)")
+            XCTAssertEqual(slider.doubleValue, 2_611)
+            XCTAssertFalse(preview.hasPendingDecode)
+        }
+        // A lateral move must sample the same physical pointer again, and
+        // moving away or dismissing the overlay must not resurrect it.
+        slider.setFrameOrigin(NSPoint(x: 107, y: 68))
+        slider.updateTrackingAreas()
+        let adjusted = track.time(at: slider.convert(pointer, from: nil).x)
+        XCTAssertEqual(clock.stringValue, PlaybackTimeLabel.clock(adjusted))
+        XCTAssertEqual(bubble.convert(bubble.bounds, to: nil).midX, pointer.x, accuracy: 0.5)
+        slider.setFrameOrigin(NSPoint(x: 107, y: 130))
+        slider.updateTrackingAreas()
+        XCTAssertNil(bubble.superview)
+        try point(at: target, on: slider)
+        preview.cancelHover()
+        slider.setFrameOrigin(NSPoint(x: 107, y: 134))
+        slider.updateTrackingAreas()
+        XCTAssertNil(find(PlaybackPreviewBubble.self, in: surface))
+    }
+
     func testClippedSurfaceOnlyOffersAThumbnailWhenItFitsAboveTheRail() throws {
         let preview = PlaybackPreviewController()
         let (window, slider, host) = fixture(preview)
@@ -611,7 +665,39 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         XCTAssertEqual(try anchor(of: bubble, above: rail), before)
     }
 
-    // Sample the painted bar away from the thumb. The slider's 20-point hit
+    #endif
+
+    func testTallerHitAreaUsesThePaintedRailInsteadOfTheNativeTrackingRect() async throws {
+        _ = NSApplication.shared
+        let preview = PlaybackPreviewController()
+        let host = NSHostingController(rootView: PlaybackTimelineSlider(
+            position: 2_611, duration: 10_267, timelinePreview: preview, canPreviewFrames: { false },
+            canHover: { true }, preferences: .init(), pendingPosition: { nil }, preview: { _ in }, seek: { _ in })
+            .frame(height: 24)
+            .frame(width: 720, height: 300, alignment: .bottom)
+            .playbackPreviewOverlay(preview, direction: .above))
+        let window = PreviewWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { preview.stop(); window.contentViewController = nil; window.close() }
+        for _ in 0..<3 {
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let slider = try XCTUnwrap(find(PlaybackSeekSlider.self, in: host.view))
+        slider.setContentHuggingPriority(.defaultLow, for: .vertical)
+        slider.setFrameSize(NSSize(width: slider.frame.width, height: 24))
+        slider.updateTrackingAreas()
+        XCTAssertEqual(slider.bounds.height, 24)
+        try point(at: 7_100.25, on: slider)
+        let bubble = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: host.view))
+        let rail = try paintedRailCenter(on: slider)
+        let edge = try anchor(of: bubble, above: rail)
+        XCTAssertTrue((10...12).contains(edge.bottom - (rail + 1.5)))
+        XCTAssertEqual(find(NSTextField.self, in: bubble)?.stringValue, "1:58:20")
+        XCTAssertEqual(slider.doubleValue, 2_611)
+    }
+
+    // Sample the painted bar away from the thumb. The slider's larger hit
     // area, the overlay and the bubble can all have different local origins.
     private func paintedRailCenter(on slider: PlaybackSeekSlider) throws -> CGFloat {
         let bitmap = try XCTUnwrap(slider.bitmapImageRepForCachingDisplay(in: slider.bounds))
@@ -626,7 +712,7 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         XCTAssertEqual(thickness, cell.isHighlighted ? 5 : 3, accuracy: 1)
         let fromTop = CGFloat(first + last + 1) / 2 * pixelHeight
         let y = slider.isFlipped ? slider.bounds.minY + fromTop : slider.bounds.maxY - fromTop
-        XCTAssertEqual(y, cell.trackRect.midY, accuracy: 0.5)
+        XCTAssertEqual(y, try XCTUnwrap(PlaybackPreviewTrack(slider)).centerY, accuracy: 0.5)
         return slider.convert(NSPoint(x: slider.bounds.midX, y: y), to: nil).y
     }
 
@@ -648,6 +734,7 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         return PreviewAnchor(bottom: frame.minY, clock: label.minY)
     }
 
+    #if !SEATSIX_SYSTEM_PLAYER
     func testTrackingLoopDeliversActualFrameBeforeReleaseAndReusesCache() throws {
         let controller = PlaybackPreviewController()
         let (window, slider, host) = fixture(controller)
