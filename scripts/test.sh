@@ -6,7 +6,14 @@ export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/ModuleCache"
 # Faster feedback is opt-in and cannot replace the no-argument full gate.
 if [[ ${1:-} == --changed ]]; then
   shift
+  if [[ -f scripts/internal_test_changes.py ]]; then
+    exec python3 -B -m scripts.internal_test_changes "$@"
+  fi
   exec python3 -B scripts/test_changes.py "$@"
+fi
+if [[ ${1:-} == --pre-merge && -f scripts/check_merge.py ]]; then
+  shift
+  exec python3 -B -m scripts.check_merge "$@"
 fi
 if (( $# )); then
   echo "Unknown test option: $1" >&2
