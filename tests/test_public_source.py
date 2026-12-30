@@ -101,6 +101,10 @@ class PhysicalMacRegressionTests(unittest.TestCase):
                 header = mac_regression.proof_header(commit)
                 self.assertRegex(header, rb"\ASEAT_FULL_V1 " + commit.encode() + rb" [0-9a-f]{64}\n\Z")
                 self.assertEqual(header, mac_regression.proof_header(commit))
+                # The media-reference control launches mpv separately from libmpv.
+                with mock.patch.object(mac_regression.shutil, "which",
+                                       side_effect=lambda name: None if name == "mpv" else str(library)):
+                    self.assertEqual(mac_regression.proof_header(commit), b"")
                 output.return_value = "different-fixture-session"
                 self.assertNotEqual(header, mac_regression.proof_header(commit))
                 output.side_effect = OSError("unavailable")
@@ -408,10 +412,13 @@ class PublicSourceTests(unittest.TestCase):
                          "tests/fixtures/hevc-ac3.mkv", "docs/decoder-sources.md",
                          "scripts/decoder-sources.py", "scripts/decoder-sources.lock.json", "scripts/prepare-decoder.py"):
             self.assertIn(required, paths)
-        # Adding compiled sources requires an explicit public-source review.
-        compiled = {p.relative_to(ROOT).as_posix() for p in (ROOT / "Sources").rglob("*")
-                    if p.suffix in (".swift", ".c", ".h")}
-        self.assertFalse(compiled.difference(paths), compiled.difference(paths))
+        # The product, its Swift tests and their fixtures travel together.
+        # Development-only lab tests belong to a separate target.
+        common = [ROOT / "Sources", ROOT / "tests/fixtures"]
+        common.extend(d for d in (ROOT / "tests").glob("*Tests") if d.name != "SeatLabTests")
+        required = {p.relative_to(ROOT).as_posix() for directory in common
+                    for p in directory.rglob("*") if p.is_file() and p.name != ".DS_Store"}
+        self.assertFalse(required.difference(paths), required.difference(paths))
 
 
 if __name__ == "__main__":

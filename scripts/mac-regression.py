@@ -75,8 +75,10 @@ def proof_header(commit):
     """Bind the ordinary lane to this Mac session without printing local identifiers."""
     env = playback_environment()
     prefix = Path(env.get("HOMEBREW_PREFIX", "/opt/homebrew"))
-    tools = [sys.executable, *(shutil.which(name) for name in ("python3", "swift", "ffmpeg", "ffprobe")),
-             prefix / "opt/mpv/lib/libmpv.dylib"]
+    tools = [sys.executable, "/usr/bin/python3",
+             *(shutil.which(name) for name in ("python3", "swift", "ffmpeg", "ffprobe", "mpv")),
+             prefix / "opt/mpv/lib/libmpv.dylib",
+             *sorted((prefix / "opt/mpv/include/mpv").glob("*.h"))]
     try:
         session = output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
         if not session or not all(tools):
@@ -86,7 +88,8 @@ def proof_header(commit):
                    {key: value for key, value in env.items()
                     if key.startswith(("LC_", "DYLD_", "SEATSIX_", "SWIFTFLAGS", "XCTest"))
                     or key in ("DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "PYTHONPATH", "PYTHONHOME",
-                               "PYTHONOPTIMIZE", "LANG", "TZ", "HOMEBREW_PREFIX")}]
+                               "PYTHONOPTIMIZE", "LANG", "TZ", "HOMEBREW_PREFIX",
+                               "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH")}]
         for tool in tools:
             path = Path(tool).resolve(strict=True)
             runtime.append([str(path), path.stat().st_mtime_ns, path.stat().st_size])

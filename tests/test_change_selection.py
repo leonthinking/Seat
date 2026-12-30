@@ -197,7 +197,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(unexpected.returncode, 2)
 
     def test_execution_propagates_failed_first_command(self):
-        with mock.patch.object(selection.subprocess, "run") as run:
+        with mock.patch.object(selection.subprocess, "run") as run, mock.patch("builtins.print"):
             selection.execute_commands(selection.CONTENT, self.repo, preview=True)
             run.assert_not_called()
             run.side_effect = subprocess.CalledProcessError(9, selection.CONTENT[0])
@@ -222,16 +222,16 @@ exit "${CHECK_EXIT_CODE:-0}"
         executable.chmod(0o755)
         env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
                    COMMAND_LOG=str(log), REAL_PYTHON=sys.executable)
-        run = subprocess.run(["./scripts/test.sh", "--changed", "--plan"], cwd=self.repo, env=env)
-        self.assertEqual(run.returncode, 0)
+        run = subprocess.run(["./scripts/test.sh", "--changed", "--plan"], cwd=self.repo, env=env, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
         self.assertFalse(log.exists())
-        run = subprocess.run(["./scripts/test.sh", "--changed"], cwd=self.repo, env=env)
-        self.assertEqual(run.returncode, 0)
+        run = subprocess.run(["./scripts/test.sh", "--changed"], cwd=self.repo, env=env, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
         expected = ["-B -m unittest discover -s tests -v",
                     "-B -m unittest discover -s scripts/integration -p test_*.py -v"]
         self.assertEqual(log.read_text().splitlines(), expected)
         log.write_text("")
-        run = subprocess.run(["./scripts/test.sh", "--changed"], cwd=self.repo,
+        run = subprocess.run(["./scripts/test.sh", "--changed"], cwd=self.repo, capture_output=True,
                              env={**env, "CHECK_EXIT_CODE": "9"})
         self.assertEqual(run.returncode, 9)
         self.assertEqual(log.read_text().splitlines(), expected[:1])
