@@ -204,16 +204,19 @@ final class ShelfRefreshSkeletonTests: XCTestCase {
             Text("合成电影 000").font(.system(size: 12, weight: .semibold))
             Text("2026  90 分钟").font(.system(size: 11))
         }).sizeThatFits(in: captionSize)
-        for width in [CGFloat(666), 1000, 1383, 1607, 1920] {
+        let previewHeight = CGFloat(254) * 9 / 16
+        // Exercise narrow, wide and unusually tall proposals. Rail sizes
+        // depend on width only. The loaded view checks live resizing.
+        for (width, height) in [(CGFloat(666), CGFloat(510)), (1920, 650), (666, 2000)] {
+            let viewport = CGSize(width: width, height: height)
+            let hero = NSHostingController(rootView: ShelfRefreshSkeleton(.hero)
+                .frame(height: HomeHeroCarousel.height(for: viewport))).sizeThatFits(in: viewport)
+            XCTAssertEqual(hero.width, width, accuracy: 1)
+            let heading = HomeHeroCarousel.shelfGap + HomeHeroCarousel.shelfHeadingHeight + HomeHeroCarousel.continuingSpacing
+            XCTAssertEqual(height - hero.height - heading, previewHeight / 2, accuracy: 1)
+        }
+        for width in [CGFloat(666), 1920] {
             let proposal = CGSize(width: width, height: 2000)
-            let previewHeight = CGFloat(254) * 9 / 16
-            for height in [CGFloat(510), 650, 811, 978, 2000] {
-                let viewport = CGSize(width: width, height: height)
-                let hero = NSHostingController(rootView: ShelfRefreshSkeleton(.hero)
-                    .frame(height: HomeHeroCarousel.height(for: viewport))).sizeThatFits(in: viewport)
-                XCTAssertEqual(hero.width, width, accuracy: 1)
-                XCTAssertEqual(height - hero.height - 28 - 22 - 16, previewHeight / 2, accuracy: 1)
-            }
             for poster in PosterSize.allCases {
                 let rail = NSHostingController(rootView: ShelfRefreshSkeleton(.posterRail, posterSize: poster))
                     .sizeThatFits(in: proposal)

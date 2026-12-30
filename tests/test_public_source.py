@@ -17,6 +17,15 @@ mac_spec.loader.exec_module(mac_regression)
 
 
 class PhysicalMacRegressionTests(unittest.TestCase):
+    def test_filter_with_no_match_or_partial_results_cannot_pass(self):
+        manifest = "SeatAppTests.Example/testOne\nSeatAppTests.Example/testTwo\n"
+        output = b"Test Case '-[SeatAppTests.Example testOne]' passed (0.02 seconds).\n"
+        with mock.patch.object(mac_regression.subprocess, "check_output", return_value=manifest):
+            self.assertEqual(mac_regression.check_swift(output, {"SeatAppTests.Example/testOne"}, {}), 1)
+            for selector in ("SeatAppTests.Example/testMissing", "SeatAppTests.Example/", "SeatAppTests.", ""):
+                with self.subTest(selector=selector), self.assertRaises(ValueError):
+                    mac_regression.check_swift(output, {selector} if selector else (), {})
+
     def test_report_rejects_non_native_hosts_before_git_or_github(self):
         for system, machine in (("Darwin", "x86_64"), ("Linux", "arm64")):
             with self.subTest(system=system, machine=machine), \
@@ -39,6 +48,17 @@ class PhysicalMacRegressionTests(unittest.TestCase):
                 mock.patch("builtins.print"):
             mac_regression.verify("owner/Seat", "b" * 40)
             statuses.assert_called_once_with("owner/Seat", "b" * 40)
+
+    def test_missing_candidate_status_never_falls_back_to_a_previous_commit(self):
+        candidate = "c" * 40
+        with mock.patch.object(mac_regression, "output", return_value="[]") as request, \
+                mock.patch.object(mac_regression.time, "sleep"):
+            with self.assertRaisesRegex(SystemExit, candidate):
+                mac_regression.verify("owner/Seat", candidate)
+        self.assertTrue(request.called)
+        for call in request.call_args_list:
+            self.assertEqual(call.args[:2], ("gh", "api"))
+            self.assertEqual(call.args[2].split("?")[0], f"repos/owner/Seat/commits/{candidate}/statuses")
 
     def test_local_and_release_runs_ignore_inherited_player_overrides(self):
         keys = ("SEATSIX_SYSTEM_PLAYER", "SEATSIX_DECODER_PREFIX", "SEAT_EXPECTED_SDK")
@@ -98,11 +118,15 @@ class PhysicalMacRegressionTests(unittest.TestCase):
         python = b"Ran 12 tests in 1s\nOK\n"
         playback = b"Test Case '-[SeatPlaybackTests.MediaAdjustmentTests testDisplayRatioFollowsDecodedPixelAspectRotationAndReplacedMedia]' passed\n"
         complete = playback + swift + python * 2
-        mac_regression.validate_log(complete)
-        for log in (swift + python * 2, playback + swift + python, playback + python * 2,
-                    complete + b"1 test skipped", complete + b"OK (skipped=1)"):
+        mac_regression.validate_log(complete + "ℹ skipped 0\nℹ todo 0\n# skipped 0\n# todo 0\n".encode())
+        for log in (swift + python * 2, playback + swift + python, playback + python * 2):
             with self.assertRaises(ValueError):
                 mac_regression.validate_log(log)
+        for line in ("1 test skipped", "OK (skipped=1)", "test_example ... skipped 'unavailable'",
+                     "Test Case '-[ExampleTests testExample]' skipped (0.001 seconds).",
+                     "ℹ skipped 1", "ℹ todo 2", "# skipped 1", "# todo 10"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "skipped"):
+                mac_regression.validate_log(complete + line.encode() + b"\n")
 
 
 class PublicSourceTests(unittest.TestCase):
@@ -177,7 +201,8 @@ class PublicSourceTests(unittest.TestCase):
                          "scripts/build-app-colors.sh", "icon/Seat.xcassets/Contents.json",
                          "icon/Seat.xcassets/SeatAccent.colorset/Contents.json",
                          "Sources/SeatApp/BrowseSearchField.swift",
-                         "scripts/test.sh", "scripts/mac-regression.py", ".github/workflows/release.yml", "scripts/package-release.sh",
+                         "scripts/test.sh", "scripts/mac-regression.py", ".github/workflows/ci.yml",
+                         ".github/workflows/release.yml", "scripts/package-release.sh",
                          "scripts/verify-installed-app.swift", "scripts/verify-libmpv.swift", "scripts/test-release-decoder.py",
                          "tests/fixtures/hevc-ac3.mkv", "docs/decoder-sources.md",
                          "scripts/decoder-sources.py", "scripts/decoder-sources.lock.json", "scripts/prepare-decoder.py"):

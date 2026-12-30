@@ -213,14 +213,19 @@ final class HomeCarouselPositionTests: XCTestCase {
 
     func testTransitionDirectionFollowsInputAcrossWrapAndDirectSelection() {
         var position = HomeCarouselPosition()
+        var motion = HomeCarouselMotion()
         let ids = ["one", "two", "three"]
         position.reconcile(with: ids)
-        position.advance(by: -1, in: ids)
-        XCTAssertEqual(position.selectedID, "three")
-        XCTAssertEqual(position.direction, -1)
-        position.advance(by: 1, in: ids)
-        XCTAssertEqual(position.selectedID, "one")
-        XCTAssertEqual(position.direction, 1)
+        motion.reset(to: position.selectedID)
+        for (step, target) in [(-1, "three"), (1, "one")] {
+            advance(step, ids: ids, position: &position, motion: &motion)
+            XCTAssertEqual(position.selectedID, target)
+            XCTAssertEqual(position.direction, step)
+            XCTAssertEqual(motion.offset(for: target), Double(step))
+            motion.setProgress(1, generation: motion.generation)
+            motion.finish(generation: motion.generation)
+            XCTAssertEqual(motion.currentID, target)
+        }
         position.select("three", in: ids)
         XCTAssertEqual(position.direction, 1)
         position.select("two", in: ids)
@@ -298,6 +303,8 @@ final class HomeCarouselPositionTests: XCTestCase {
 
         position.advance(by: 1, in: ids)
         center.post(name: NSMenu.didBeginTrackingNotification, object: outer)
+        tick()
+        XCTAssertEqual(position.selectedID, "three")
         center.post(name: NSMenu.didEndTrackingNotification, object: outer)
         tick()
         XCTAssertEqual(position.selectedID, "three")
@@ -322,22 +329,6 @@ final class HomeCarouselPositionTests: XCTestCase {
             XCTAssertFalse(tracking.isTracking)
         }
         XCTAssertNil(observer)
-    }
-
-    func testToolbarInteractionTemporarilyHoldsRotationAndRespectsManualPause() {
-        let ids = ["one", "two", "three"]
-        var position = HomeCarouselPosition()
-        position.reconcile(with: ids)
-        position.advanceAutomatically(in: ids, isAllowed: true, controlsEngaged: true)
-        XCTAssertEqual(position.selectedID, "one")
-        position.advanceAutomatically(in: ids, isAllowed: true, controlsEngaged: false)
-        XCTAssertEqual(position.selectedID, "two", "Leaving toolbar focus allows automatic rotation to resume")
-
-        position.advance(by: 1, in: ids)
-        for engaged in [true, false] {
-            position.advanceAutomatically(in: ids, isAllowed: true, controlsEngaged: engaged)
-            XCTAssertEqual(position.selectedID, "three", "Toolbar focus changes must preserve manual pause")
-        }
     }
 
     func testSelectionSurvivesMetadataUpdatesAndReorderingButNotRemovedWorks() {

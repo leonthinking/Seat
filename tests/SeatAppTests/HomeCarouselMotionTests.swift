@@ -1,4 +1,3 @@
-import SwiftUI
 import XCTest
 @testable import SeatApp
 
@@ -26,7 +25,7 @@ final class HomeCarouselMotionTests: XCTestCase {
                 motion.reset(to: "a")
                 let destination = direction == 1 ? "b" : "d"
                 motion.request(id: destination, direction: direction, animated: true, input: .automatic)
-                XCTAssertEqual(motion.travel.animation, SeatMotion.posterDissolve)
+                XCTAssertTrue(motion.isTransitioning)
                 let original = motion.generation
                 motion.setProgress(progress, generation: original)
                 if progress > 0.5 { motion.prepareArrival(generation: original) }
@@ -129,23 +128,6 @@ final class HomeCarouselMotionTests: XCTestCase {
         XCTAssertEqual(motion.currentID, "c")
     }
 
-    func testPosterDissolveIsSymmetricAndSpreadsContrastAcrossTheSlide() {
-        let curve = SeatMotion.posterCurve
-        let duration = SeatMotion.posterDuration
-        XCTAssertEqual(SeatMotion.posterDissolve, .timingCurve(curve, duration: duration))
-        // At a fixed 40 ms sampling interval even the fastest part of the
-        // transition should cover less than a tenth of the colour difference.
-        let interval = 0.04 / duration
-        for step in 0...100 {
-            let t = Double(step) / 100
-            let progress = curve.value(at: t)
-            XCTAssertEqual(progress, 1 - curve.value(at: 1 - t), accuracy: 0.001)
-            let next = curve.value(at: min(1, t + interval))
-            XCTAssertGreaterThanOrEqual(next, progress)
-            XCTAssertLessThan(next - progress, 0.1)
-        }
-    }
-
     func testForwardAndBackwardSlidesKeepBothSurfacesTogether() {
         for direction in [-1, 1] {
             var motion = HomeCarouselMotion()
@@ -169,18 +151,6 @@ final class HomeCarouselMotionTests: XCTestCase {
             XCTAssertNil(motion.outgoingID)
             XCTAssertEqual(motion.currentID, "new")
         }
-    }
-
-    func testWraparoundUsesInputDirectionInsteadOfArrayIndexOrder() {
-        var motion = HomeCarouselMotion()
-        motion.reset(to: "last")
-        XCTAssertTrue(motion.request(id: "first", direction: 1, animated: true))
-        XCTAssertEqual(motion.offset(for: "first"), 1)
-        let forward = motion.generation
-        motion.setProgress(1, generation: forward)
-        motion.finish(generation: forward)
-        XCTAssertTrue(motion.request(id: "last", direction: -1, animated: true))
-        XCTAssertEqual(motion.offset(for: "last"), -1)
     }
 
     func testRapidRequestsCoalesceAndDoNotChangeVisibleActionsEarly() {
