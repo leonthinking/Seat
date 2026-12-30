@@ -23,3 +23,7 @@
 ## 再分发 libmpv 版
 
 Seat 的项目许可为 GPL-3.0-or-later。mpv 和 FFmpeg 的许可取决于编译选项和依赖。重新分发包含这些库的二进制时，要按实际打入包内的版本准备第三方声明、完整许可、对应源码、补丁和构建材料。构建清单会记录本机安装版本，Homebrew 当前软件目录中的源地址可能已指向新版。[mpv 版权说明](https://github.com/mpv-player/mpv/blob/master/Copyright) · [FFmpeg 许可说明](https://ffmpeg.org/legal.html) · [Homebrew mpv 配方](https://formulae.brew.sh/formula/mpv)
+
+## 本机语音识别
+
+[Telegram TinyASR](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84) 提供识别库和量化语言包，采用 Apache-2.0。[TinyASRSwift](https://github.com/cayde-6/TinyASRSwift/tree/f85bf5ba860e70cf0ba51b54688661e005a03873) 提供 Swift 接口和对应的静态库，采用 Apache-2.0。构建时由 SwiftPM 获取固定修订，许可、署名、Rust 标准库声明和 [Silero VAD](https://github.com/snakers4/silero-vad) 的 MIT 许可置于应用的 `Contents/Resources/TinyASRNotices`。应用不含语言包。用户选择下载时从上游固定版本获取压缩文件，验证解压长度和 SHA-256，保存到 `~/Library/Application Support/Seat/TinyASR`。

@@ -50,7 +50,8 @@ struct AISubtitleSettings: View {
             SettingsDivider()
             SettingsRow("本机语言包") {
                 SubtitleLanguageResources(pair: pair, showSpeech: AISubtitleSupport.current == .translationAndSpeech,
-                                          showTranslation: true, browseLanguages: { showingLanguages = true },
+                                          showTranslation: true, preferTinyASR: preference(\.preferTinyASR),
+                                          browseLanguages: { showingLanguages = true },
                                           returnToDefault: inspectLanguage == nil ? nil :
                                             (options.fallbackLanguage, { inspectLanguage = nil }))
                     .id(pair)
@@ -62,7 +63,9 @@ struct AISubtitleSettings: View {
                         }
                     }
                 if #available(macOS 26, *) {
-                    SettingsNote("播放时可手动开启语音转字幕，直接识别影片音轨，无需麦克风。音频和字幕只在此 Mac 上处理。")
+                    SettingsNote(options.preferTinyASR
+                         ? "未下载 TinyASR 时使用系统语音。播放时手动开启，音频和字幕只在此 Mac 上处理。"
+                         : "仅使用系统语音。播放时手动开启，音频和字幕只在此 Mac 上处理。")
                 } else {
                     SettingsNote("文字字幕只在此 Mac 上翻译。语音转字幕需要 macOS 26 或更高版本。")
                 }
@@ -117,12 +120,15 @@ struct SubtitleLanguageResources: View {
     let pair: SubtitleLanguagePair
     let showSpeech: Bool
     let showTranslation: Bool
+    @Binding var preferTinyASR: Bool
     var onRefresh: () -> Void = {}
     var onReady: (Bool, Bool) -> Void = { _, _ in }
+    @ObservedObject private var downloads = TinySpeechDownloads.shared
     var browseLanguages: (() -> Void)?
     var returnToDefault: (language: CaptionLanguage, action: () -> Void)?
 
     @State private var speech: LocalSubtitleSpeech.Availability?
+    @State private var tiny: LocalSubtitleSpeech.Availability?
     @State private var translation: SubtitleLanguagePair.Availability?
     @State private var revision = 0
     enum Download { case speech, translation }
@@ -153,32 +159,23 @@ struct SubtitleLanguageResources: View {
             if showSpeech {
                 if #available(macOS 26, *) {
                     HStack {
-                        Text("识别\(pair.source.title)")
+                        Text("语音识别")
                         Spacer()
-                        if download == .speech {
-                            ProgressView().controlSize(.small)
-                            Button("取消") { download = nil; refresh() }
-                        } else if Self.offersDownloads && speech == .downloadable {
-                            Button("下载语音模型…") { download = .speech }
-                                .disabled(download != nil)
-                                .accessibilityIdentifier("ai-download-speech")
-                        } else {
-                            SubtitleLanguageStatus(text: speech?.title, installed: speech == .installed)
+                        Picker("语音识别", selection: $preferTinyASR) {
+                            Text("优先 TinyASR").tag(true)
+                            Text("仅用系统语音").tag(false)
                         }
+                        .labelsHidden().pickerStyle(.menu).fixedSize()
+                        .accessibilityIdentifier("ai-speech-engine")
+                        .disabled(download != nil)
                     }
-                    .task(id: download == .speech) {
-                        guard download == .speech else { return }
-                        message = nil
-                        do {
-                            try await LocalSubtitleSpeech.install(locale: pair.source.speechLocale)
-                            try Task.checkCancellation()
-                            download = nil
-                            refresh()
-                        } catch {
-                            guard !Task.isCancelled else { return }
-                            download = nil
-                            message = "语音模型未能下载，请检查网络和磁盘空间后重试。"
-                        }
+                    if preferTinyASR {
+                        tinyRow
+                    }
+                    // Keep an active Apple download alive if a different window
+                    // finishes installing the same language for TinyASR.
+                    if !preferTinyASR || tiny != .installed || download == .speech {
+                        systemRow
                     }
                 } else {
                     Text("语音转字幕需要 macOS 26 或更高版本。").foregroundStyle(.secondary)
@@ -218,8 +215,15 @@ struct SubtitleLanguageResources: View {
                 .disabled(download != nil)
             }
         }
+        .onReceive(downloads.installed) { pack in
+            if pack == TinySpeechAsset.pack(for: pair.source) { tiny = .installed }
+        }
         .task(id: revision) {
             if showSpeech {
+                let pack = await TinySubtitleSpeech.shared.availability(pair.source)
+                guard !Task.isCancelled else { return }
+                tiny = pack
+                if preferTinyASR, pack == .installed { onReady(true, false) }
                 let value = await SubtitleResourceCheck.speech(pair.source.speechLocale)
                 guard !Task.isCancelled else { return }
                 speech = value
@@ -255,8 +259,64 @@ struct SubtitleLanguageResources: View {
         }
     }
 
+    @ViewBuilder private var tinyRow: some View {
+        let pack = TinySpeechAsset.pack(for: pair.source)
+        HStack {
+            Text("TinyASR · \(pair.source.title)")
+            Spacer()
+            if let job = downloads.jobs[pack.file] {
+                ProgressView().controlSize(.small)
+                Button("取消") { job.cancel() }
+            } else if Self.offersDownloads && tiny != nil && tiny != .installed {
+                let size = pack.compressedBytes + TinySpeechAsset.vad.compressedBytes
+                Button("下载约 \(size / 1_000_000) MB") { downloads.start(pair.source) }
+                    .disabled(download != nil)
+                    .help("从 GitHub 下载 TinyASR 语言包和共用的语音检测模型")
+                    .accessibilityIdentifier("ai-download-tiny")
+            } else {
+                SubtitleLanguageStatus(text: tiny == .installed ? "优先使用" : tiny?.title, installed: tiny == .installed)
+            }
+        }
+        if downloads.failures.contains(pack.file) {
+            Text("TinyASR 下载或校验失败，请检查网络与可用空间后重试。")
+                .font(.caption).foregroundStyle(colorScheme == .light ? SettingsAppearance.warning : .orange).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var systemRow: some View {
+        HStack {
+            Text("系统语音 · \(pair.source.title)")
+            Spacer()
+            if download == .speech {
+                ProgressView().controlSize(.small)
+                Button("取消") { download = nil; refresh() }
+            } else if Self.offersDownloads && speech == .downloadable {
+                Button("下载语音模型…") { download = .speech }
+                    .disabled(download != nil)
+                    .accessibilityIdentifier("ai-download-speech")
+            } else {
+                SubtitleLanguageStatus(text: speech?.title, installed: speech == .installed)
+            }
+        }
+        .task(id: download == .speech) {
+            guard download == .speech else { return }
+            message = nil
+            do {
+                try await LocalSubtitleSpeech.install(locale: pair.source.speechLocale)
+                try Task.checkCancellation()
+                download = nil
+                refresh()
+            } catch {
+                guard !Task.isCancelled else { return }
+                download = nil
+                message = "语音模型未能下载，请检查网络和磁盘空间后重试。"
+            }
+        }
+    }
+
     private func refresh() {
         speech = nil
+        tiny = nil
         translation = nil
         message = nil
         revision += 1
@@ -297,6 +357,7 @@ struct SubtitleLanguageList: View {
     struct Row: Identifiable {
         let id: CaptionLanguage
         var speech: LocalSubtitleSpeech.Availability?
+        var tiny: LocalSubtitleSpeech.Availability?
         var translation: SubtitleLanguagePair.Availability?
     }
 
@@ -312,7 +373,10 @@ struct SubtitleLanguageList: View {
             Table(rows, selection: $selected) {
                 TableColumn("原文语言") { row in Text(row.id.title) }
                 if #available(macOS 26, *) {
-                    TableColumn("语音转字幕") { row in
+                    TableColumn("TinyASR") { row in
+                        SubtitleLanguageStatus(text: row.tiny?.title, installed: row.tiny == .installed)
+                    }
+                    TableColumn("系统语音") { row in
                         SubtitleLanguageStatus(text: row.speech?.title, installed: row.speech == .installed)
                     }
                 }
@@ -352,7 +416,9 @@ struct SubtitleLanguageList: View {
                     speech = await LocalSubtitleSpeech.availability(locale: language.speechLocale)
                     guard !Task.isCancelled else { return }
                 }
-                rows[index] = Row(id: language, speech: speech, translation: translation)
+                let tiny = await TinySubtitleSpeech.shared.availability(language)
+                guard !Task.isCancelled else { return }
+                rows[index] = Row(id: language, speech: speech, tiny: tiny, translation: translation)
             }
         }
     }

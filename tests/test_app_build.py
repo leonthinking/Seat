@@ -36,6 +36,7 @@ class AppBuildTests(unittest.TestCase):
         (self.root / "icon/Seat.png").write_bytes(b"icon-stub")
         shutil.copytree(BUILD_SCRIPT.parents[1] / "icon/Seat.xcassets", self.root / "icon/Seat.xcassets")
         (self.root / "docs/third-party-media.md").write_text("test notice")
+        (self.root / "docs/Silero-VAD-LICENSE").write_text("Silero MIT")
         (self.root / "LICENSE").write_text("test license")
         self.app = self.root / "build/Seat.app"
         (self.app / "Contents/MacOS").mkdir(parents=True)
@@ -94,6 +95,11 @@ else:
         assert Path(os.environ["SEATSIX_DECODER_PREFIX"]).samefile(root / "decoder-sdk")
         edition = "full"
     event(edition + "-" + cpu)
+    scratch = Path(sys.argv[sys.argv.index("--scratch-path") + 1]) if "--scratch-path" in sys.argv else root / ".build"
+    tiny = scratch / "checkouts/TinyASRSwift"
+    (tiny / "ThirdParty/Rust").mkdir(parents=True, exist_ok=True)
+    for name in ["LICENSE", "NOTICE", "ThirdParty/Rust/COPYRIGHT-library.html"]:
+        (tiny / name).write_text(name)
     event("build")
     event("configuration=" + sys.argv[sys.argv.index("-c") + 1])
     assert sys.argv[sys.argv.index("--product") + 1] == "Seat"
@@ -351,6 +357,11 @@ event("signed")
         self.assertIn("full:mode=public", self.events())
         app = self.root / "build/full/Seat.app"
         self.assertEqual((app / "Contents/Resources/ThirdPartyNotices/COPYING").read_text(), "fixture")
+        tiny = app / "Contents/Resources/TinyASRNotices"
+        self.assertEqual((tiny / "NOTICE").read_text(), "NOTICE")
+        self.assertEqual((tiny / "LICENSE").read_text(), "LICENSE")
+        self.assertEqual((tiny / "Silero-VAD-LICENSE").read_text(), "Silero MIT")
+        self.assertTrue((tiny / "ThirdParty/Rust/COPYRIGHT-library.html").is_file())
         self.assertEqual((app / "Contents/MacOS/Seat").read_text(), "full")
         self.assert_only_seat(app)
         self.assertEqual(os.readlink(self.legacy), self.app.name)

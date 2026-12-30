@@ -760,6 +760,7 @@ final class SettingsViewTests: XCTestCase {
         let expected = ["settings-ai-translate", "settings-ai-source", "settings-ai-target",
                         "ai-browse-languages", "ai-refresh-languages"]
         XCTAssertEqual(ids.filter(expected.contains), expected)
+        XCTAssertEqual(ids.contains("ai-speech-engine"), AISubtitleSupport.current == .translationAndSpeech)
         XCTAssertEqual(ids.contains("ai-translation-quality"), SubtitleLanguagePair.canPreferQuality)
         #if SEAT_OFFLINE_DEMO
         XCTAssertFalse(ids.contains("ai-download-speech"))

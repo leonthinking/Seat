@@ -17,6 +17,10 @@ let package = Package(
         .executable(name: "Seat", targets: ["SeatApp"]),
         .executable(name: "SeatProbe", targets: ["SeatProbe"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/cayde-6/TinyASRSwift.git",
+                 revision: "f85bf5ba860e70cf0ba51b54688661e005a03873")
+    ],
     targets: [
         .target(name: "SeatCore"),
         .target(name: "CMPV",
@@ -25,7 +29,9 @@ let package = Package(
                 linkerSettings: systemPlayer ? [] : [.unsafeFlags(["-L" + mpvPrefix + "/lib"]),
                                                       .linkedLibrary("mpv"), .linkedFramework("OpenGL")]),
         .target(name: "SeatPlayback", dependencies: ["CMPV"], linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("OpenGL")]),
-        .executableTarget(name: "SeatApp", dependencies: ["SeatCore", "SeatPlayback"],
+        .executableTarget(name: "SeatApp", dependencies: [
+                            "SeatCore", "SeatPlayback", .product(name: "TinyASR", package: "TinyASRSwift")
+                          ],
                           exclude: distributionBuild ? ["Resources"] : [],
                           resources: distributionBuild ? [] : [.process("Resources")]),
         .executableTarget(name: "SeatProbe", dependencies: ["SeatCore", "SeatPlayback"]),

@@ -193,10 +193,11 @@ struct AISubtitleOptions: Equatable, Codable, Sendable {
     var fallbackLanguage: CaptionLanguage = .english
     var target: CaptionLanguage?
     var preferQuality = false
+    var preferTinyASR = true
 
     init() {}
 
-    private enum CodingKeys: CodingKey { case translateByDefault, fallbackLanguage, target, preferQuality }
+    private enum CodingKeys: CodingKey { case translateByDefault, fallbackLanguage, target, preferQuality, preferTinyASR }
     init(from decoder: Decoder) throws {
         self.init()
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -204,6 +205,7 @@ struct AISubtitleOptions: Equatable, Codable, Sendable {
         fallbackLanguage = (try? fields.decode(CaptionLanguage.self, forKey: .fallbackLanguage)) ?? .english
         target = try? fields.decode(CaptionLanguage.self, forKey: .target)
         preferQuality = (try? fields.decode(Bool.self, forKey: .preferQuality)) ?? false
+        preferTinyASR = (try? fields.decode(Bool.self, forKey: .preferTinyASR)) ?? true
     }
 
     func destination(preferred: MediaLanguage) -> CaptionLanguage {

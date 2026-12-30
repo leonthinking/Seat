@@ -19,9 +19,9 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
         defaults.subtitleMode = .preferredLanguage
         defaults.preferredSubtitleLanguage = .english
         defaults.aiSubtitles.target = .simplified
-        let session = AISubtitleSession(defaults: defaults, recognize: { url, id, _, locale in
+        let session = AISubtitleSession(defaults: defaults, recognize: { url, id, _, speech in
             XCTAssertEqual(url, movie)
-            return [.init(start: 0, end: 10, text: "\(id) \(locale.identifier)")]
+            return [.init(start: 0, end: 10, text: "\(id) \(speech.language.speechLocale.identifier)")]
         }, checkTranslation: { _ in .installed })
         let controller = NativePlaybackController(item: item, connection: connection,
             client: MediaServerClient(connection: connection, token: "", deviceID: "fixture"),

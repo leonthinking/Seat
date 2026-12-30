@@ -74,8 +74,8 @@ struct AISubtitlePanel: View {
                 if selection.enabled {
                     if let pair, selection.transcribe || hasText {
                         SubtitleLanguageResources(pair: pair, showSpeech: selection.transcribe,
-                                                  showTranslation: selection.translate, onRefresh: session.retry,
-                                                  onReady: session.resourcesReady)
+                                                  showTranslation: selection.translate, preferTinyASR: setting(\.preferTinyASR),
+                                                  onRefresh: session.retry, onReady: session.resourcesReady)
                             .id(ResourcesID(pair: pair, selection: selection))
                     }
                     if let problem = session.speechProblem ?? session.translationProblem,
