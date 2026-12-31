@@ -468,7 +468,8 @@ private struct HomeCarouselArtwork: View {
                     if isCurrent || isOutgoing {
                         let reading = visible?.reading(ink: logo?.logoInk)
                         HomeCarouselCopy(item: item, size: size, canvasHeight: canvasHeight,
-                                         appearance: reading?.homeAppearance ?? .neutral, logo: logo, isCurrent: isCurrent)
+                                         appearance: reading?.homeAppearance ?? .neutral, logo: logo, isCurrent: isCurrent,
+                                         hideUnwatched: model.applicationPreferences.hideUnwatchedEpisodeOverview)
                             .shelfRefreshRegionsVisible(isCurrent)
                             .preference(key: HomeShelfArtworkKey.self, value: HomeShelfArtwork(
                                 outgoing: isOrigin ? reading : nil,
@@ -490,6 +491,7 @@ private struct HomeCarouselCopy: View {
     let appearance: DetailArtworkAppearance
     let logo: PosterCache.Entry?
     let isCurrent: Bool
+    let hideUnwatched: Bool
 
     var body: some View {
         let inset: CGFloat = size.width < 760 ? 24 : 40
@@ -499,30 +501,14 @@ private struct HomeCarouselCopy: View {
                 .movingTitle(for: item.id, current: isCurrent)
                 .background { if isCurrent { SeatSidebarGeometry(id: "home-hero-title") } }
                 .shelfRefreshRegion()
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    if let rating = item.communityRating {
-                        HStack(spacing: 5) {
-                            Image(systemName: "star.fill")
-                                .foregroundStyle(appearance.isLight ? Color(red: 0.58, green: 0.32, blue: 0) : .yellow)
-                            Text(rating, format: .number.precision(.fractionLength(1))).bold()
-                        }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("评分 \(rating.formatted())")
-                    }
-                    if let year = item.productionYear { Text(String(year)) }
-                    Text(item.type == "Series" ? "剧集" : "影片")
-                    if item.durationSeconds > 0 { Text("\(Int(item.durationSeconds / 60)) 分钟") }
-                }.font(.system(size: 13, weight: .semibold))
-                    .background { if isCurrent { SeatSidebarGeometry(id: "home-hero-metadata") } }
-                if let overview = item.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
-                    // Keep the title and metadata anchored to the same copy
-                    // block when resizing or showing a notice above the page.
-                    Text(overview).font(.system(size: 14)).lineSpacing(4)
-                        .lineLimit(3).shelfRefreshRegion()
-                }
+            FilmHeroMetadata(item: item, isLight: appearance.isLight, detail: false, current: isCurrent)
+                .background { if isCurrent { SeatSidebarGeometry(id: "home-hero-metadata") } }
+            if case .overview(let overview) = EpisodeOverviewContent.resolve(
+                item: item, hideUnwatched: hideUnwatched, revealed: false) {
+                FilmHeroText(field: .overview, text: overview, isLight: appearance.isLight)
+                    .movingField(.overview, text: overview, for: item.id, detail: false, current: isCurrent)
+                    .shelfRefreshRegion()
             }
-            .modifier(FilmHeroSupportingCopy(detail: false))
         }
         .foregroundStyle(appearance.isLight ? Color.black.opacity(0.93) : .white)
         .frame(maxWidth: min(680, size.width * 0.68), alignment: .leading)
