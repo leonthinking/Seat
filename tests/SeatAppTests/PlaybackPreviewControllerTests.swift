@@ -128,10 +128,11 @@ final class PlaybackPreviewControllerTests: XCTestCase {
                 for y: CGFloat in [12, 55, 205, 245] {
                     let track = NSRect(x: 10, y: y, width: width - 20, height: 20)
                     for x: CGFloat in [0, width / 2, width] {
-                        let frame = PlaybackPreviewBubble.placement(in: host, flipped: flipped, track: track,
-                                                                    anchor: x, clockWidth: 60, hasImage: true)
-                        let waiting = PlaybackPreviewBubble.placement(in: host, flipped: flipped, track: track,
-                                                                      anchor: x, clockWidth: 60, hasImage: false)
+                        let pin = NSPoint(x: x, y: track.midY)
+                        let frame = PlaybackPreviewBubble.placement(in: host, flipped: flipped, anchor: pin,
+                                                                    clockWidth: 60, hasImage: true)
+                        let waiting = PlaybackPreviewBubble.placement(in: host, flipped: flipped, anchor: pin,
+                                                                      clockWidth: 60, hasImage: false)
                         XCTAssertEqual(frame.minY > track.maxY, waiting.minY > track.maxY)
                         XCTAssertTrue(host.insetBy(dx: 5, dy: 5).contains(frame))
                         XCTAssertFalse(frame.intersects(track))
@@ -142,68 +143,123 @@ final class PlaybackPreviewControllerTests: XCTestCase {
             }
         }
         let compact = PlaybackPreviewBubble.placement(in: NSRect(x: 0, y: 0, width: 160, height: 94),
-                                                      flipped: false, track: NSRect(x: 12, y: 20, width: 130, height: 20),
-                                                      anchor: 50, clockWidth: 60, hasImage: true)
+                                                      flipped: false, anchor: NSPoint(x: 50, y: 30),
+                                                      clockWidth: 60, hasImage: true)
         XCTAssertEqual(compact.height, 28)
     }
 
-    func testPreviewStaysBetweenTheDockAndOriginalOrAICaptions() {
-        let full = PlaybackPreviewArea(size: CGSize(width: 850, height: 520), top: 62, bottom: 112,
-                                       aiHeight: 45, originalFontSize: 48, text: "Line one\nLine two").insets
-        XCTAssertGreaterThanOrEqual(full.top, 62 + 8 + 45)
-        XCTAssertGreaterThan(full.bottom, 112 + 2 * 34)
-        let speech = PlaybackPreviewArea(size: CGSize(width: 850, height: 520), top: 152, aiHeight: 57).insets
-        XCTAssertEqual(speech.top, 152)
-        XCTAssertGreaterThanOrEqual(speech.bottom, 520 * 0.08 + 57)
-        for insets in [full, speech] {
-            for flipped in [false, true] {
-                let rect = NSRect(x: 0, y: flipped ? insets.top : insets.bottom,
-                                  width: 850, height: 520 - insets.top - insets.bottom)
-                for y: CGFloat in [0, 493] {
-                    let track = NSRect(x: 45, y: y, width: 750, height: 20)
-                    for loaded in [false, true] {
-                        let bubble = PlaybackPreviewBubble.placement(in: rect, flipped: flipped, track: track,
-                                                                     anchor: 365, clockWidth: 58, hasImage: loaded)
-                        XCTAssertTrue(rect.insetBy(dx: 5, dy: 5).contains(bubble))
-                        XCTAssertEqual(bubble.height, loaded ? 113 : 28)
-                        XCTAssertEqual(bubble.midX, 365)
+    func testPreviewGrowsAwayFromTheRailAndNeverFlipsOntoTheButtonsInShortWindows() {
+        for flipped in [false, true] {
+            for direction in [PlaybackPreviewBubble.Direction.above, .below] {
+                let towardMinY = (direction == .above) == flipped
+                let host = NSRect(x: 12, y: 8.5, width: 370, height: 290)
+                for room: CGFloat in [20, 55, 100, 170] {
+                    let y = towardMinY ? host.minY + room : host.maxY - room
+                    let pin = NSPoint(x: host.midX, y: y)
+                    func place(_ loaded: Bool) -> NSRect {
+                        PlaybackPreviewBubble.placement(in: host, flipped: flipped, anchor: pin,
+                                                        direction: direction, clockWidth: 58, hasImage: loaded)
+                    }
+                    let waiting = place(false)
+                    let loaded = place(true)
+                    if room == 20 {
+                        XCTAssertTrue(waiting.isEmpty)
+                        XCTAssertTrue(loaded.isEmpty)
+                        continue
+                    }
+                    XCTAssertEqual(waiting.height, 28)
+                    if room == 55 { XCTAssertEqual(loaded, waiting) }
+                    if room == 100 { XCTAssertTrue((29..<113).contains(loaded.height)) }
+                    if room == 170 { XCTAssertEqual(loaded.height, 113) }
+                    for frame in [waiting, loaded] {
+                        XCTAssertTrue(host.insetBy(dx: 6, dy: 6).contains(frame))
+                        XCTAssertEqual(towardMinY ? pin.y - frame.maxY : frame.minY - pin.y, 11.5)
                     }
                 }
             }
         }
     }
 
-    func testLongAndExplicitlyWrappedOriginalCuesShrinkTheThumbnailBeforeItCanCoverText() {
-        let track = NSRect(x: 40, y: 395, width: 740, height: 20)
-        func bubble(_ area: PlaybackPreviewArea) -> NSRect {
-            let insets = area.insets
-            let free = NSRect(x: 0, y: insets.top, width: area.size.width,
-                              height: area.size.height - insets.top - insets.bottom)
-            return PlaybackPreviewBubble.placement(in: free, flipped: true, track: track,
-                                                   anchor: 415, clockWidth: 50, hasImage: true)
+    func testWideWindowHoverStaysOnThePaintedRailWhenOnlyTheControlsMove() throws {
+        let preview = PlaybackPreviewController()
+        let (window, slider, host) = fixture(preview)
+        defer { preview.stop(); window.close() }
+        window.setContentSize(NSSize(width: 2304, height: 980))
+        let surface = try XCTUnwrap(find(PlaybackPreviewSurface.self, in: host))
+        surface.frame = host.bounds
+        surface.direction = .above
+        slider.frame = NSRect(x: 87, y: 68, width: 2114, height: 20)
+        slider.maxValue = 10_267
+        slider.doubleValue = 2_611
+        slider.canPreviewFrames = { false }
+        host.layoutSubtreeIfNeeded()
+        slider.updateTrackingAreas()
+        let track = try XCTUnwrap(PlaybackPreviewTrack(slider))
+        let target = 7_100.25
+        let location = NSPoint(x: track.x(at: target), y: track.centerY)
+        let pointer = slider.convert(location, to: nil)
+        try move(to: location, on: slider)
+        let bubble = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: surface))
+        let clock = try XCTUnwrap(find(NSTextField.self, in: bubble))
+        // The control can settle inside its hit area without any new mouse
+        // event or change to the size of the separate overlay.
+        for offset: CGFloat in [0, -6, 4, 0] {
+            slider.setFrameOrigin(NSPoint(x: 87, y: 68 + offset))
+            host.layoutSubtreeIfNeeded()
+            slider.updateTrackingAreas()
+            XCTAssertTrue(slider.bounds.contains(slider.convert(pointer, from: nil)))
+            let frame = bubble.convert(bubble.bounds, to: nil)
+            let rail = slider.convert(NSPoint(x: location.x, y: try XCTUnwrap(PlaybackPreviewTrack(slider)).centerY), to: nil)
+            XCTAssertTrue(bubble.superview === surface)
+            XCTAssertEqual(clock.stringValue, "1:58:20")
+            XCTAssertEqual(frame.midX, pointer.x, accuracy: 0.5)
+            XCTAssertTrue((10...12).contains(frame.minY - rail.y), "Rail \(rail.y), bottom \(frame.minY)")
+            XCTAssertEqual(slider.doubleValue, 2_611)
+            XCTAssertFalse(preview.hasPendingDecode)
         }
-        var area = PlaybackPreviewArea(size: CGSize(width: 850, height: 488), top: 60, bottom: 111,
-                                       aiHeight: 37, originalFontSize: 48, text: "Welcome to the cinema.")
-        let single = bubble(area)
-        XCTAssertEqual(single.height, 113)
-        for text in ["First\nSecond\nThird", "First\r\nSecond\r\nThird\r\nFourth",
-                     String(repeating: "Welcome to the cinema. ", count: 6),
-                     String(repeating: "欢迎来到电影院。", count: 9)] {
-            area.text = text
-            let frame = bubble(area)
-            XCTAssertGreaterThanOrEqual(frame.height, 28)
-            XCTAssertLessThan(frame.maxY, single.maxY - 65)
-            XCTAssertLessThan(frame.maxY + 32, 287, "Measured top of a three-line cue in the window")
+        // A lateral move must sample the same physical pointer again, and
+        // moving away or dismissing the overlay must not resurrect it.
+        slider.setFrameOrigin(NSPoint(x: 107, y: 68))
+        slider.updateTrackingAreas()
+        let adjusted = track.time(at: slider.convert(pointer, from: nil).x)
+        XCTAssertEqual(clock.stringValue, PlaybackTimeLabel.clock(adjusted))
+        XCTAssertEqual(bubble.convert(bubble.bounds, to: nil).midX, pointer.x, accuracy: 0.5)
+        slider.setFrameOrigin(NSPoint(x: 107, y: 130))
+        slider.updateTrackingAreas()
+        XCTAssertNil(bubble.superview)
+        try point(at: target, on: slider)
+        preview.cancelHover()
+        slider.setFrameOrigin(NSPoint(x: 107, y: 134))
+        slider.updateTrackingAreas()
+        XCTAssertNil(find(PlaybackPreviewBubble.self, in: surface))
+    }
+
+    func testClippedSurfaceOnlyOffersAThumbnailWhenItFitsAboveTheRail() throws {
+        let preview = PlaybackPreviewController()
+        let (window, slider, host) = fixture(preview)
+        defer { preview.stop(); window.close() }
+        let clip = NSView(frame: NSRect(x: 0, y: 0, width: host.bounds.width, height: 116))
+        clip.clipsToBounds = true
+        host.addSubview(clip)
+        let surface = try XCTUnwrap(find(PlaybackPreviewSurface.self, in: host))
+        clip.addSubview(surface)
+        surface.direction = .above
+        try point(at: 7.2, on: slider)
+        let bubble = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: surface))
+        let bottom = bubble.convert(bubble.bounds, to: nil).minY
+        XCTAssertFalse(bubble.canShowThumbnail)
+        XCTAssertTrue(surface.visibleRect.contains(bubble.frame))
+        for height: CGFloat in [80, 220, 116] {
+            clip.frame.size.height = height
+            surface.needsLayout = true
+            surface.layoutSubtreeIfNeeded()
+            XCTAssertEqual(bubble.isHidden, height == 80)
+            XCTAssertEqual(bubble.canShowThumbnail, height == 220)
+            if !bubble.isHidden {
+                XCTAssertEqual(bubble.convert(bubble.bounds, to: nil).minY, bottom)
+                XCTAssertTrue(surface.visibleRect.contains(bubble.frame))
+            }
         }
-        area.size = CGSize(width: 510, height: 343)
-        area.bottom = 153
-        area.text = "One\nTwo\nThree\nFour"
-        XCTAssertTrue(bubble(area).isEmpty)
-        area.size = CGSize(width: 850, height: 488)
-        area.text = String(repeating: "x", count: 50_000)
-        XCTAssertTrue(bubble(area).isEmpty)
-        area.size = .zero
-        XCTAssertEqual(bubble(area), .zero)
     }
 
     func testTwoHourMovieUsesSliderPointsAndDropsOldSamplesOnReversalPauseOrJump() {
@@ -351,21 +407,125 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         XCTAssertNil(find(PlaybackPreviewBubble.self, in: host))
     }
 
-    func testHostedPlaybackSliderDecodesDuringDragAndLeavesTheMainEnginePausedUntilRelease() async throws {
+    private func pausedPlayer(_ engine: LocalPlaybackEngine, session: AISubtitleSession? = nil) async throws -> NativePlaybackController {
         _ = NSApplication.shared
         let item = try JSONDecoder().decode(MediaItem.self, from: Data(
             #"{"Id":"preview","Name":"Preview fixture","Type":"Movie"}"#.utf8))
         let connection = ServerConnection(kind: .emby, name: "Test", baseURL: URL(string: "https://example.test")!,
                                           serverID: "server", userID: "user", username: "test")
         let owner = NativePlaybackController(item: item, connection: connection,
-            client: MediaServerClient(connection: connection, token: "", deviceID: "fixture"), save: { _, _ in true })
-        let engine = try LocalPlaybackEngine()
-        defer { engine.shutdown() }
+            client: MediaServerClient(connection: connection, token: "", deviceID: "fixture"),
+            aiSubtitles: session, save: { _, _ in true })
         engine.setVolume(0)
         try await engine.load(url: movie, startSeconds: 1)
         await owner.restorePreferences(engine: engine, mediaSourceID: "fixture", streamURL: movie)
         owner.preparing = false
         owner.sample()
+        return owner
+    }
+
+    func testStationaryPreviewKeepsItsRailAnchorAsOriginalAndAICaptionsChange() async throws {
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        let session = AISubtitleSession(defaults: .init(), recognize: { _, _, _, _ in
+            [.init(start: 0, end: 2, text: "First"), .init(start: 2, end: 4, text: "One\nTwo\nThree")]
+        })
+        let owner = try await pausedPlayer(engine, session: session)
+        let interaction = PlaybackInteractionController()
+        var frames = [String: CGRect]()
+        let host = NSHostingController(rootView: PlaybackContent(controller: owner, interaction: interaction)
+            .frame(width: 720, height: 460)
+            .onControlFramesChange { frames = $0 })
+        let window = PreviewWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        interaction.attach(to: window, controller: owner)
+        defer { interaction.detach(); window.contentViewController = nil; window.close() }
+        func settle() async throws {
+            for _ in 0..<4 {
+                host.view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try await settle()
+        let slider = try XCTUnwrap(find(PlaybackSeekSlider.self, in: host.view))
+        try point(at: 6.6, on: slider)
+        let bubble = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: host.view))
+        let image = try XCTUnwrap(find(NSImageView.self, in: bubble))
+        track(until: { image.image != nil })
+        let rail = try paintedRailCenter(on: slider)
+        let initial = try anchor(of: bubble, above: rail)
+        func check(_ state: String) async throws {
+            try await settle()
+            XCTAssertTrue(bubble.window === window, state)
+            XCTAssertFalse(bubble.isHidden, state)
+            XCTAssertNotNil(image.image, state)
+            XCTAssertEqual(try paintedRailCenter(on: slider), rail, state)
+            XCTAssertEqual(try anchor(of: bubble, above: rail), initial, state)
+        }
+
+        let subtitle = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).srt")
+        defer { try? FileManager.default.removeItem(at: subtitle) }
+        let longLine = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 4) + "End."
+        try Data("""
+        1
+        00:00:02,000 --> 00:00:04,000
+        Single
+
+        2
+        00:00:05,000 --> 00:00:08,000
+        First
+        Second
+        Third
+
+        3
+        00:00:08,000 --> 00:00:10,000
+        \(longLine)
+
+        """.utf8).write(to: subtitle)
+        _ = try await engine.addExternalSubtitle(url: subtitle)
+        for (seconds, text) in [(1.0, ""), (3, "Single"), (6, "First\nSecond\nThird"), (9, longLine), (11, "")] {
+            try await engine.seek(to: seconds)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while (engine.snapshot.subtitleText ?? "") != text, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(engine.snapshot.subtitleText ?? "", text)
+            owner.sample()
+            XCTAssertNotNil(owner.selectedSubtitleTrackID)
+            try await check("SRT at \(seconds)")
+        }
+        try await engine.selectSubtitleTrack(id: nil)
+        owner.sample()
+        XCTAssertNil(owner.selectedSubtitleTrackID)
+        try await check("Subtitles off")
+
+        var selection = session.selection
+        selection.transcribe = true
+        selection.translate = false
+        selection.source = .english
+        session.configure(selection)
+        let audio = try XCTUnwrap(engine.snapshot.audioTracks.first)
+        var singleHeight: CGFloat = 0
+        for seconds: Double in [1, 3, 5] {
+            session.consume(.init(seconds: seconds, duration: 12, audio: audio))
+            try await check("AI at \(seconds)")
+            if seconds == 5 {
+                XCTAssertNil(session.speechText)
+                XCTAssertNil(frames["ai-caption-block"])
+            } else {
+                let caption = try XCTUnwrap(frames["ai-caption-block"])
+                XCTAssertLessThan(caption.maxY, try XCTUnwrap(frames["hud-dock"]).minY)
+                if seconds == 1 { singleHeight = caption.height }
+                else { XCTAssertGreaterThan(caption.height, singleHeight) }
+            }
+        }
+        await owner.stop()
+    }
+
+    func testHostedPlaybackSliderDecodesDuringDragAndLeavesTheMainEnginePausedUntilRelease() async throws {
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        let owner = try await pausedPlayer(engine)
         let interaction = PlaybackInteractionController()
         let host = NSHostingController(rootView: PlaybackContent(controller: owner, interaction: interaction)
             .frame(width: 720, height: 460))
@@ -385,8 +545,12 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         try point(at: 6.6, on: slider)
         let hover = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: host.view))
         let image = try XCTUnwrap(find(NSImageView.self, in: hover))
+        let rail = try paintedRailCenter(on: slider)
+        let waiting = try anchor(of: hover, above: rail)
+        XCTAssertNil(image.image)
         track(until: { image.image != nil })
         XCTAssertNotNil(image.image)
+        XCTAssertEqual(try anchor(of: hover, above: rail), waiting)
         XCTAssertEqual(find(NSTextField.self, in: hover)?.stringValue, "00:06")
         XCTAssertEqual(slider.doubleValue, initialValue)
         XCTAssertEqual(engine.snapshot.seconds, initial.seconds, accuracy: 0.05)
@@ -400,7 +564,13 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         XCTAssertTrue(interaction.controlsVisible)
         try point(at: 6.6, on: slider)
         let secondHover = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: host.view))
+        XCTAssertNotNil(find(NSImageView.self, in: secondHover)?.image, "Synchronous preview cache hit")
+        XCTAssertEqual(try anchor(of: secondHover, above: rail), waiting)
+        let cell = try XCTUnwrap(slider.cell as? NSSliderCell)
         slider.trackDrag {
+            // The tracking helper bypasses the highlight normally set by AppKit.
+            cell.isHighlighted = true
+            defer { cell.isHighlighted = false }
             XCTAssertNil(secondHover.superview)
             slider.doubleValue = 8.5
             slider.valueChanged()
@@ -414,11 +584,9 @@ final class PlaybackPreviewControllerTests: XCTestCase {
             XCTAssertNotNil(find(NSImageView.self, in: bubble)?.image)
             XCTAssertEqual(find(NSTextField.self, in: bubble)?.stringValue, "00:08")
             XCTAssertFalse(bubble.convert(bubble.bounds, to: host.view).intersects(initialFrame))
-            // The whole dock is excluded from the preview surface, not just
-            // the slider's narrow track. This also protects the button row.
-            let safe = bubble.superview!
-            XCTAssertTrue(safe.bounds.contains(bubble.frame))
-            XCTAssertFalse(safe.bounds.intersects(slider.convert(slider.bounds, to: safe)))
+            XCTAssertTrue(bubble.superview?.bounds.contains(bubble.frame) == true)
+            XCTAssertEqual(try? paintedRailCenter(on: slider), rail)
+            XCTAssertEqual(bubble.convert(bubble.bounds, to: nil).minY, waiting.bottom)
             XCTAssertEqual(slider.convert(slider.bounds, to: host.view), initialFrame)
             XCTAssertEqual(engine.snapshot.seconds, initial.seconds, accuracy: 0.05)
             XCTAssertEqual(engine.snapshot.selectedAudioTrackID, initial.selectedAudioTrackID)
@@ -439,9 +607,134 @@ final class PlaybackPreviewControllerTests: XCTestCase {
         let topTrack = topSlider.convert(topSlider.bounds, to: surface)
         XCTAssertFalse(surface.bounds.intersects(topTrack))
         XCTAssertGreaterThan(surface.isFlipped ? surface.bounds.minY - topTrack.maxY : topTrack.minY - surface.bounds.maxY, 30)
+        try point(at: 3.4, on: topSlider)
+        let top = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: surface))
+        let topClock = try XCTUnwrap(find(NSTextField.self, in: top))
+        let topImage = try XCTUnwrap(find(NSImageView.self, in: top))
+        top.layoutSubtreeIfNeeded()
+        let edge = top.convert(top.bounds, to: nil).maxY
+        let textY = topClock.convert(topClock.bounds, to: nil).maxY
+        XCTAssertNil(topImage.image)
+        XCTAssertLessThan(edge, topSlider.convert(topSlider.bounds, to: nil).minY)
+        track(until: { topImage.image != nil })
+        top.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(topImage.image)
+        XCTAssertTrue(surface.bounds.contains(top.frame))
+        XCTAssertEqual(top.convert(top.bounds, to: nil).maxY, edge)
+        XCTAssertEqual(topClock.convert(topClock.bounds, to: nil).maxY, textY)
+        XCTAssertLessThan(topImage.convert(topImage.bounds, to: nil).maxY, topClock.convert(topClock.bounds, to: nil).minY)
         await owner.stop()
     }
 
+    func testFailedDecodeLeavesTheClockAtTheSamePaintedRailAnchor() async throws {
+        _ = NSApplication.shared
+        let invalid = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mkv")
+        try Data([0x1A, 0x45, 0xDF, 0xA3]).write(to: invalid)
+        defer { try? FileManager.default.removeItem(at: invalid) }
+        let preview = PlaybackPreviewController()
+        preview.attach(to: invalid)
+        let host = NSHostingController(rootView: PlaybackTimelineSlider(
+            position: 396, duration: 7200, timelinePreview: preview, canPreviewFrames: { true },
+            canHover: { true }, preferences: .init(), pendingPosition: { nil }, preview: { _ in }, seek: { _ in })
+            .frame(height: 20)
+            .frame(width: 720, height: 300, alignment: .bottom)
+            .playbackPreviewOverlay(preview, direction: .above))
+        let window = PreviewWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { preview.stop(); window.contentViewController = nil; window.close() }
+        for _ in 0..<3 {
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let slider = try XCTUnwrap(find(PlaybackSeekSlider.self, in: host.view))
+        XCTAssertTrue(slider.visibleRect.contains(NSPoint(x: slider.bounds.midX, y: slider.bounds.midY)))
+        XCTAssertTrue(slider.timelinePreview === preview)
+        XCTAssertNotNil(find(PlaybackPreviewSurface.self, in: host.view))
+        try point(at: 830.2, on: slider)
+        let bubble = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: host.view))
+        let rail = try paintedRailCenter(on: slider)
+        XCTAssertTrue(preview.hasPendingDecode)
+        let before = try anchor(of: bubble, above: rail)
+        track(until: { !preview.hasPendingDecode })
+        XCTAssertFalse(preview.hasPendingDecode)
+        XCTAssertFalse(bubble.isHidden)
+        XCTAssertNil(find(NSImageView.self, in: bubble)?.image)
+        XCTAssertEqual(find(NSTextField.self, in: bubble)?.stringValue, "13:50")
+        XCTAssertEqual(slider.doubleValue, 396)
+        XCTAssertEqual(bubble.frame.height, 28)
+        XCTAssertEqual(try anchor(of: bubble, above: rail), before)
+    }
+
+    #endif
+
+    func testTallerHitAreaUsesThePaintedRailInsteadOfTheNativeTrackingRect() async throws {
+        _ = NSApplication.shared
+        let preview = PlaybackPreviewController()
+        let host = NSHostingController(rootView: PlaybackTimelineSlider(
+            position: 2_611, duration: 10_267, timelinePreview: preview, canPreviewFrames: { false },
+            canHover: { true }, preferences: .init(), pendingPosition: { nil }, preview: { _ in }, seek: { _ in })
+            .frame(height: 24)
+            .frame(width: 720, height: 300, alignment: .bottom)
+            .playbackPreviewOverlay(preview, direction: .above))
+        let window = PreviewWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { preview.stop(); window.contentViewController = nil; window.close() }
+        for _ in 0..<3 {
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let slider = try XCTUnwrap(find(PlaybackSeekSlider.self, in: host.view))
+        slider.setContentHuggingPriority(.defaultLow, for: .vertical)
+        slider.setFrameSize(NSSize(width: slider.frame.width, height: 24))
+        slider.updateTrackingAreas()
+        XCTAssertEqual(slider.bounds.height, 24)
+        try point(at: 7_100.25, on: slider)
+        let bubble = try XCTUnwrap(find(PlaybackPreviewBubble.self, in: host.view))
+        let rail = try paintedRailCenter(on: slider)
+        let edge = try anchor(of: bubble, above: rail)
+        XCTAssertTrue((10...12).contains(edge.bottom - (rail + 1.5)))
+        XCTAssertEqual(find(NSTextField.self, in: bubble)?.stringValue, "1:58:20")
+        XCTAssertEqual(slider.doubleValue, 2_611)
+    }
+
+    // Sample the painted bar away from the thumb. The slider's larger hit
+    // area, the overlay and the bubble can all have different local origins.
+    private func paintedRailCenter(on slider: PlaybackSeekSlider) throws -> CGFloat {
+        let bitmap = try XCTUnwrap(slider.bitmapImageRepForCachingDisplay(in: slider.bounds))
+        slider.cacheDisplay(in: slider.bounds, to: bitmap)
+        let x = bitmap.pixelsWide * (slider.doubleValue < slider.maxValue / 2 ? 3 : 1) / 4
+        let rows = (0..<bitmap.pixelsHigh).filter { (bitmap.colorAt(x: x, y: $0)?.alphaComponent ?? 0) > 0.6 }
+        let first = try XCTUnwrap(rows.first)
+        let last = try XCTUnwrap(rows.last)
+        let pixelHeight = slider.bounds.height / CGFloat(bitmap.pixelsHigh)
+        let thickness = CGFloat(last - first + 1) * pixelHeight
+        let cell = try XCTUnwrap(slider.cell as? NSSliderCell)
+        XCTAssertEqual(thickness, cell.isHighlighted ? 5 : 3, accuracy: 1)
+        let fromTop = CGFloat(first + last + 1) / 2 * pixelHeight
+        let y = slider.isFlipped ? slider.bounds.minY + fromTop : slider.bounds.maxY - fromTop
+        XCTAssertEqual(y, try XCTUnwrap(PlaybackPreviewTrack(slider)).centerY, accuracy: 0.5)
+        return slider.convert(NSPoint(x: slider.bounds.midX, y: y), to: nil).y
+    }
+
+    private struct PreviewAnchor: Equatable {
+        let bottom: CGFloat
+        let clock: CGFloat
+    }
+
+    private func anchor(of bubble: PlaybackPreviewBubble, above rail: CGFloat,
+                        file: StaticString = #filePath, line: UInt = #line) throws -> PreviewAnchor {
+        bubble.layoutSubtreeIfNeeded()
+        let frame = bubble.convert(bubble.bounds, to: nil)
+        let clock = try XCTUnwrap(find(NSTextField.self, in: bubble))
+        let label = clock.convert(clock.bounds, to: nil)
+        let gap = frame.minY - rail
+        XCTAssertFalse(bubble.isHiddenOrHasHiddenAncestor, file: file, line: line)
+        XCTAssertTrue((10...12).contains(gap), "Gap \(gap) pt, rail \(rail), bubble \(frame)", file: file, line: line)
+        XCTAssertTrue(try XCTUnwrap(bubble.superview).bounds.contains(bubble.frame), file: file, line: line)
+        return PreviewAnchor(bottom: frame.minY, clock: label.minY)
+    }
+
+    #if !SEATSIX_SYSTEM_PLAYER
     func testTrackingLoopDeliversActualFrameBeforeReleaseAndReusesCache() throws {
         let controller = PlaybackPreviewController()
         let (window, slider, host) = fixture(controller)

@@ -115,10 +115,11 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
             if top { XCTAssertGreaterThan(caption.minY, dock.maxY) }
             else { XCTAssertLessThan(caption.maxY, dock.minY) }
         }
-        // A normal playback window has no external frame observer. Its own
-        // subtitle measurement must still keep previews below the translation.
+        // A normal playback window has no external frame observer. Only the
+        // header (including the warning) should constrain the preview surface.
         let stageBounds = try XCTUnwrap(frames["stage"])
-        let captionBottom = try XCTUnwrap(frames["ai-caption-block"]).maxY - stageBounds.minY
+        let warningBottom = try XCTUnwrap(frames["player-sync-warning"]).maxY - stageBounds.minY
+        let captionTop = try XCTUnwrap(frames["ai-caption-block"]).minY - stageBounds.minY
         let plain = NSHostingController(rootView: PlaybackStage(controller: controller, interaction: interaction) {
             Color.clear
         })
@@ -138,7 +139,8 @@ final class PlaybackPreferenceControllerTests: XCTestCase {
             guard let surface = preview(in: view) else { return false }
             let bounds = surface.convert(surface.bounds, to: view)
             let top = view.isFlipped ? bounds.minY : view.bounds.height - bounds.maxY
-            return bounds.height > 0 && abs(top - captionBottom) <= 1
+            return top >= warningBottom - 1 && top <= captionTop + 1
+                && abs(top + bounds.height - stageBounds.height) <= 1
         }
         if #available(macOS 26, *) {
             enabled.translate = false

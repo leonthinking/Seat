@@ -98,13 +98,22 @@ final class PlaybackSeekSlider: NSSlider {
     var canPreviewFrames: () -> Bool = { true }
     private var cancelledDrag = false
     private var hoverArea: NSTrackingArea?
+    private var hoverPoint: (window: NSPoint, local: NSPoint)?
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         // On macOS 14+ an unclipped control's visibleRect can extend
         // across the whole window. Limit tracking to the actual slider.
         let rect = bounds.intersection(visibleRect)
-        guard hoverArea?.rect != rect else { return }
+        if hoverArea?.rect == rect {
+            // Moving the dock (or one of its ancestors) leaves the local
+            // tracking rect unchanged. AppKit need not send a new mouseMoved.
+            if let hoverPoint, timelinePreview?.isHovering(on: self) == true,
+               convert(hoverPoint.window, from: nil) != hoverPoint.local {
+                point(at: hoverPoint.window)
+            }
+            return
+        }
         if let hoverArea { removeTrackingArea(hoverArea) }
         hoverArea = nil
         endHover()
@@ -138,10 +147,14 @@ final class PlaybackSeekSlider: NSSlider {
               let track = PlaybackPreviewTrack(self) else { endHover(); return }
         // preview() belongs to a drag and also changes the scrub position.
         // A hover must never touch doubleValue, the elapsed label, or seek().
+        hoverPoint = (location, local)
         timelinePreview?.update(track.time(at: local.x), for: self, mode: canPreviewFrames() ? .hover : .hoverClock)
     }
 
-    @objc private func endHover() { timelinePreview?.cancelHover(for: self) }
+    @objc private func endHover() {
+        hoverPoint = nil
+        timelinePreview?.cancelHover(for: self)
+    }
 
     // NSSlider tracks in a nested event loop. A window or episode can go
     // away before that loop returns. Never seek the replacement episode.

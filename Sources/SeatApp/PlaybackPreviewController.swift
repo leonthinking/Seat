@@ -53,6 +53,7 @@ final class PlaybackPreviewController {
     private var bubble: PlaybackPreviewBubble?
     private var task: Task<Void, Never>?
     private var timer: Timer?
+    var hasPendingDecode: Bool { timer != nil || task != nil }
     private var expiry: Timer?
     private var generation: UInt64 = 0
     private var target: Double?
@@ -100,6 +101,10 @@ final class PlaybackPreviewController {
         slider = nil
         bubble?.removeFromSuperview()
         bubble = nil
+    }
+
+    func isHovering(on owner: NSSlider) -> Bool {
+        mode != .drag && slider === owner
     }
 
     func cancelHover(for owner: NSSlider? = nil) {
@@ -195,7 +200,7 @@ final class PlaybackPreviewController {
     }
 
     private func schedule() {
-        guard !suspended, mode != .hoverClock, session != nil, timer == nil, task == nil, bubble?.canShowThumbnail == true,
+        guard !suspended, mode != .hoverClock, session != nil, !hasPendingDecode, bubble?.canShowThumbnail == true,
               let target, !frames.contains(where: { $0.key == target }) else { return }
         // Coalesce at the leading edge too. mouseDown can report the old knob
         // before the slider jumps to a clicked position on the track.
@@ -241,77 +246,24 @@ final class PlaybackPreviewController {
     }
 }
 
-/// Use the measured control and AI caption heights. mpv draws its own
-/// subtitles into the video, so allow for their 720-point reference size
-/// and bottom margin without moving them when a drag starts.
-struct PlaybackPreviewArea: Equatable {
-    var size: CGSize = .zero
-    var top: CGFloat = 0
-    var bottom: CGFloat = 0
-    var aiHeight: CGFloat = 0
-    var originalFontSize: CGFloat?
-    var text: String?
-
-    var insets: EdgeInsets {
-        let height = size.height
-        var region = EdgeInsets(top: top, leading: 0, bottom: bottom, trailing: 0)
-        if let originalFontSize {
-            region.bottom += height * 0.05 + captionHeight(fontSize: originalFontSize * height / 720)
-            if aiHeight > 0 { region.top = max(top + 8, height * 0.08) + aiHeight }
-        } else if aiHeight > 0 {
-            region.bottom = max(bottom, height * 0.08) + aiHeight
-        }
-        region.top = min(height, region.top)
-        region.bottom = min(height - region.top, region.bottom)
-        return region
-    }
-
-    private func captionHeight(fontSize: CGFloat) -> CGFloat {
-        guard let text, !text.isEmpty, fontSize > 0 else { return fontSize * 1.2 }
-        // sub-text contains authored line breaks but not the renderer's soft
-        // wraps. Allow for both. Never typeset arbitrarily large input here.
-        guard text.utf8.count <= 2_048 else { return size.height }
-        let explicit = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
-        let measured = (text as NSString).boundingRect(
-            with: CGSize(width: max(1, size.width * 0.86), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
-        return max(CGFloat(explicit) * fontSize * 1.2, ceil(measured.height))
-    }
-}
-
-// The dock can be in the main window or a separate compact-controls popover.
-// Give each SwiftUI tree its own native overlay instead of mutating the
-// NSHostingView hierarchy or creating an extra application window.
+// Keep the header and the top dock clear. At the bottom the preview needs
+// the actual track, including the space inside the dock's outer margins.
+// Captions may be covered briefly and must never move the preview surface.
 extension View {
-    func playbackPreviewOverlay(_ controller: PlaybackPreviewController, avoiding area: PlaybackPreviewArea = .init()) -> some View {
+    func playbackPreviewOverlay(_ controller: PlaybackPreviewController, topInset: CGFloat = 0,
+                                direction: PlaybackPreviewBubble.Direction = .automatic) -> some View {
         overlay {
-            PlaybackPreviewLayer(controller: controller, area: area)
-                .equatable()
+            PlaybackPreviewOverlay(controller: controller, direction: direction)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.top, topInset)
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
     }
 }
 
-// Measure wrapped text only when the cue or geometry changes, never for
-// each tick of the player's clock.
-private struct PlaybackPreviewLayer: View, Equatable {
-    let controller: PlaybackPreviewController
-    let area: PlaybackPreviewArea
-
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.controller === rhs.controller && lhs.area == rhs.area
-    }
-
-    var body: some View {
-        PlaybackPreviewOverlay(controller: controller)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(area.insets)
-    }
-}
-
 private struct PlaybackPreviewOverlay: NSViewRepresentable {
     let controller: PlaybackPreviewController
+    let direction: PlaybackPreviewBubble.Direction
 
     func makeNSView(context: Context) -> PlaybackPreviewSurface {
         let view = PlaybackPreviewSurface()
@@ -321,6 +273,7 @@ private struct PlaybackPreviewOverlay: NSViewRepresentable {
 
     func updateNSView(_ view: PlaybackPreviewSurface, context: Context) {
         view.controller = controller
+        view.direction = direction
     }
 
     static func dismantleNSView(_ view: PlaybackPreviewSurface, coordinator: ()) {
@@ -329,6 +282,10 @@ private struct PlaybackPreviewOverlay: NSViewRepresentable {
 }
 
 final class PlaybackPreviewSurface: NSView {
+    var direction: PlaybackPreviewBubble.Direction = .automatic {
+        didSet { if oldValue != direction { needsLayout = true } }
+    }
+
     weak var controller: PlaybackPreviewController? {
         didSet {
             guard oldValue !== controller else { return }
