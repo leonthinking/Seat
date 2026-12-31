@@ -399,6 +399,9 @@ struct SettingsPageView: View {
             .settingsPicker(width: 174)
             .accessibilityIdentifier("settings-cache-mode")
             if settings.mode == .smart {
+                Toggle("弱网起播预缓冲", isOn: preference(\.playbackCache.adaptiveStartup))
+                    .accessibilityIdentifier("settings-cache-startup")
+                    .help("播放原画前，根据读取速度和码率预缓冲，额外等待不超过 12 秒。可在播放窗口跳过。")
                 Toggle("卡顿后临时增加预读", isOn: preference(\.playbackCache.extendOnStalls))
                     .accessibilityIdentifier("settings-cache-extend")
                     .help("播放因数据不足而暂停后，接下来两分钟尝试提前读取 60 秒的内容。")

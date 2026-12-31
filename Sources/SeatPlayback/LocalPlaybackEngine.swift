@@ -163,6 +163,7 @@ public final class LocalPlaybackEngine {
     private var memoryPressure: PlaybackCachePolicy.Pressure = .normal
     private var pressureSource: DispatchSourceMemoryPressure?
     private var nextStatisticsTime = 0.0
+    private var lastStatisticsTime = 0.0
     private var acceptsStatistics = false
     private var inputByteCount: (@Sendable () -> UInt64)?
     private var inputRate = PlaybackInputRate()
@@ -285,6 +286,7 @@ public final class LocalPlaybackEngine {
         guard acceptsStatistics, snapshot.loaded, !loading, !snapshot.seeking,
               !snapshot.ended, snapshot.failure == nil else { return }
         acceptsStatistics = false
+        lastStatisticsTime = ProcessInfo.processInfo.systemUptime
         let sample = seat_mpv_last_statistics(handle)
         let average = snapshot.duration.flatMap { duration -> Double? in
             let bps = sample.file_bytes * 8 / duration
@@ -363,7 +365,7 @@ public final class LocalPlaybackEngine {
         let playbackRate = snapshot.playbackRate
         // A full, paused demuxer does not read again until playback consumes
         // a packet. Seed its first read from this edition, then use measured
-        // data without interrupting playback or waiting for the cache to fill.
+        // data to adjust the limits independently of the startup decision.
         let initial = cachePolicy.plan(settings: cacheSettings, speed: playbackRate, pressure: memoryPressure,
                                        averageBitrate: nil, packetBitrate: estimatedBitrate,
                                        now: ProcessInfo.processInfo.systemUptime)
@@ -397,6 +399,44 @@ public final class LocalPlaybackEngine {
         pause()
         snapshot.seeking = false
         onChange?()
+    }
+
+    /// Optional, only for a metered stream about to autoplay. The caller
+    /// owns play/pause intent. This never changes the clock or resumes mpv.
+    public func waitForStartupBuffer(estimatedBitrate: Double?, shouldContinue: () -> Bool,
+                                     onWaiting: () -> Void) async throws {
+        guard inputByteCount != nil, cacheSettings.mode == .smart, cacheSettings.adaptiveStartup, memoryPressure == .normal,
+              var policy = PlaybackStartupBuffer(bitrate: estimatedBitrate, speed: snapshot.playbackRate,
+                                                 remaining: snapshot.duration.map { $0 - snapshot.seconds })
+        else { return }
+        let operation = generation, position = seekGeneration
+        let start = ProcessInfo.processInfo.systemUptime
+        var observed = start
+        var announced = false
+        nextStatisticsTime = 0
+        while shouldContinue() {
+            try Task.checkCancellation()
+            try ensureCurrent(operation)
+            guard position == seekGeneration else { throw LocalPlaybackError.superseded }
+            if let error = snapshot.playbackError { throw error }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard cacheSettings.mode == .smart, cacheSettings.adaptiveStartup, memoryPressure == .normal,
+                  snapshot.loaded, snapshot.paused, !snapshot.seeking, !snapshot.ended, !loading,
+                  now - start < PlaybackStartupBuffer.maximumWait,
+                  now - observed < PlaybackStartupBuffer.progressTimeout else { return }
+            if let stats = snapshot.statistics, lastStatisticsTime > observed {
+                observed = lastStatisticsTime
+                if stats.reachedEnd || stats.idle { return }
+                switch policy.decide(elapsed: observed - start, ahead: stats.bufferedSeconds,
+                                     bytes: stats.forwardBytes, capacity: stats.capacityBytes) {
+                case .play: return
+                case .measure: break
+                case .prebuffer:
+                    if !announced { announced = true; onWaiting() }
+                }
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     public func play() { guard let handle = resources.handle, snapshot.loaded, snapshot.failure == nil else { return }; _ = seat_mpv_set_flag(handle, "pause", 0); tick() }

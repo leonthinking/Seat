@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ScreenCaptureKit
 import XCTest
 import os
 import SeatCore
@@ -7,6 +8,151 @@ import SeatPlayback
 @testable import SeatApp
 
 final class PlaybackChromeLayoutTests: XCTestCase {
+    #if !SEATSIX_SYSTEM_PLAYER
+    @MainActor
+    private func slowStartupOrigin() async throws -> EpisodeOrigin {
+        _ = NSApplication.shared
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                             "-i", "testsrc2=size=320x180:rate=24", "-t", "24", "-c:v", "libx264",
+                             "-preset", "ultrafast", "-g", "24", "-b:v", "2M", "-maxrate", "2M",
+                             "-bufsize", "2M", "-x264-params", "nal-hrd=cbr", "-movflags", "+faststart", file.path]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let origin = try await EpisodeOrigin(media: Data(contentsOf: file))
+        origin.serve(.slowStart)
+        return origin
+    }
+
+    @MainActor
+    private func waitForStartup(_ controller: NativePlaybackController) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !controller.isPrebuffering && controller.preparing && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let engine = try XCTUnwrap(controller.localEngine)
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertTrue(controller.isPrebuffering, "Expected a slow, metered direct play. \(engine.snapshot)")
+        XCTAssertTrue(engine.snapshot.paused)
+        XCTAssertLessThan(engine.snapshot.seconds, 0.1)
+        XCTAssertFalse(engine.snapshot.statistics?.extended ?? true)
+    }
+
+    @MainActor
+    func testSlowStartCanBeSkippedInThePlayerWithoutChangingPreferencesOrReportingEarly() async throws {
+        let restore = enableAccessibilityTree()
+        defer { restore() }
+        let origin = try await slowStartupOrigin()
+        defer { origin.stop() }
+        let item = try await origin.client.item(id: "e2")
+        var saves = 0
+        let controller = NativePlaybackController(item: item, connection: origin.connection, client: origin.client) {
+            _, _ in saves += 1; return true
+        }
+        let owner = PlaybackWindowController(controller: controller, onClosing: { _ in }, onClose: { _ in })
+        let window = try XCTUnwrap(owner.window)
+        defer {
+            owner.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+            window.delegate = nil
+            window.close()
+        }
+        window.setContentSize(NSSize(width: 520, height: 300))
+        showForLayout(window)
+        let load = Task { await controller.load(mode: .automatic, mediaSourceID: "version", startTicks: 0) }
+        defer { load.cancel() }
+        try await waitForStartup(controller)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(saves, 0)
+        XCTAssertFalse(origin.requests.contains { $0.contains("/Sessions/Playing") })
+        let view = try XCTUnwrap(window.contentView)
+        let nodes = snapshot(view)
+        XCTAssertEqual(nodes.filter { $0.name == "正在预缓冲" }.count, 1)
+        let button = try XCTUnwrap(nodes.first { $0.name == "立即播放" }?.element)
+        let buttonFrame = try XCTUnwrap((button as AnyObject).accessibilityFrame?())
+        XCTAssertGreaterThan(buttonFrame.width, 40)
+        XCTAssertGreaterThan(buttonFrame.height, 15)
+        XCTAssertTrue(window.frame.contains(buttonFrame))
+        let slider = try XCTUnwrap(nodes.first { $0.name == "播放进度" && $0.role == NSAccessibility.Role.slider.rawValue })
+        let timeline = try XCTUnwrap((slider.element as AnyObject).accessibilityFrame?())
+        XCTAssertGreaterThan(buttonFrame.minY, timeline.maxY, "The skip button must clear the timeline in a shallow window")
+        // The OpenGL surface and its controls live in separate compositor layers.
+        // AppKit bitmap caching cannot capture this synthetic window faithfully.
+        if #available(macOS 14.4, *),
+           let path = ProcessInfo.processInfo.environment["SEATSIX_UI_PREVIEW_DIRECTORY"], path.hasPrefix("/") {
+            let windows = try await SCShareableContent.currentProcess.windows
+            let own = try XCTUnwrap(windows.first { $0.windowID == window.windowNumber })
+            let config = SCStreamConfiguration()
+            config.width = Int(own.frame.width * window.backingScaleFactor)
+            config.height = Int(own.frame.height * window.backingScaleFactor)
+            config.showsCursor = false
+            config.ignoreShadowsSingleWindow = true
+            let bitmap = try await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(desktopIndependentWindow: own), configuration: config)
+            let png = try XCTUnwrap(NSBitmapImageRep(cgImage: bitmap).representation(using: .png, properties: [:]))
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try png.write(to: directory.appendingPathComponent("adaptive-startup.png"))
+        }
+        let start = ContinuousClock.now
+        XCTAssertTrue((button as AnyObject).accessibilityPerformPress?() == true)
+        await load.value
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
+        XCTAssertFalse(controller.preparing || controller.isPrebuffering)
+        XCTAssertTrue(controller.interfacePreferences.playbackCache.adaptiveStartup)
+        XCTAssertFalse(try XCTUnwrap(controller.localEngine).snapshot.paused)
+        origin.serve(.normal)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !origin.requests.contains(where: { $0.contains("/Sessions/Playing") }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertTrue(origin.requests.contains { $0.contains("/Sessions/Playing") })
+        XCTAssertFalse(snapshot(view).contains { $0.name == "立即播放" })
+        await controller.stop()
+    }
+
+    @MainActor
+    func testPrebufferOnlyReleasesAutoplayForTheCurrentUnpausedSession() async throws {
+        let origin = try await slowStartupOrigin()
+        defer { origin.stop() }
+        let item = try await origin.client.item(id: "e2")
+        enum Action: CaseIterable { case recover, play, pause, minimize, disable, cancel, stop }
+        for action in Action.allCases {
+            origin.serve(.slowStart)
+            var settings = ApplicationPreferences()
+            settings.pauseWhenMinimized = true
+            let controller = NativePlaybackController(item: item, connection: origin.connection, client: origin.client,
+                                                       applicationPreferences: settings) { _, _ in true }
+            let load = Task { await controller.load(mode: .automatic, mediaSourceID: "version", startTicks: 0) }
+            defer { load.cancel() }
+            try await waitForStartup(controller)
+            let engine = try XCTUnwrap(controller.localEngine)
+            let start = ContinuousClock.now
+            switch action {
+            case .recover: origin.serve(.normal)
+            case .play: controller.setPlaybackRequested(true)
+            case .pause: controller.setPlaybackRequested(false)
+            case .minimize: controller.setWindowMiniaturized(true)
+            case .disable:
+                settings.playbackCache.adaptiveStartup = false
+                controller.updateInterfacePreferences(settings)
+            case .cancel: load.cancel()
+            case .stop: await controller.stop()
+            }
+            await load.value
+            XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
+            XCTAssertFalse(controller.preparing || controller.isPrebuffering)
+            XCTAssertNil(controller.errorMessage)
+            if action == .minimize { controller.setWindowMiniaturized(false) }
+            XCTAssertEqual(engine.snapshot.paused, ![Action.recover, .play, .disable].contains(action), "\(action)")
+            await controller.stop()
+        }
+    }
+    #endif
+
     @MainActor
     func testPlaybackActivityUsesOneUnlabelledSpinnerAndYieldsToErrorsAndRecovery() async throws {
         let restore = enableAccessibilityTree()
@@ -297,7 +443,8 @@ final class PlaybackChromeLayoutTests: XCTestCase {
     @MainActor
     func testTransportIsCenteredIndependentlyOfUnequalSideGroups() async throws {
         let controller = try makeController()
-        for width: CGFloat in [280, 320, 350, 390, 480, 500, 700, 1024, 1600, 2560] {
+        // Stacked controls, one row, the inline volume boundary and a capped dock.
+        for width: CGFloat in [280, 320, 500, 700, 759, 760, 2560] {
             var frames: [String: CGRect] = [:]
             let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(), availableWidth: width)
                 .frame(width: width, height: 220)
@@ -357,7 +504,7 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         var preferences = controller.interfacePreferences
         preferences.controlLayout = .init(order: [.fullScreen, .rate, .subtitles, .audio, .volume])
         controller.updateInterfacePreferences(preferences)
-        for width: CGFloat in [759, 760, 800, 839, 840, 920, 1600] {
+        for width: CGFloat in [759, 760, 839, 840, 1600] {
             var frames: [String: CGRect] = [:]
             let root = LocalPlaybackControls(controller: controller, interaction: PlaybackInteractionController(),
                                              availableWidth: width)

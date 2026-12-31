@@ -1,13 +1,19 @@
 name: macOS
 on:
-  push:
-    branches: [main]
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
   workflow_call:
 permissions:
   contents: read
   statuses: read
+# Supersede an earlier PR candidate without letting a manual rerun of an
+# older SHA cancel the current checks. Keep pushes and release calls separate.
+concurrency:
+  group: seat-macos-${{ github.event_name }}-${{ (github.run_attempt == '1' && github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   hosted-regression:
     runs-on: macos-26
@@ -56,14 +62,58 @@ jobs:
           HOSTED_RESULT: ${{ needs.hosted-regression.result }}
         run: test "$HOSTED_RESULT" = success
   physical-mac:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: >-
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+      github.event_name == 'merge_group' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # Never use the proposed verifier to approve its own candidate.
+      - name: Select the trusted verifier
+        id: verifier
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) ref="$PR_BASE_SHA" ;;
+            merge_group) ref="$QUEUE_BASE_SHA" ;;
+            push) ref="$GITHUB_SHA" ;;
+            *) exit 1 ;;
+          esac
+          if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Missing a trusted verifier commit for $GITHUB_EVENT_NAME" >&2
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Checking the owner report for $GITHUB_REPOSITORY@$GITHUB_SHA ($GITHUB_REF)"
       - uses: actions/checkout@v4
         with:
+          ref: ${{ steps.verifier.outputs.ref }}
           persist-credentials: false
-      - name: Require full regression on a Mac with accelerated OpenGL
+      # The PR ref and tested SHA remain discoverable in the successful
+      # job's metadata even after GitHub removes the temporary merge ref.
+      - name: Verify physical Mac ${{ github.ref }} at ${{ github.sha }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/mac-regression.py verify "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+  # A skipped check can otherwise satisfy branch protection. Only a real
+  # PR or merge-group run may emit the required summary name.
+  merge-result:
+    name: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group') && 'pr-full-regression' || 'non-pr-summary' }}
+    if: >-
+      always() && ((github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+      github.event_name == 'merge_group')
+    needs: [hosted-regression, system-player, physical-mac]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful hosted and physical checks
+        env:
+          HOSTED: ${{ needs.hosted-regression.result }}
+          SYSTEM: ${{ needs.system-player.result }}
+          PHYSICAL: ${{ needs.physical-mac.result }}
+        run: |
+          test "$HOSTED" = success
+          test "$SYSTEM" = success
+          test "$PHYSICAL" = success

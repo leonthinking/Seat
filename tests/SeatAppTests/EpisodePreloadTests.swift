@@ -8,11 +8,11 @@ import SeatPlayback
 
 /// Only the loopback interface is reachable. A decoder must prove reuse with the
 /// *upstream* ranges it causes, independent of any preload status in the UI.
-private final class EpisodeOrigin: @unchecked Sendable {
+final class EpisodeOrigin: @unchecked Sendable {
     enum Behavior {
         case normal, ignoreRange, malformedRange, playlist, disguisedPlaylist, redirect, stall, hugeResponse, partialStall
         case replaced, changedETag, unauthorized, wrongEpisode, renumbered, ambiguous, transcodeOnly
-        case noValidator, weakOnly, changedHead, bothTags, shiftedRange, partialAsFull
+        case noValidator, weakOnly, changedHead, bothTags, shiftedRange, partialAsFull, slowStart
     }
     private let queue = DispatchQueue(label: "seat.tests.episode-origin")
     private let listener: NWListener
@@ -83,6 +83,25 @@ private final class EpisodeOrigin: @unchecked Sendable {
         }
     }
 
+    // Send one second of the 2 Mbps fixture for probing, then approximately
+    // 0.8 Mbps until the test restores bandwidth. Keep the same range open.
+    private func sendSlowly(_ packet: Data, from start: Int, to socket: NWConnection, id: UUID) {
+        guard clients[id] != nil else { return }
+        let amount = start == 0 ? 256 * 1024 : 10 * 1024
+        let end = behavior == .slowStart ? min(packet.count, start + amount) : packet.count
+        socket.send(content: packet.subdata(in: start..<end), completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            guard error == nil, end < packet.count else {
+                socket.cancel()
+                self.clients.removeValue(forKey: id)
+                return
+            }
+            self.queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.sendSlowly(packet, from: end, to: socket, id: id)
+            }
+        })
+    }
+
     private func read(_ socket: NWConnection, id: UUID, received: Data) {
         socket.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { [weak self] data, _, done, error in
             guard let self else { return }
@@ -109,6 +128,10 @@ private final class EpisodeOrigin: @unchecked Sendable {
             func send(_ code: Int, _ body: Data, type: String = "application/json", extra: String = "") {
                 var packet = Data("HTTP/1.1 \(code) Test\r\nConnection: close\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n\(extra)\r\n".utf8)
                 if method != "HEAD" { packet.append(body) }
+                if self.behavior == .slowStart && type == "video/mp4" {
+                    self.sendSlowly(packet, from: 0, to: socket, id: id)
+                    return
+                }
                 socket.send(content: packet, completion: .contentProcessed { [weak self] _ in
                     socket.cancel()
                     self?.clients.removeValue(forKey: id)
@@ -117,6 +140,7 @@ private final class EpisodeOrigin: @unchecked Sendable {
             var source: [String: Any] = ["Id": "version", "Container": "mp4", "Protocol": "File",
                                          "Path": "/fixture.mp4", "Size": self.media.count, "SupportsDirectPlay": self.behavior != .transcodeOnly,
                                          "MediaStreams": [["Type": "Video", "Codec": "h264"]]]
+            if self.behavior == .slowStart { source["RunTimeTicks"] = 240_000_000 }
             // Mirror both server variants. Jellyfin provides a MediaSource tag
             // and Last-Modified, while Emby returns a strong HTTP ETag.
             var validator = "Last-Modified: Thu, 10 Dec 2026 12:00:00 GMT\r\n"

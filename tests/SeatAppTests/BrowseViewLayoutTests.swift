@@ -8,6 +8,10 @@ import SeatCore
 /// Layout-only acceptance using synthetic content. These tests never load the
 /// user's application storage, credentials, media servers, or playback engine.
 final class BrowseViewLayoutTests: XCTestCase {
+    // The sidebar is clamped in the compact window and can use its saved
+    // width in the wide one. Add intermediate widths only at a real breakpoint.
+    private static let compactAndWideWindows = [NSSize(width: 930, height: 650), NSSize(width: 1607, height: 978)]
+
     @MainActor
     func testDetailResumeHasOneNamedMenuSeparateFromThePrimaryAction() async throws {
         let app = NSApplication.shared
@@ -2867,7 +2871,9 @@ final class BrowseViewLayoutTests: XCTestCase {
             try XCTUnwrap(regions.first { $0.cornerRadius == 10 && abs($0.frame.width - 254) < 1 })
         }
         var copyOffsets: [String: CGFloat] = [:]
-        for (width, height, collapsed) in [(1607.0, 978.0, false), (1607, 978, true), (1383, 811, false),
+        // Default, the former text jump, one same-size sidebar toggle with
+        // a displaced viewport, then the tall image seam and scroll return.
+        for (width, height, collapsed) in [(1607.0, 978.0, false),
                                            (1100, 690, false), (1100, 710, false), (930, 650, true), (930, 650, false),
                                            (1040, 1250, false)] {
             preferences.sidebarCollapsed = collapsed
@@ -2906,7 +2912,12 @@ final class BrowseViewLayoutTests: XCTestCase {
             }
             if height == 650 && !collapsed {
                 model.errorMessage = "合成服务器暂时无法访问。"
-                try await settleNavigationChange(view)
+                try await waitUntil("The notice must reduce the home viewport") {
+                    view.layoutSubtreeIfNeeded()
+                    return scroll.contentView.bounds.height < viewport.height
+                }
+                try await settle(view)
+                XCTAssertEqual(scroll.contentView.bounds.minY, 0, accuracy: 1)
                 XCTAssertLessThan(scroll.contentView.bounds.height, viewport.height)
                 XCTAssertEqual(try firstImage().visibleFrame.height, image.visibleFrame.height, accuracy: 1)
                 model.errorMessage = nil
@@ -5231,9 +5242,13 @@ final class BrowseViewLayoutTests: XCTestCase {
     @MainActor
     func testHomeFavoritesTabsAndTrailingActionsHoldTheirWindowPositions() async throws {
         _ = NSApplication.shared
-        for (width, collapsed) in [(CGFloat(720), true), (900, true), (930, false), (1099, true),
-                                  (1100, false), (1607, false), (1607, true)] {
+        // The separate source menu appears at 720 in detail and at 900 on home.
+        for (width, collapsed) in [(CGFloat(719), true), (720, true), (899, true), (900, true),
+                                  (930, false), (1607, false), (1607, true)] {
             let model = try makeFixture(connectionName: String(repeating: "很长的服务器", count: 9))
+            let longTitle = String(repeating: "超长新片库", count: 9)
+            model.libraries[0].name = "电影"
+            model.libraries[1].name = longTitle
             var preferences = model.applicationPreferences
             preferences.sidebarWidth = 277
             preferences.sidebarCollapsed = collapsed
@@ -5251,12 +5266,15 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertEqual(tabs.midX, try XCTUnwrap(frames["content"]).midX, accuracy: 0.5)
             XCTAssertEqual(more.maxX, width - 12, accuracy: 0.5)
             XCTAssertEqual(more.minX, refresh.maxX + 8, accuracy: 0.5)
+            XCTAssertLessThan(tabs.maxX, refresh.minX)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(frames["sidebar-toggle"]).minX, 93.5)
             func checkAnchors() throws {
                 XCTAssertEqual(frames["toolbar-tabs"], tabs, "Width \(width), collapsed \(collapsed), route \(model.page)")
                 XCTAssertEqual(frames["toolbar-refresh"], refresh)
                 XCTAssertEqual(frames["toolbar-more"], more)
                 XCTAssertNil(frames["toolbar-search"])
                 XCTAssertNil(frames["toolbar-history"], "Top-level tabs never display history")
+                XCTAssertEqual(frames["toolbar-source"] != nil, collapsed && width >= 900)
                 if model.page == "home" {
                     try assertLibraryNextToSidebar(frames)
                 } else {
@@ -5264,9 +5282,17 @@ final class BrowseViewLayoutTests: XCTestCase {
                 }
             }
             try checkAnchors()
-            model.libraries[0].name = String(repeating: "超长新片库", count: 9)
+            let compact = try XCTUnwrap(frames["toolbar-library"])
+            XCTAssertLessThan(compact.width, 145, "Unselected names must not widen the menu")
+            model.libraries[0].name = longTitle + "高清"
             try await settle(view)
             try checkAnchors()
+            let capped = try XCTUnwrap(frames["toolbar-library"])
+            XCTAssertEqual(capped.minX, compact.minX, accuracy: 0.5)
+            if collapsed {
+                XCTAssertGreaterThan(capped.width, compact.width)
+                XCTAssertLessThanOrEqual(capped.width, 240.5)
+            }
             model.navigate(to: "favorites")
             try await settle(view)
             XCTAssertEqual(model.page, "favorites")
@@ -5275,6 +5301,7 @@ final class BrowseViewLayoutTests: XCTestCase {
             model.showDetail(try XCTUnwrap(model.items.first))
             try await settle(view)
             XCTAssertEqual(try XCTUnwrap(frames["toolbar-history"]).width, 36, accuracy: 0.5)
+            XCTAssertEqual(frames["toolbar-source"] != nil, collapsed && width >= 720)
             XCTAssertNil(frames["toolbar-search"])
             XCTAssertNil(frames["toolbar-tabs"])
             XCTAssertNil(frames["toolbar-library"])
@@ -5284,82 +5311,9 @@ final class BrowseViewLayoutTests: XCTestCase {
             try await settle(view)
             XCTAssertTrue(model.canNavigateBack && model.canNavigateForward)
             try checkAnchors()
+            XCTAssertEqual(frames["toolbar-library"], capped, "History must not squeeze the selected name")
             await model.shutdown()
         }
-    }
-
-    @MainActor
-    func testHomeToolbarLibraryFitsSelectedTitleAndKeepsActionsReachable() async throws {
-        _ = NSApplication.shared
-        let model = try makeFixture(connectionName: String(repeating: "长服务器名称", count: 8))
-        let longTitle = String(repeating: "合成媒体库", count: 10)
-        model.libraries[1].name = longTitle
-        var preferences = model.applicationPreferences
-        preferences.sidebarCollapsed = true
-        XCTAssertTrue(model.updateApplicationPreferences(preferences))
-        for width: CGFloat in [720, 930, 1607] {
-            var frames: [String: CGRect] = [:]
-            let host = makeHost(model: model, size: NSSize(width: width, height: 650), sidebarReport: { frames = $0 })
-            defer { host.window.contentViewController = nil; host.window.close() }
-            model.libraries[0].name = "电影"
-            try await settle(host.controller.view)
-            let compact = try XCTUnwrap(frames["toolbar-library"])
-            try assertLibraryNextToSidebar(frames)
-            XCTAssertLessThan(compact.width, 145, "Only the selected title should determine the menu width")
-            let refresh = try XCTUnwrap(frames["toolbar-refresh"])
-            let more = try XCTUnwrap(frames["toolbar-more"])
-            XCTAssertNil(frames["toolbar-search"])
-            model.libraries[0].name = longTitle + "高清"
-            try await settle(host.controller.view)
-            let capped = try XCTUnwrap(frames["toolbar-library"])
-            try assertLibraryNextToSidebar(frames)
-            XCTAssertGreaterThan(capped.width, compact.width, "Longer titles expand before hitting the available width at \(width)")
-            XCTAssertLessThanOrEqual(capped.width, 240.5)
-            XCTAssertEqual(capped.minX, compact.minX, accuracy: 0.5)
-            XCTAssertEqual(try XCTUnwrap(frames["toolbar-tabs"]).midX, width / 2, accuracy: 0.5)
-            XCTAssertEqual(frames["toolbar-refresh"], refresh)
-            XCTAssertEqual(frames["toolbar-more"], more)
-            XCTAssertEqual(more.maxX, width - 12, accuracy: 0.5)
-            XCTAssertEqual(more.minX, refresh.maxX + 8, accuracy: 0.5)
-        }
-        await model.shutdown()
-    }
-
-    @MainActor
-    func testHomeToolbarFitsLongNamesWithBothHistoryDirections() async throws {
-        _ = NSApplication.shared
-        let model = try makeFixture(connectionName: String(repeating: "长服务器名称", count: 8))
-        model.libraries[0].name = String(repeating: "长名称片库", count: 12)
-        var preferences = model.applicationPreferences
-        preferences.sidebarCollapsed = true
-        XCTAssertTrue(model.updateApplicationPreferences(preferences))
-        model.navigate(to: "favorites")
-        model.navigate(to: "home")
-        model.showDetail(try XCTUnwrap(model.items.first))
-        model.navigateBack()
-        XCTAssertEqual(model.page, "home")
-        XCTAssertTrue(model.canNavigateBack && model.canNavigateForward)
-        for width: CGFloat in [719, 720, 899, 900, 930, 1099, 1100, 1607] {
-            var frames: [String: CGRect] = [:]
-            let host = makeHost(model: model, size: NSSize(width: width, height: 650), sidebarReport: { frames = $0 })
-            defer { host.window.contentViewController = nil; host.window.close() }
-            try await settle(host.controller.view)
-            let toggle = try XCTUnwrap(frames["sidebar-toggle"])
-            let more = try XCTUnwrap(frames["toolbar-more"])
-            XCTAssertNil(frames["toolbar-search"])
-            let picker = try XCTUnwrap(frames["toolbar-library"])
-            XCTAssertGreaterThanOrEqual(toggle.minX, 93.5, "Keep the traffic light inset at \(width) pt")
-            XCTAssertEqual(more.maxX, width - 12, accuracy: 0.5, "Keep More inside the window at \(width) pt")
-            XCTAssertNil(frames["toolbar-history"], "Even a populated history must not displace the top-level tabs")
-            XCTAssertEqual(frames["toolbar-source"] != nil, width >= 900)
-            try assertLibraryNextToSidebar(frames)
-            let tabs = try XCTUnwrap(frames["toolbar-tabs"])
-            XCTAssertEqual(tabs.midX, width / 2, accuracy: 0.5)
-            XCTAssertEqual(tabs.width, BrowseToolbarTabs.width, accuracy: 0.5)
-            XCTAssertGreaterThanOrEqual(picker.width, width >= 1100 ? 128 : 77)
-            XCTAssertLessThan(tabs.maxX, try XCTUnwrap(frames["toolbar-refresh"]).minX)
-        }
-        await model.shutdown()
     }
 
     @MainActor
@@ -5424,7 +5378,7 @@ final class BrowseViewLayoutTests: XCTestCase {
     @MainActor
     func testCompactNavigationToolbarKeepsLongSourceSearchAndRefreshSeparate() async throws {
         _ = NSApplication.shared
-        for size in [NSSize(width: 930, height: 650), NSSize(width: 1220, height: 820), NSSize(width: 1607, height: 978)] {
+        for size in Self.compactAndWideWindows {
             let model = try makeFixture(connectionName: String(repeating: "很长的 NAS 媒体服务器名称", count: 8))
             var preferences = model.applicationPreferences
             preferences.sidebarCollapsed = true
@@ -5568,7 +5522,7 @@ final class BrowseViewLayoutTests: XCTestCase {
     @MainActor
     func testSidebarCollapseAndPreferredWidthKeepRootRoutesWithinSupportedWindows() async throws {
         _ = NSApplication.shared
-        for size in [NSSize(width: 930, height: 650), NSSize(width: 1220, height: 820), NSSize(width: 1607, height: 978)] {
+        for size in Self.compactAndWideWindows {
             let model = try makeFixture(connectionName: String(repeating: "长名称合成媒体服务器", count: 5))
             var preferences = model.applicationPreferences
             preferences.sidebarWidth = 320
@@ -5625,8 +5579,10 @@ final class BrowseViewLayoutTests: XCTestCase {
                         XCTAssertGreaterThanOrEqual(try XCTUnwrap(frames["toolbar-history"]).minX, content.minX)
                     }
                     assertVerticalScrollDocumentsFit(host.controller.view, route: "\(route), collapsed=\(collapsed)")
-                    XCTAssertLessThanOrEqual(host.controller.sizeThatFits(in: size).width, size.width + 1)
-                    XCTAssertLessThanOrEqual(host.controller.sizeThatFits(in: size).height, size.height + 1)
+                    let fitting = host.controller.sizeThatFits(in: size)
+                    XCTAssertGreaterThan(fitting.width, 0)
+                    XCTAssertLessThanOrEqual(fitting.width, size.width + 1)
+                    XCTAssertLessThanOrEqual(fitting.height, size.height + 1)
                     if collapsed {
                         try savePreviewIfRequested(host.controller.view, name: "stage2-\(route)-collapsed-\(Int(size.width))")
                     }
@@ -5709,7 +5665,7 @@ final class BrowseViewLayoutTests: XCTestCase {
     @MainActor
     func testSidebarChangesPreserveMountedLibraryAndScrolledDetailReturnPosition() async throws {
         _ = NSApplication.shared
-        for size in [NSSize(width: 930, height: 650), NSSize(width: 1220, height: 820), NSSize(width: 1607, height: 978)] {
+        for size in Self.compactAndWideWindows {
             let model = try makeFixture()
             model.page = "library"
             var preferences = model.applicationPreferences
@@ -5753,7 +5709,7 @@ final class BrowseViewLayoutTests: XCTestCase {
     @MainActor
     func testCollapsedImmersiveHomeKeepsToolbarClearOfWindowControlsAndReusesArtwork() async throws {
         _ = NSApplication.shared
-        for size in [NSSize(width: 930, height: 650), NSSize(width: 1220, height: 820), NSSize(width: 1607, height: 978)] {
+        for size in Self.compactAndWideWindows {
             let fixture = makeAPIFixture()
             defer { fixture.session.invalidateAndCancel(); BrowseLayoutURLProtocol.handler = nil }
             fixture.server.configureArtwork(try solidArtwork(.white))
@@ -7428,29 +7384,6 @@ final class BrowseViewLayoutTests: XCTestCase {
             XCTAssertEqual(scroll.contentView.bounds.origin.y, originalPosition.y, accuracy: 1)
             XCTAssertEqual(fixture.server.unexpectedPaths, [])
             await model.shutdown()
-        }
-    }
-
-    @MainActor
-    func testHomeLibraryAndDetailFitSupportedWindowSizes() async throws {
-        _ = NSApplication.shared
-        for size in [NSSize(width: 930, height: 650), NSSize(width: 1220, height: 820)] {
-            let fixture = try makeFixture()
-            let host = makeHost(model: fixture, size: size)
-            defer { host.window.contentViewController = nil; host.window.close() }
-            for route in ["home", "library", "detail"] {
-                fixture.detail = route == "detail" ? fixture.items[0] : nil
-                fixture.page = route == "home" ? "home" : "library"
-                try await settle(host.controller.view)
-                let fitting = host.controller.sizeThatFits(in: size)
-                XCTAssertGreaterThan(fitting.width, 0)
-                XCTAssertLessThanOrEqual(fitting.width, size.width + 1,
-                                         "\(route) must not require a wider window at \(size.width) points")
-                XCTAssertLessThanOrEqual(fitting.height, size.height + 1,
-                                         "\(route) must keep long content inside its scroll view")
-                assertVerticalScrollDocumentsFit(host.controller.view, route: route)
-                try savePreviewIfRequested(host.controller.view, name: "\(route)-\(Int(size.width))x\(Int(size.height))")
-            }
         }
     }
 

@@ -760,6 +760,7 @@ final class SettingsViewTests: XCTestCase {
         let expected = ["settings-ai-translate", "settings-ai-source", "settings-ai-target",
                         "ai-browse-languages", "ai-refresh-languages"]
         XCTAssertEqual(ids.filter(expected.contains), expected)
+        XCTAssertEqual(ids.contains("ai-speech-engine"), AISubtitleSupport.current == .translationAndSpeech)
         XCTAssertEqual(ids.contains("ai-translation-quality"), SubtitleLanguagePair.canPreferQuality)
         #if SEAT_OFFLINE_DEMO
         XCTAssertFalse(ids.contains("ai-download-speech"))
@@ -904,6 +905,7 @@ final class SettingsViewTests: XCTestCase {
         custom.playbackCache.mode = .custom
         custom.playbackCache.customMiB = 336
         custom.playbackCache.extendOnStalls = false
+        custom.playbackCache.adaptiveStartup = false
         custom.suspendPreviewsWhenBuffering = false
         custom.showSeekPreviews = false
         custom.controlLayout = .init(order: [.audio, .volume], hidden: [.rate], showSeeking: false)
@@ -1030,6 +1032,11 @@ final class SettingsViewTests: XCTestCase {
         XCTAssertEqual(restored.playbackCache.mode, .smart)
         XCTAssertEqual(restored.playbackCache.customMiB, 256)
         XCTAssertFalse(restored.playbackCache.extendOnStalls)
+        XCTAssertTrue(restored.playbackCache.adaptiveStartup)
+        let invalidStartup = Data(#"{"adaptiveStartup":"broken","extendOnStalls":false}"#.utf8)
+        let recovered = try JSONDecoder().decode(PlaybackCacheSettings.self, from: invalidStartup)
+        XCTAssertTrue(recovered.adaptiveStartup)
+        XCTAssertFalse(recovered.extendOnStalls)
         XCTAssertFalse(restored.rememberVolume)
         let app = NSApplication.shared
         let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
@@ -1057,6 +1064,7 @@ final class SettingsViewTests: XCTestCase {
             let local = LocalPlaybackEngine.isAvailable
             XCTAssertEqual(ids.contains("settings-cache-mode"), local)
             XCTAssertEqual(ids.contains("settings-cache-extend"), local && choice == .smart)
+            XCTAssertEqual(ids.contains("settings-cache-startup"), local && choice == .smart)
             XCTAssertEqual(ids.contains("settings-cache-limit"), local && choice == .custom)
             XCTAssertEqual(ids.contains("settings-cache-suspend-preview"), local)
             XCTAssertEqual(ids.contains("settings-cache-help"), local)
@@ -1080,9 +1088,15 @@ final class SettingsViewTests: XCTestCase {
             XCTAssertEqual(storage.value.applicationPreferences.playbackCache.mode, choice)
             try savePreviewIfRequested(view, name: "cache-settings-\(choice.rawValue)")
         }
+        let startup = ApplicationPreferenceBinding.value(\.playbackCache.adaptiveStartup, model: model)
+        startup.wrappedValue = false
+        let saved = try JSONEncoder().encode(storage.value.applicationPreferences)
+        XCTAssertFalse(try JSONDecoder().decode(ApplicationPreferences.self, from: saved).playbackCache.adaptiveStartup)
         let size = ApplicationPreferenceBinding.value(\.playbackCache.customMiB, model: model)
         size.wrappedValue = 224
         storage.failSaving = true
+        startup.wrappedValue = true
+        XCTAssertFalse(startup.wrappedValue)
         size.wrappedValue = 512
         XCTAssertEqual(size.wrappedValue, 224)
         XCTAssertEqual(storage.value.applicationPreferences.playbackCache.customMiB, 224)

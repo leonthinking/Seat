@@ -278,8 +278,14 @@ final class HomeAtmosphereTests: XCTestCase {
                 XCTAssertEqual(HomeShelfArtwork(outgoing: dark, incoming: white, progress: 1 - progress).dominant, expected)
             }
         }
-        XCTAssertEqual(HomeShelfArtwork(outgoing: black, incoming: blue, progress: 0.25).dominant, black)
-        XCTAssertEqual(HomeShelfArtwork(outgoing: black, incoming: blue, progress: 0.75).dominant, blue)
+        // SwiftUI may have set the final model value before the visible blend arrives.
+        let sameInk = HomeShelfArtwork(outgoing: black, incoming: blue, progress: 1)
+        XCTAssertEqual(sameInk.dominant(at: 0.49), black)
+        XCTAssertEqual(sameInk.dominant(at: 0.5), blue)
+        let disappearing = HomeShelfArtwork(outgoing: white, incoming: nil, progress: 1)
+        XCTAssertEqual(disappearing.dominant(at: 0.5), white)
+        XCTAssertNil(disappearing.dominant(at: 0.75))
+        XCTAssertNil(disappearing.dominant)
         XCTAssertNil(HomeShelfArtwork(progress: 0.5).dominant)
 
         // White A was the last accepted image. With missing B and incoming

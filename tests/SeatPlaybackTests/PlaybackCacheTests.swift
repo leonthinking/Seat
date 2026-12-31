@@ -3,6 +3,61 @@ import XCTest
 @testable import SeatPlayback
 
 final class PlaybackCacheTests: XCTestCase {
+    func testStartupScalesByConsumptionAndAvoidsWaitingOnHealthyOrPrimedStreams() throws {
+        func make(_ speed: Double = 1) throws -> PlaybackStartupBuffer {
+            try XCTUnwrap(PlaybackStartupBuffer(bitrate: 8_000_000, speed: speed, remaining: 900))
+        }
+        var fast = try make()
+        XCTAssertEqual(fast.decide(elapsed: 0, ahead: 0, bytes: 0, capacity: 64e6), .measure)
+        XCTAssertEqual(fast.decide(elapsed: 0.5, ahead: 0.2, bytes: 700_000, capacity: 64e6), .play)
+        var primed = try make()
+        XCTAssertEqual(primed.decide(elapsed: 0, ahead: 2, bytes: 200_000, capacity: 64e6), .play)
+        var normal = try make()
+        var double = try make(2)
+        for t in [0.0, 0.5, 1.0] {
+            let expected: PlaybackStartupBuffer.Decision = t == 1 ? .prebuffer : .measure
+            XCTAssertEqual(normal.decide(elapsed: t, ahead: t, bytes: t * 1e6, capacity: 64e6), expected)
+            XCTAssertEqual(double.decide(elapsed: t, ahead: t, bytes: t * 1e6, capacity: 64e6), expected)
+        }
+        XCTAssertEqual(normal.decide(elapsed: 2, ahead: 2, bytes: 2e6, capacity: 64e6), .play)
+        XCTAssertEqual(double.decide(elapsed: 2, ahead: 2, bytes: 2e6, capacity: 64e6), .prebuffer)
+        XCTAssertEqual(double.decide(elapsed: 3, ahead: 12, bytes: 3e6, capacity: 64e6), .play)
+
+        var weak = try make()
+        XCTAssertEqual(weak.decide(elapsed: 0, ahead: 0, bytes: 0, capacity: 64e6), .measure)
+        XCTAssertEqual(weak.decide(elapsed: 1, ahead: 0, bytes: 900_000, capacity: 64e6), .prebuffer)
+        XCTAssertEqual(weak.decide(elapsed: 2, ahead: 4.3, bytes: 1.8e6, capacity: 64e6), .prebuffer)
+        XCTAssertEqual(weak.decide(elapsed: 3, ahead: 4.5, bytes: 2.7e6, capacity: 64e6), .play)
+    }
+
+    func testStartupHasBoundedWaitForStaleMissingAndDiscontinuousPackets() throws {
+        for bad in [nil, 0, -1, .nan, .infinity] as [Double?] {
+            XCTAssertNil(PlaybackStartupBuffer(bitrate: bad, speed: 1, remaining: 120))
+            XCTAssertNil(PlaybackStartupBuffer(bitrate: 24e6, speed: 1, remaining: bad))
+        }
+        XCTAssertNil(PlaybackStartupBuffer(bitrate: 24e6, speed: 2, remaining: 24))
+        XCTAssertNil(PlaybackStartupBuffer(bitrate: 24e6, speed: .nan, remaining: 120))
+        var policy = try XCTUnwrap(PlaybackStartupBuffer(bitrate: 24e6, speed: 1, remaining: 900))
+        XCTAssertEqual(policy.decide(elapsed: 0, ahead: 0, bytes: 1e6, capacity: 64e6), .measure)
+        for bad in [nil, -1, .nan, .infinity] as [Double?] {
+            var missing = policy
+            XCTAssertEqual(missing.decide(elapsed: 1, ahead: bad, bytes: 2e6, capacity: 64e6), .play)
+            XCTAssertEqual(missing.decide(elapsed: 1, ahead: 0, bytes: bad, capacity: 64e6), .play)
+            XCTAssertEqual(missing.decide(elapsed: 1, ahead: 0, bytes: 2e6, capacity: bad), .play)
+        }
+        var stalled = policy
+        XCTAssertEqual(stalled.decide(elapsed: 1.5, ahead: 0, bytes: 1e6, capacity: 64e6), .play)
+        var reset = policy
+        XCTAssertEqual(reset.decide(elapsed: 1, ahead: 0, bytes: 999_999, capacity: 64e6), .play)
+        var full = policy
+        XCTAssertEqual(full.decide(elapsed: 1, ahead: 0, bytes: 1.95e6, capacity: 2e6), .play)
+        for t in 1...11 {
+            XCTAssertEqual(policy.decide(elapsed: Double(t), ahead: 0,
+                                         bytes: Double(t + 1) * 1e6, capacity: 64e6), .prebuffer)
+        }
+        XCTAssertEqual(policy.decide(elapsed: 12, ahead: 0, bytes: 13e6, capacity: 64e6), .play)
+    }
+
     func testRecoveryUsesOnlyTheIndexedPartOfOneBufferedWindow() {
         let window = PlaybackRecoveryWindow(start: 1, end: 8.95, cacheEnd: 15)
         for target in [9.001, 9.5, 11.75, 15] {
@@ -125,11 +180,9 @@ final class PlaybackCacheTests: XCTestCase {
         XCTAssertEqual(plan(146).mebibytes, 256)
     }
 
-    @MainActor
-    func testNetworkUnderrunExtendsActualReadAheadAndRecoveryKeepsPlaying() async throws {
-        _ = NSApplication.shared
+    private func streamingFixture() throws -> URL {
         let movie = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
-        defer { try? FileManager.default.removeItem(at: movie) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: movie) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
@@ -138,6 +191,46 @@ final class PlaybackCacheTests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         XCTAssertEqual(process.terminationStatus, 0)
+        return movie
+    }
+
+    @MainActor
+    func testStartupBypassesFixedLimitsOptOutPressureAndUnmeteredPlayback() async throws {
+        _ = NSApplication.shared
+        let movie = try streamingFixture()
+        let media = try Data(contentsOf: movie)
+        let relay = try PlaybackPreviewRelay(.interrupt(media, afterBytes: media.count / 14))
+        defer { relay.stop() }
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        func expectBypass() async throws {
+            try await engine.waitForStartupBuffer(estimatedBitrate: 8e6, shouldContinue: {
+                XCTFail("An ineligible source should not enter the startup loop")
+                return false
+            }, onWaiting: { XCTFail("Unexpected startup wait") })
+            XCTAssertTrue(engine.snapshot.paused)
+        }
+        try await engine.load(url: movie)
+        try await expectBypass()
+        try await engine.load(url: relay.url, inputByteCount: { relay.sentMediaBytes })
+        for mode in PlaybackCacheSettings.Mode.allCases {
+            var settings = PlaybackCacheSettings()
+            settings.mode = mode
+            settings.adaptiveStartup = mode != .smart
+            engine.updateCacheSettings(settings)
+            try await expectBypass()
+        }
+        engine.updateCacheSettings(.init())
+        engine.updateMemoryPressure(.warning)
+        try await expectBypass()
+        engine.updateMemoryPressure(.critical)
+        try await expectBypass()
+    }
+
+    @MainActor
+    func testNetworkUnderrunExtendsActualReadAheadAndRecoveryKeepsPlaying() async throws {
+        _ = NSApplication.shared
+        let movie = try streamingFixture()
         let media = try Data(contentsOf: movie)
         let relay = try PlaybackPreviewRelay(.interrupt(media, afterBytes: media.count / 14))
         defer { relay.stop() }

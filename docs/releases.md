@@ -17,28 +17,47 @@ version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' scripts/
 
 从 SeatSix 升级时先按 ⌘Q 完全退出旧版。再从 DMG 把 Seat 拖到“应用程序”，推出映像，然后打开安装的副本。从 SeatSix 升级时，确认新应用已正常启动，再移除旧应用副本。运行 `python3 scripts/test-release-decoder.py /Applications/Seat.app` 可用合成的 10 位 HEVC/AC-3 样片验证本机架构的包内解码、音频推进和定位。发布前也应在原生窗口验证首次启动、添加服务器和播放。版本号取自 `scripts/Info.plist` 中的 `CFBundleShortVersionString`。发布新版本时同时递增 `CFBundleVersion`，再执行 `python3 scripts/sync-version.py` 同步客户端和探针版本。
 
-## 发布到 GitHub
+## 公开 PR 合并前
 
-由仓库所有者在有硬件加速和图形桌面的 Apple Silicon Mac 上，对已推送至公开仓库的候选提交运行以下命令。它会在独立目录检出同一提交并执行完整的 `./scripts/test.sh`，再用已校验的发行 SDK 单独构建并运行播放回归，检查实际加载的 libmpv、起播与稳定帧率、定位和换轨静音。两轮通过后将日志的 SHA-256 写入该提交的 GitHub 状态。保留本机日志用于复核。
+公开改动在功能分支提交，通过 PR 进入 `main`。同一任务更新原 PR，禁止直接推送主分支。普通分支推送不重复触发托管构建。手动运行 `macOS` 可提前检查构建，但不能取得 PR 的合并资格。
+
+托管 Mac 在同一台 Apple Silicon 机器上使用两个独立目录。先构建系统播放器并验证协商和设置窗口，再安装 mpv/ffmpeg，执行服务接口、播放、Python 和集成入口测试。草稿 PR 可先跑托管检查。转为正式 PR 时，按 [GitHub 为 PR 生成的合并提交](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) 检查真机回归。[合并队列](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group)使用队列生成的新候选。
+
+1. 从 `physical-mac` 日志核对候选引用和完整 SHA。仓库所有者审查代码后，在独立、干净的公开仓库检出该引用。例如 PR 123 可用 `git fetch origin refs/pull/123/merge` 和 `git checkout --detach FETCH_HEAD`。确认 `git rev-parse HEAD` 与日志一致，再执行下方真机命令。功能分支末次提交不能替代合并候选。
+2. PR 和队列使用目标分支版本的核验脚本，只读核对当前候选上的所有者报告。工作流不会自动在个人 Mac 上执行 PR 代码。报告晚于等待时限时，确认 SHA 未变后重跑失败的核验及依赖任务。
+3. 目标分支的[规则集](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)要求经 PR 合并、基线为最新，并将下列检查限定为 GitHub Actions 提供。仅当四项都成功且候选未变化时合并。合并后核对主分支实际提交和检查结果。
+
+| 必需检查 | 验证内容 |
+| --- | --- |
+| `hosted-regression` | 两个托管阶段都通过 |
+| `system-player` | 沿用已有检查名，转发托管结果，无需第二台 Mac |
+| `physical-mac` | 当前合并候选的完整真机报告通过核验 |
+| `pr-full-regression` | 仅正式 PR 和队列可产生该结果，逐一核对前三项。失败、取消、跳过或缺失均不通过 |
+
+## 合并后复用完整回归
+
+普通合并会生成新的提交 SHA。先看主线的 [Main regression](../.github/workflows/main.yml) 摘要，避免立即启动第二轮真机测试。首次推送到 `main` 时，`merge-evidence` 只读核对以下证据。
+
+- GitHub 记录的[已合并 PR](https://docs.github.com/en/rest/commits/commits#list-pull-requests-associated-with-a-commit) 对应本次主线提交。候选和主线的 Git 根目录树相同，两个父提交按顺序都是合并前的主线和该 PR 的分支末次提交。
+- 该分支提交最新的 PR 工作流在合并前通过了全部四项检查。从同一轮工作流的[真机核验步骤](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)读取当时的 PR 引用和合并候选 SHA。只重跑失败作业时，同一次工作流保留的成功结果仍有效。
+- 候选上最新的仓库所有者报告通过，包含完整日志摘要，且核验后没有被新报告替代。主线新提交没有独立的真机报告。
+
+摘要显示 `Reused PR` 时，记录来源 PR、工作流、候选和主线 SHA、文件树及原始日志摘要。此时无需重新构建托管版本或再跑真机与发行 SDK，主线上不会复制一份所有者状态。合并后只认工作流的实际核验结果，不能将未执行的作业记为新一轮通过。
+
+摘要显示 `Full regression required` 时，工作流会调用原有完整检查。压缩合并、变基、证据不足和主动重跑全部作业都会走这条路径。按下方命令为主线实际 SHA 提供真机报告。PR、合并队列、手动运行和发行标签均不使用这项合并后复用。
+
+## 真机回归与发布到 GitHub
+
+由仓库所有者在有硬件加速和图形桌面的 Apple Silicon Mac 上，对已审查的公开候选提交运行以下命令。它会在独立目录检出同一提交并执行完整的 `./scripts/test.sh`，再用已校验的发行 SDK 单独构建并运行播放回归，检查实际加载的 libmpv、起播与稳定帧率、定位和换轨静音。两轮通过后将日志的 SHA-256 写入该提交的 GitHub 状态。保留本机日志用于复核。
 
 ```sh
 python3 scripts/mac-regression.py report leonthinking/Seat "$(git rev-parse HEAD)" > /tmp/seat-mac-regression.log
 shasum -a 256 /tmp/seat-mac-regression.log
 ```
 
-托管 Mac 在同一个 Apple Silicon runner 中先运行系统播放器构建、协商与设置窗口回归，再检出同一提交到独立目录，安装 mpv/ffmpeg，执行服务接口、应用逻辑、Python 与集成测试。两套目录隔离 SwiftPM、打包和运行时输出；两个阶段中的任一个失败都不能通过整个工作流。保留旧的 `system-player` 检查名称作为依赖 `hosted-regression` 的汇总门禁，它不是第二次 Mac 构建。
+保留命令重定向生成的原始标准输出，勿合入标准错误或改换行。日志中的 `SEAT_FULL_V1` 记录候选 SHA 及本次系统启动、工具链和运行配置的摘要，`SEAT_RELEASE_SDK_BEGIN_V1` 分隔发行 SDK 复验。缺少环境摘要时仍执行全部测试，结果只用于该提交的原有核验。GitHub 状态只包含整份日志的 SHA-256，原始日志留在本机。
 
-完整托管回归的触发点如下：
-
-| 事件 | 托管回归 | 真机状态核对 |
-| --- | --- | --- |
-| 普通分支 push（无 PR） | 不自动执行；可在 Actions 手动运行 `macOS` 工作流 | 否 |
-| PR 创建、重新打开或更新提交 | 一次 | 否 |
-| 主分支 push | 一次 | 是 |
-| `v*` 发行标签 push | 由 GitHub Release 调用同一 CI，避免另外触发一份相同 CI | 是 |
-| 手动运行 `macOS` 工作流 | 一次 | 否（不能替代真机门禁） |
-
-普通分支没有自动 CI 不代表已通过测试；合并前应以当前 PR 提交的完整 CI 成功为准，而不是等待被取消的重复分支 push 工作流。等主分支所有任务通过后，再为该提交创建版本标签。只有标签指向同一个提交时才可复用真机结果。
+等主线检查通过后再准备发行。发行标签和发布前的最终检查仍要求标签所指提交本身的所有者真机报告。若主线仅复用了 PR 证据，发版前先对该提交运行以上命令。已有同一 SHA 的有效真机报告可以直接使用。
 
 在公开源码仓库为通过测试的提交推送匹配的 `vX.Y.Z` 标签。GitHub Actions 在 Apple Silicon Mac 上从标签构建并挂载 DMG，复制应用后推出映像，启动安装的应用验证主窗口，并解码样片。验收通过后，工作流创建草稿，上传安装包、解码源码及两份校验文件，重新下载比对内容，再确认远端标签仍指向实际构建的提交后公开。上传中断时可重新运行工作流，继续同一提交创建的草稿。默认发布流程使用 ad-hoc 签名，下载页面会说明首次打开方式。
 

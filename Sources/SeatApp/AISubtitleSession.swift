@@ -17,6 +17,7 @@ struct AISubtitleFrame {
 
 struct AISubtitleSelection: Equatable {
     var transcribe = false
+    var preferTinyASR: Bool
     var translate: Bool
     private var subtitleSource: CaptionLanguage?
     private var audioSource: CaptionLanguage?
@@ -33,6 +34,7 @@ struct AISubtitleSelection: Equatable {
 
     init(defaults: ApplicationPreferences) {
         let options = defaults.aiSubtitles
+        preferTinyASR = options.preferTinyASR
         translate = options.translateByDefault
         target = options.destination(preferred: defaults.preferredSubtitleLanguage)
         preferQuality = options.preferQuality
@@ -48,6 +50,7 @@ struct SubtitleTranslationRequest: Equatable, Identifiable {
 /// Read ahead by a bounded amount. The overlap gives the recognizer a little
 /// context on either side, but each instant belongs to just one output window.
 struct SubtitleSpeechWindow: Equatable, Sendable {
+    let initial: Bool
     let start: Double
     let end: Double
     let readStart: Double
@@ -58,11 +61,14 @@ struct SubtitleSpeechWindow: Equatable, Sendable {
         let start = max(nextStart ?? 0, floor(position))
         guard start <= position + 8 else { return nil }
         let limit = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? .infinity
-        let end = min(start + 18, limit)
+        // After a seek we may start in the middle of a sentence. Trade a few
+        // seconds of lookahead for its beginning, still reading at most 20 s.
+        initial = nextStart == nil
+        readStart = max(0, start - (initial ? 4 : 1))
+        let end = min(start + 18, readStart + 19, limit)
         guard position < limit, end > start + 0.01 else { return nil }
         self.start = start
         self.end = end
-        readStart = max(0, start - 1)
         readDuration = min(end + 1, limit) - readStart
     }
 
@@ -76,9 +82,30 @@ struct SubtitleSpeechWindow: Equatable, Sendable {
     }
 }
 
+struct SubtitleSpeechRequest: Sendable {
+    let language: CaptionLanguage
+    let preferTinyASR: Bool
+
+    enum Engine { case tiny, system }
+
+    func engine(
+        tiny: (CaptionLanguage) async -> LocalSubtitleSpeech.Availability = { await TinySubtitleSpeech.shared.availability($0) },
+        system: (Locale) async -> LocalSubtitleSpeech.Availability = { await SubtitleResourceCheck.speech($0) }
+    ) async throws -> Engine {
+        if preferTinyASR, await tiny(language) == .installed { return .tiny }
+        switch await system(language.speechLocale) {
+        case .installed: return .system
+        case .unsupported: throw LocalSubtitleSpeech.Failure.unsupported
+        case .unavailable: throw LocalSubtitleSpeech.Failure.unavailable
+        case .downloadable: throw LocalSubtitleSpeech.Failure.needsModel
+        case .downloading: throw LocalSubtitleSpeech.Failure.downloading
+        }
+    }
+}
+
 @MainActor
 final class AISubtitleSession: ObservableObject {
-    typealias Recognize = @Sendable (URL, Int, SubtitleSpeechWindow, Locale) async throws -> [LocalSubtitleSpeech.Cue]
+    typealias Recognize = @Sendable (URL, Int, SubtitleSpeechWindow, SubtitleSpeechRequest) async throws -> [LocalSubtitleSpeech.Cue]
     typealias CheckTranslation = @Sendable (SubtitleLanguagePair) async -> SubtitleLanguagePair.Availability
 
     @Published private(set) var selection: AISubtitleSelection
@@ -98,6 +125,7 @@ final class AISubtitleSession: ObservableObject {
     private var epoch: UInt64 = 0
 
     private var speechTask: Task<Void, Never>?
+    private var packObserver: AnyCancellable?
     private var cues: [LocalSubtitleSpeech.Cue] = []
     private var nextWindowStart: Double?
     private var failedWindows = 0
@@ -114,13 +142,16 @@ final class AISubtitleSession: ObservableObject {
 
     init(defaults: ApplicationPreferences,
          recognize: @escaping Recognize = {
-             try await AISubtitleSession.recognizeAudio($0, trackID: $1, window: $2, locale: $3)
+             try await AISubtitleSession.recognizeAudio($0, trackID: $1, window: $2, request: $3)
          },
          checkTranslation: @escaping CheckTranslation = { await $0.availability() }) {
         selection = AISubtitleSelection(defaults: defaults)
         fallback = defaults.aiSubtitles.fallbackLanguage
         self.recognize = recognize
         self.checkTranslation = checkTranslation
+        packObserver = TinySpeechDownloads.shared.installed.sink { [weak self] pack in
+            self?.speechPackInstalled(pack)
+        }
     }
 
     deinit {
@@ -139,6 +170,7 @@ final class AISubtitleSession: ObservableObject {
     func configure(_ value: AISubtitleSelection) {
         guard !closed, value != selection else { return }
         let restartSpeech = selection.transcribe != value.transcribe || selection.source != value.source
+            || selection.preferTinyASR != value.preferTinyASR
         selection = value
         if !value.enabled { suspend(); return }
         resetTranslation()
@@ -156,6 +188,15 @@ final class AISubtitleSession: ObservableObject {
     func retry() {
         guard !closed else { return }
         if speechProblem != nil { resetSpeech() }
+        resetTranslation()
+        render()
+    }
+
+    func speechPackInstalled(_ pack: TinySpeechAsset) {
+        guard !closed, selection.transcribe, selection.preferTinyASR, frame != nil,
+              let language = selection.source ?? declared.resolved(fallback: fallback),
+              TinySpeechAsset.pack(for: language) == pack else { return }
+        resetSpeech()
         resetTranslation()
         render()
     }
@@ -331,9 +372,10 @@ final class AISubtitleSession: ObservableObject {
         canResumeSpeech = false
         if position >= window.start { preparingSpeech = true }
         let generation = epoch
+        let request = SubtitleSpeechRequest(language: language, preferTinyASR: selection.preferTinyASR)
         speechTask = Task { [weak self, recognize] in
             do {
-                let results = try await recognize(url, trackID, window, language.speechLocale)
+                let results = try await recognize(url, trackID, window, request)
                 guard !Task.isCancelled, let self, self.epoch == generation else { return }
                 self.cues.removeAll { $0.end <= window.start - 10 }
                 self.cues.append(contentsOf: window.absolute(results))
@@ -374,18 +416,15 @@ final class AISubtitleSession: ObservableObject {
     }
 
     private nonisolated static func recognizeAudio(_ url: URL, trackID: Int, window: SubtitleSpeechWindow,
-                                                   locale: Locale) async throws -> [LocalSubtitleSpeech.Cue] {
-        switch await SubtitleResourceCheck.speech(locale) {
-        case .installed: break
-        case .unsupported: throw LocalSubtitleSpeech.Failure.unsupported
-        case .unavailable: throw LocalSubtitleSpeech.Failure.unavailable
-        case .downloadable: throw LocalSubtitleSpeech.Failure.needsModel
-        case .downloading: throw LocalSubtitleSpeech.Failure.downloading
-        }
+                                                   request: SubtitleSpeechRequest) async throws -> [LocalSubtitleSpeech.Cue] {
+        let engine = try await request.engine()
         try Task.checkCancellation()
         let pcm = try await SubtitleAudioExtractor.samples(from: url, audioTrackID: trackID,
                                                            start: window.readStart, duration: window.readDuration)
         try Task.checkCancellation()
-        return try await LocalSubtitleSpeech.transcribe(pcm: pcm, locale: locale)
+        switch engine {
+        case .tiny: return try await TinySubtitleSpeech.shared.transcribe(pcm, language: request.language, window: window)
+        case .system: return try await LocalSubtitleSpeech.transcribe(pcm: pcm, locale: request.language.speechLocale)
+        }
     }
 }

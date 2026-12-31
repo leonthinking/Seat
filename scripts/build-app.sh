@@ -107,13 +107,15 @@ build_app() {
   trap 'exit 130' INT
   mkdir -p "$staging_app/Contents/MacOS" "$staging_app/Contents/Resources"
   args=(-c "$configuration" --arch arm64)
+  scratch="$PWD/.build"
   build_args=(--disable-sandbox --product Seat)
   # Swift Build can otherwise record the deployment target as the SDK and
   # opt AppKit into the older appearance. Give Clang the same SDK at link time.
   macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
   build_args+=(-Xswiftc -Xclang-linker -Xswiftc -isysroot -Xswiftc -Xclang-linker -Xswiftc "$macos_sdk")
   if [[ "$distribution" == true ]]; then
-    args+=(--scratch-path "$PWD/.build/$signing_mode")
+    scratch="$scratch/$signing_mode"
+    args+=(--scratch-path "$scratch")
     build_args+=(-Xswiftc -file-prefix-map -Xswiftc "$PWD=." -Xcc "-ffile-prefix-map=$PWD=." -Xlinker -S)
   fi
   swift build "${args[@]}" "${build_args[@]}"
@@ -133,6 +135,11 @@ build_app() {
   else
     cp -R "$bin_path/Seat_SeatApp.bundle" "$staging_app/Contents/Resources/"
   fi
+  tiny="$scratch/checkouts/TinyASRSwift"
+  tiny_notices="$staging_app/Contents/Resources/TinyASRNotices"
+  mkdir -p "$tiny_notices/ThirdParty"
+  cp "$tiny/LICENSE" "$tiny/NOTICE" docs/Silero-VAD-LICENSE "$tiny_notices/"
+  cp -R "$tiny/ThirdParty/Rust" "$tiny_notices/ThirdParty/"
   /bin/bash scripts/build-icon.sh icon/Seat.png "$staging_root" "$staging_app/Contents/Resources/Seat.icns"
   cp scripts/Info.plist "$staging_app/Contents/Info.plist"
   /bin/bash scripts/build-app-colors.sh "$staging_app"

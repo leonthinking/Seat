@@ -1,7 +1,9 @@
 .github/workflows/ci.yml
+.github/workflows/main.yml
 .github/workflows/release.yml
 .gitignore
 LICENSE
+Package.resolved
 Package.swift
 README.en.md
 README.md
@@ -94,6 +96,7 @@ Sources/SeatApp/SettingsView.swift
 Sources/SeatApp/ShelfRefreshSkeleton.swift
 Sources/SeatApp/SidebarLayout.swift
 Sources/SeatApp/SidebarToolbarLeadingLayout.swift
+Sources/SeatApp/TinySubtitleSpeech.swift
 Sources/SeatApp/ToolbarRefreshCover.swift
 Sources/SeatApp/ToolbarSourcePicker.swift
 Sources/SeatApp/TrackLanguagePolicy.swift
@@ -138,6 +141,7 @@ Sources/SeatProbe/ServerProbe.swift
 Sources/SeatProbe/SubtitleSettingsProbe.swift
 Sources/SeatProbe/TrackProbe.swift
 Sources/SeatProbe/UserStateProbe.swift
+docs/Silero-VAD-LICENSE
 docs/decoder-sources.md
 docs/media-servers.en.md
 docs/media-servers.md
@@ -261,6 +265,7 @@ tests/SeatAppTests/SettingsViewTests.swift
 tests/SeatAppTests/ShelfRefreshSkeletonTests.swift
 tests/SeatAppTests/SidebarLayoutTests.swift
 tests/SeatAppTests/SidebarToolbarLeadingLayoutTests.swift
+tests/SeatAppTests/TinySubtitleSpeechTests.swift
 tests/SeatAppTests/ToolbarSourcePickerTests.swift
 tests/SeatAppTests/TrackLanguagePolicyTests.swift
 tests/SeatAppTests/UserStateModelTests.swift
@@ -286,6 +291,7 @@ tests/SeatCoreTests/UserStateMutationTests.swift
 tests/SeatPlaybackTests/LocalChapterTests.swift
 tests/SeatPlaybackTests/LocalPlaybackEngineTests.swift
 tests/SeatPlaybackTests/MediaAdjustmentTests.swift
+tests/SeatPlaybackTests/MediaReferenceIsolationTests.swift
 tests/SeatPlaybackTests/PlaybackCacheTests.swift
 tests/SeatPlaybackTests/PlaybackPreviewSessionTests.swift
 tests/SeatPlaybackTests/PlaybackRateTests.swift

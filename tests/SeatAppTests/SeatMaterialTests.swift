@@ -2,48 +2,21 @@ import XCTest
 @testable import SeatApp
 
 final class SeatMaterialTests: XCTestCase {
-    func testPlatformFallbackDoesNotRequireLiquidGlassOnOlderMacs() {
-        XCTAssertEqual(policy(supportsGlass: true).surface, .liquidGlass)
-        XCTAssertEqual(policy(supportsGlass: false).surface, .material)
-        XCTAssertTrue(policy(supportsGlass: true).allowsInteractiveGlass)
-        XCTAssertFalse(policy(supportsGlass: false).allowsInteractiveGlass)
-    }
-
-    func testReadabilityPreferencesOverrideBothKindsOfTranslucency() {
-        for supportsGlass in [true, false] {
-            for reduceMotion in [true, false] {
-                XCTAssertEqual(policy(supportsGlass: supportsGlass, reduceTransparency: true, reduceMotion: reduceMotion).surface, .opaque)
-                let highContrast = policy(supportsGlass: supportsGlass, increasedContrast: true, reduceMotion: reduceMotion)
-                XCTAssertEqual(highContrast.surface, .opaque)
-                XCTAssertTrue(highContrast.emphasizesBoundary)
-                XCTAssertEqual(policy(supportsGlass: supportsGlass, reduceTransparency: true,
-                                      increasedContrast: true, reduceMotion: reduceMotion).surface, .opaque)
-            }
-        }
-    }
-
-    func testReducedMotionDisablesAnimationWithoutDiscardingReadableSurfaceChoice() {
-        for supportsGlass in [true, false] {
-            for reduceTransparency in [true, false] {
-                for increasedContrast in [true, false] {
-                    let normal = policy(supportsGlass: supportsGlass, reduceTransparency: reduceTransparency,
-                                        increasedContrast: increasedContrast)
-                    let reduced = policy(supportsGlass: supportsGlass, reduceTransparency: reduceTransparency,
-                                         increasedContrast: increasedContrast, reduceMotion: true)
-                    XCTAssertTrue(normal.allowsAnimation)
-                    XCTAssertFalse(reduced.allowsAnimation)
-                    XCTAssertFalse(reduced.allowsInteractiveGlass)
-                    XCTAssertEqual(normal.allowsInteractiveGlass, supportsGlass && !reduceTransparency && !increasedContrast)
-                    XCTAssertEqual(normal.surface, reduced.surface)
-                    XCTAssertEqual(normal.emphasizesBoundary, reduced.emphasizesBoundary)
+    func testGlassFallbackAndAccessibilityKeepSurfaceAndMotionIndependent() {
+        for supportsGlass in [false, true] {
+            let standard: SeatMaterialPolicy.Surface = supportsGlass ? .liquidGlass : .material
+            for (opaque, contrast, expected) in [(false, false, standard), (true, false, .opaque),
+                                                  (false, true, .opaque), (true, true, .opaque)] {
+                for reduced in [false, true] {
+                    let value = SeatMaterialPolicy(supportsLiquidGlass: supportsGlass, reduceTransparency: opaque,
+                                                   increasedContrast: contrast, reduceMotion: reduced)
+                    let context = "glass=\(supportsGlass), opaque=\(opaque), contrast=\(contrast), reduced=\(reduced)"
+                    XCTAssertEqual(value.surface, expected, context)
+                    XCTAssertEqual(value.emphasizesBoundary, contrast, context)
+                    XCTAssertEqual(value.allowsAnimation, !reduced, context)
+                    XCTAssertEqual(value.allowsInteractiveGlass, expected == .liquidGlass && !reduced, context)
                 }
             }
         }
-    }
-
-    private func policy(supportsGlass: Bool, reduceTransparency: Bool = false,
-                        increasedContrast: Bool = false, reduceMotion: Bool = false) -> SeatMaterialPolicy {
-        SeatMaterialPolicy(supportsLiquidGlass: supportsGlass, reduceTransparency: reduceTransparency,
-                              increasedContrast: increasedContrast, reduceMotion: reduceMotion)
     }
 }

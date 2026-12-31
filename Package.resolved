@@ -1,0 +1,13 @@
+{
+  "pins" : [
+    {
+      "identity" : "tinyasrswift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/cayde-6/TinyASRSwift.git",
+      "state" : {
+        "revision" : "f85bf5ba860e70cf0ba51b54688661e005a03873"
+      }
+    }
+  ],
+  "version" : 2
+}

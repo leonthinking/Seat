@@ -49,6 +49,7 @@ final class AISubtitleSessionTests: XCTestCase {
         let legacy = try decoder.decode(ApplicationPreferences.self, from: Data(#"{"preferredSubtitleLanguage":"japanese"}"#.utf8))
         let selection = AISubtitleSelection(defaults: legacy)
         XCTAssertFalse(selection.enabled)
+        XCTAssertTrue(selection.preferTinyASR)
         XCTAssertEqual(selection.target, .japanese)
         let broken = Data(#"{"posterSize":"large","aiSubtitles":{"translateByDefault":"yes","target":"zz","fallbackLanguage":"de","preferQuality":true}}"#.utf8)
         var saved = try decoder.decode(ApplicationPreferences.self, from: broken)
@@ -59,13 +60,16 @@ final class AISubtitleSessionTests: XCTestCase {
         XCTAssertTrue(saved.aiSubtitles.preferQuality)
         saved.aiSubtitles.target = .traditional
         saved.aiSubtitles.translateByDefault = true
+        saved.aiSubtitles.preferTinyASR = false
         let roundTrip = try decoder.decode(ApplicationPreferences.self, from: JSONEncoder().encode(saved))
         XCTAssertEqual(saved, roundTrip)
         var local = AISubtitleSelection(defaults: saved)
+        local.preferTinyASR = true
         local.transcribe = true
         local.source = .french
         local.target = .english
         let fresh = AISubtitleSelection(defaults: saved)
+        XCTAssertFalse(fresh.preferTinyASR)
         XCTAssertFalse(fresh.transcribe)
         XCTAssertNil(fresh.source)
         XCTAssertEqual(fresh.target, .traditional)
@@ -332,10 +336,46 @@ final class AISubtitleSessionTests: XCTestCase {
         XCTAssertNil(value.translatedText)
     }
 
+    func testInstallAndEngineChangeReplacePausedSpeechAndRejectLateResults() async throws {
+        let pending = PendingRecognition()
+        let value = session { _, track, window, request in
+            await pending.recognize(track: track, start: window.start,
+                                    language: request.preferTinyASR ? "preferred" : "system")
+        }
+        var options = value.selection
+        options.target = .simplified
+        options.transcribe = true
+        value.configure(options)
+        value.consume(.init(seconds: 1, audio: audio))
+        try await eventually { await pending.count == 1 }
+        await pending.finish(0, text: "Before installation")
+        let previous = try await request(value)
+        value.speechPackInstalled(.pack(for: .french))
+        XCTAssertEqual(value.speechText, "Before installation")
+        // The English pack can also be installed via the Russian entry in Settings.
+        value.speechPackInstalled(.pack(for: .russian))
+        XCTAssertNil(value.speechText)
+        value.finish(previous, result: "过期")
+        XCTAssertNil(value.translatedText)
+        try await eventually { await pending.count == 2 }
+        options.preferTinyASR = false
+        value.configure(options)
+        try await eventually { await pending.count == 3 }
+        await pending.finish(2, text: "System")
+        try await eventually { value.speechText == "System" }
+        await pending.finish(1, text: "Late")
+        value.speechPackInstalled(.pack(for: .english))
+        try await Task.sleep(for: .milliseconds(20))
+        let calls = await pending.calls
+        XCTAssertEqual(calls, ["1-1-preferred", "1-1-preferred", "1-1-system"])
+        XCTAssertEqual(value.speechText, "System")
+        value.stop()
+    }
+
     func testDelayedSpeechAfterTrackSwitchSeekAndCloseIsRejected() async throws {
         let pending = PendingRecognition()
-        let value = session { _, track, window, locale in
-            await pending.recognize(track: track, start: window.start, language: locale.identifier)
+        let value = session { _, track, window, speech in
+            await pending.recognize(track: track, start: window.start, language: speech.language.speechLocale.identifier)
         }
         var selection = value.selection
         selection.transcribe = true
@@ -388,8 +428,8 @@ final class AISubtitleSessionTests: XCTestCase {
 
     func testSlowPrefetchBecomesVisibleOnlyWhenPlaybackReachesItsWindow() async throws {
         let pending = PendingRecognition()
-        let value = session { _, track, window, locale in
-            await pending.recognize(track: track, start: window.start, language: locale.identifier)
+        let value = session { _, track, window, speech in
+            await pending.recognize(track: track, start: window.start, language: speech.language.speechLocale.identifier)
         }
         var options = value.selection
         options.transcribe = true
