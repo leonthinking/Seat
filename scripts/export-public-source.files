@@ -292,6 +292,7 @@ tests/SeatCoreTests/UserStateMutationTests.swift
 tests/SeatPlaybackTests/LocalChapterTests.swift
 tests/SeatPlaybackTests/LocalPlaybackEngineTests.swift
 tests/SeatPlaybackTests/MediaAdjustmentTests.swift
+tests/SeatPlaybackTests/MediaReferenceIsolationTests.swift
 tests/SeatPlaybackTests/PlaybackCacheTests.swift
 tests/SeatPlaybackTests/PlaybackPreviewSessionTests.swift
 tests/SeatPlaybackTests/PlaybackRateTests.swift

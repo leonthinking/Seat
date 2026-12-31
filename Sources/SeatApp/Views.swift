@@ -696,7 +696,7 @@ struct SeatRootView: View {
         target.goForward = goForward
         target.toggleSidebar = toggleSidebar
         let compact = rootBounds.width > 0 && rootBounds.width < SidebarLayout.rightContentMin + SidebarLayout.minWidth
-        return .init(canRefresh: navigationAllowed && model.connection != nil && !model.userStateBusy && !model.isToolbarRefreshing,
+        return .init(canRefresh: navigationAllowed && !refreshDisabled,
               canSearch: navigation.canSearch(model: model), canGoBack: navigationAllowed && model.canNavigateBack,
               canGoForward: navigationAllowed && model.canNavigateForward,
               canToggleSidebar: navigationAllowed && !compact, sidebarVisible: !sidebarCollapsed && !compact,
@@ -1019,12 +1019,21 @@ struct SeatRootView: View {
                        page.isSearchableList, page != .continuing {
                         displayModeButton(for: page.rawValue)
                     }
-                    toolbarButton("刷新媒体库", symbol: "arrow.clockwise", action: model.refreshFromToolbar)
-                        .disabled(model.connection == nil || model.isToolbarRefreshing || model.userStateBusy)
-                        .focused($toolbarFocused)
-                        .help("刷新媒体库（⌘R）")
-                        .accessibilityIdentifier("toolbar-refresh")
-                        .background(SeatSidebarGeometry(id: "toolbar-refresh"))
+                    if showsHomeSearchButton {
+                        toolbarButton(searchActionTitle, symbol: "magnifyingglass", action: requestSearch)
+                            .disabled(!navigation.canSearch(model: model))
+                            .focused($toolbarFocused)
+                            .help("搜索当前片库（⌘F）")
+                            .accessibilityIdentifier("toolbar-search")
+                            .background(SeatSidebarGeometry(id: "toolbar-search"))
+                    } else {
+                        toolbarButton("刷新媒体库", symbol: "arrow.clockwise", action: model.refreshFromToolbar)
+                            .disabled(refreshDisabled)
+                            .focused($toolbarFocused)
+                            .help("刷新媒体库（⌘R）")
+                            .accessibilityIdentifier("toolbar-refresh")
+                            .background(SeatSidebarGeometry(id: "toolbar-refresh"))
+                    }
                     if inlineSearch {
                         librarySearchField.disabled(!model.hasSearchableLibrary)
                     } else {
@@ -1104,11 +1113,23 @@ struct SeatRootView: View {
             .background(SeatSidebarGeometry(id: "search-cancel"))
     }
 
+    private var showsHomeSearchButton: Bool { showsHomeLibraryPicker && model.browseLevel == .root }
+
+    private var refreshDisabled: Bool {
+        model.connection == nil || model.isToolbarRefreshing || model.userStateBusy
+    }
+
     private var moreMenu: some View {
         Menu {
-            Button(searchActionTitle, systemImage: "magnifyingglass", action: requestSearch)
-                .disabled(!navigation.canSearch(model: model))
-                .accessibilityIdentifier("toolbar-search")
+            if showsHomeSearchButton {
+                Button("刷新媒体库", systemImage: "arrow.clockwise", action: model.refreshFromToolbar)
+                    .disabled(refreshDisabled)
+                    .accessibilityIdentifier("toolbar-refresh")
+            } else {
+                Button(searchActionTitle, systemImage: "magnifyingglass", action: requestSearch)
+                    .disabled(!navigation.canSearch(model: model))
+                    .accessibilityIdentifier("toolbar-search")
+            }
             if model.hasForwardDestination {
                 Button("前进", systemImage: "chevron.forward", action: goForward)
                     .disabled(!model.canNavigateForward)

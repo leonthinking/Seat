@@ -72,19 +72,20 @@ struct DetailVersionMenuLabel: View {
 /// Only a selected, still-valid cut may advertise technical facts in the header.
 /// A generic movie stream can describe a completely different version.
 struct DetailHeroFacts {
-    let headline: [String]
+    let film: MediaItem
+    var headline: [String] { MediaDetailInformation.headline(film) }
     let format: [String]
 
     init(item: MediaItem, selectedID: String) {
         guard let index = MediaDetailInformation.versionIndex(id: selectedID, sources: item.mediaSources) else {
-            headline = MediaDetailInformation.headline(item)
+            film = item
             format = []
             return
         }
         let source = item.mediaSources[index]
         var film = item
         if let ticks = source.runTimeTicks, ticks > 0 { film.runTimeTicks = ticks }
-        headline = MediaDetailInformation.headline(film)
+        self.film = film
         let video = MediaDetailInformation.streams(item: item, source: source).first { $0.type == "Video" }
         var values: [String] = []
         if let size = source.size, size > 0 {
@@ -263,12 +264,13 @@ struct MediaDetailView: View {
             }
             .modifier(FilmHeroSupportingCopy(detail: true))
             VStack(alignment: .leading, spacing: 8) {
-                metadata
+                metadata(cinematic: true)
                 if item.isPlayable { playbackNotes }
-                overview
+                overview(cinematic: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .modifier(FilmHeroSupportingCopy(detail: true))
+            // Keep the targets measured by the moving fields stationary.
+            .modifier(FilmHeroSupportingCopy(detail: true, slide: 0))
         }
         .background(BrowseNavigationFrame(id: "detail-hero-info"))
     }
@@ -286,21 +288,21 @@ struct MediaDetailView: View {
                 .accessibilityLabel("\(item.name) 海报")
             VStack(alignment: .leading, spacing: 10) {
                 heading(width: width, cinematic: false)
-                metadata
+                metadata(cinematic: false)
                 playbackActions
                 if item.isPlayable { playbackNotes }
                 userStateActions
-                overview
+                overview(cinematic: false)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private var overview: some View {
+    private func overview(cinematic: Bool) -> some View {
         MediaOverviewView(connection: model.connection, item: item,
                           hideUnwatched: model.applicationPreferences.hideUnwatchedEpisodeOverview,
                           expanded: Binding(get: { overviewExpanded }, set: { overviewExpanded = $0 }),
-                          isLoading: model.isLoadingPresentedDetailMetadata)
+                          isLoading: model.isLoadingPresentedDetailMetadata, cinematic: cinematic)
             .frame(maxWidth: 800, alignment: .leading)
             .shelfRefreshRegion()
     }
@@ -335,9 +337,18 @@ struct MediaDetailView: View {
         }
     }
 
-    @ViewBuilder private var metadata: some View {
+    @ViewBuilder private func metadata(cinematic: Bool) -> some View {
         let facts = DetailHeroFacts(item: item, selectedID: selectedSourceID)
-        if !facts.headline.isEmpty {
+        if cinematic {
+            FilmHeroMetadata(item: facts.film, isLight: artwork.appearance.isLight, detail: true)
+                .background(SeatSidebarGeometry(id: "detail-hero-metadata"))
+            let classifications = MediaDetailInformation.classifications(item)
+            if !classifications.isEmpty {
+                Text(classifications.joined(separator: "   ·   "))
+                    .font(.system(size: 13, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else if !facts.headline.isEmpty {
             Text(facts.headline.joined(separator: "   ·   "))
                 .font(.system(size: 13, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)

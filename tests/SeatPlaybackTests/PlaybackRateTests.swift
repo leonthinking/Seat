@@ -72,12 +72,17 @@ final class PlaybackRateTests: XCTestCase {
     // burst of late updates can never make this assertion pass.
     private func checkRenderingWhileBusy(_ engine: LocalPlaybackEngine,
                                           file: StaticString = #filePath, line: UInt = #line) {
+        let firstSwap = engine.completedWindowSwaps
+        let started = ProcessInfo.processInfo.systemUptime
         let first = engine.renderedFrameCount
         Thread.sleep(forTimeInterval: 0.34)
         let delivered = engine.renderedFrameCount - first
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        let swaps = engine.completedWindowSwaps - firstSwap
         print("Rendered \(delivered) frames while the main thread was occupied at line \(line)")
         XCTAssertGreaterThanOrEqual(delivered, 15,
-                                    "Video delivery waited for the UI thread", file: file, line: line)
+                                    "Video delivery waited for the UI thread. Elapsed \(elapsed)s, swaps \(swaps), attached \(engine.videoView.window != nil), visible \(engine.videoView.window?.occlusionState.contains(.visible) ?? false), \(playbackEvidence(engine.snapshot))",
+                                    file: file, line: line)
     }
 
     func testVideoKeepsRenderingWhileMainThreadIsBusyWithAndWithoutWindow() async throws {
@@ -296,6 +301,10 @@ final class PlaybackRateTests: XCTestCase {
         XCTAssertEqual(engine.pendingTrackCommandCount, 0)
     }
 
+    private func playbackEvidence(_ s: LocalPlaybackSnapshot) -> String {
+        "videoPTS=\(s.seconds), audioPTS=\(String(describing: s.audioPTS)), drops=\(String(describing: s.statistics?.outputDrops)), decoderDrops=\(String(describing: s.statistics?.decoderDrops)), paused=\(s.paused), buffering=\(s.buffering), seeking=\(s.seeking), failure=\(String(describing: s.failure))"
+    }
+
     func testFlushDuringPauseOnlyResyncsARealJumpAfterResume() async throws {
         let movie = try outputFixture()
         let other = AVSampleBufferAudioRenderer()
@@ -311,6 +320,9 @@ final class PlaybackRateTests: XCTestCase {
             engine.pause()
             try await Task.sleep(for: .milliseconds(250))
             let position = engine.snapshot.seconds
+            let beforePauseFlush = engine.snapshot
+            var resetCount = 0
+            var lastDrops = beforePauseFlush.statistics?.outputDrops
             var peakLead = 0.0
             var sawReset = false
             var resume: TimeInterval?
@@ -319,6 +331,9 @@ final class PlaybackRateTests: XCTestCase {
                 let elapsed = resume.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
                 peakLead = max(peakLead, state.seconds - position - elapsed)
                 if state.seeking || state.statistics == nil { sawReset = true }
+                let drops = state.statistics?.outputDrops
+                if let lastDrops, drops == nil || (drops ?? lastDrops) < lastDrops { resetCount += 1 }
+                lastDrops = drops
             }
             NotificationCenter.default.post(name: .AVSampleBufferAudioRendererWasFlushedAutomatically, object: target)
             // Pausing can outlast the normal notification window.
@@ -326,6 +341,7 @@ final class PlaybackRateTests: XCTestCase {
             XCTAssertTrue(engine.snapshot.paused)
             XCTAssertEqual(engine.snapshot.seconds, position, accuracy: 0.05)
             XCTAssertFalse(sawReset)
+            let beforeResume = engine.snapshot
             let start = ProcessInfo.processInfo.systemUptime
             resume = start
             engine.play()
@@ -337,7 +353,8 @@ final class PlaybackRateTests: XCTestCase {
             XCTAssertLessThan(peakLead, 0.35)
             XCTAssertEqual(state.seconds - position, elapsed, accuracy: 0.35)
             XCTAssertEqual(try XCTUnwrap(state.audioPTS), state.seconds, accuracy: 0.15)
-            XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10)
+            XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10,
+                              "Flush own renderer=\(target === renderer), elapsed=\(elapsed), peakLead=\(peakLead), sawReset=\(sawReset), observed counter resets=\(resetCount); before flush [\(playbackEvidence(beforePauseFlush))]; before resume [\(playbackEvidence(beforeResume))]; after resume [\(playbackEvidence(state))]")
             XCTAssertFalse(state.paused || state.seeking || state.buffering || state.ended)
             XCTAssertNil(state.failure)
         }
@@ -364,6 +381,16 @@ final class PlaybackRateTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.statistics?.inputBytesPerSecond, 0)
         let start = ProcessInfo.processInfo.systemUptime
         let firstFrame = engine.renderedFrameCount
+        let beforeResume = engine.snapshot
+        var resetCount = 0
+        var lastDrops = beforeResume.statistics?.outputDrops
+        engine.onChange = { [weak engine] in
+            guard let state = engine?.snapshot else { return }
+            let drops = state.statistics?.outputDrops
+            if let lastDrops, drops == nil || (drops ?? lastDrops) < lastDrops { resetCount += 1 }
+            lastDrops = drops
+        }
+        defer { engine.onChange = nil }
         relay.resumeInput()
         try await Task.sleep(for: .seconds(2))
         let elapsed = ProcessInfo.processInfo.systemUptime - start
@@ -371,7 +398,8 @@ final class PlaybackRateTests: XCTestCase {
         XCTAssertEqual(state.seconds - anchor, elapsed, accuracy: 0.45)
         XCTAssertEqual(try XCTUnwrap(state.audioPTS), state.seconds, accuracy: 0.15)
         XCTAssertGreaterThan(Double(engine.renderedFrameCount - firstFrame) / elapsed, 40)
-        XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10)
+        XCTAssertLessThan(try XCTUnwrap(state.statistics?.outputDrops), 10,
+                          "Cache resume elapsed=\(elapsed), frames=\(engine.renderedFrameCount-firstFrame), observed counter resets=\(resetCount); before [\(playbackEvidence(beforeResume))]; after [\(playbackEvidence(state))]")
         XCTAssertFalse(state.paused || state.buffering || state.seeking)
         XCTAssertNil(state.failure)
     }
