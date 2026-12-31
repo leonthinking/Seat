@@ -7071,9 +7071,14 @@ final class BrowseViewLayoutTests: XCTestCase {
 
     @MainActor
     private func heroInk(_ rect: CGRect, in view: NSView) throws -> HeroInk {
-        var region = rect.integral
-        XCTAssertTrue(view.bounds.contains(region), "Moving text left the viewport: \(rect)")
+        // Keep the original viewport assertion. Align the actual sample to
+        // backing pixels, not whole logical points: on a Retina window, a
+        // half-point translation is an exact pixel, and rect.integral would
+        // add an alternating left padding pixel to otherwise identical ink.
+        XCTAssertTrue(view.bounds.contains(rect.integral), "Moving text left the viewport: \(rect)")
+        var region = rect
         if !view.isFlipped { region.origin.y = view.bounds.height - region.maxY }
+        region = view.convertFromBacking(view.convertToBacking(region).integral)
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: region))
         view.cacheDisplay(in: region, to: bitmap)
         return HeroInk(width: bitmap.pixelsWide, height: bitmap.pixelsHigh,
