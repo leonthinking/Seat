@@ -67,6 +67,7 @@ Sources/SeatApp/PlaybackEpisodeSkipSettings.swift
 Sources/SeatApp/PlaybackFrameExport.swift
 Sources/SeatApp/PlaybackInformationView.swift
 Sources/SeatApp/PlaybackInteraction.swift
+Sources/SeatApp/PlaybackNowPlaying.swift
 Sources/SeatApp/PlaybackPictureInPicture.swift
 Sources/SeatApp/PlaybackPreferences.swift
 Sources/SeatApp/PlaybackPreviewBubble.swift

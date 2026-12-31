@@ -8,22 +8,27 @@ struct PlaybackMinimizePausePolicy {
     private(set) var requiresExplicitResume = false
 
     init(enabled: Bool = false) { self.enabled = enabled }
-    var blocksExplicitPlayback: Bool { enabled && isMiniaturized }
-    var blocksAutomaticPlayback: Bool { requiresExplicitResume || blocksExplicitPlayback }
+    var blocksExplicitPlayback: Bool { enabled && isMiniaturized && requiresExplicitResume }
+    var blocksAutomaticPlayback: Bool { requiresExplicitResume }
 
     mutating func update(enabled: Bool) {
+        guard self.enabled != enabled else { return }
         self.enabled = enabled
-        if blocksExplicitPlayback { requiresExplicitResume = true }
+        if enabled && isMiniaturized { requiresExplicitResume = true }
     }
     mutating func setMiniaturized(_ value: Bool) {
+        guard isMiniaturized != value else { return }
         isMiniaturized = value
-        if blocksExplicitPlayback { requiresExplicitResume = true }
+        if enabled && value { requiresExplicitResume = true }
     }
     mutating func inheritPause(from previous: Self) {
+        isMiniaturized = previous.isMiniaturized
         requiresExplicitResume = requiresExplicitResume || previous.requiresExplicitResume
     }
-    @discardableResult mutating func requestExplicitPlayback() -> Bool {
-        guard !blocksExplicitPlayback else { return false }
+    @discardableResult mutating func requestExplicitPlayback(fromMediaCommand: Bool = false) -> Bool {
+        // Only an intentional system Play can override this minimization.
+        // A late AVPlayer rate change must still honor the pause.
+        guard fromMediaCommand || !blocksExplicitPlayback else { return false }
         requiresExplicitResume = false
         return true
     }
