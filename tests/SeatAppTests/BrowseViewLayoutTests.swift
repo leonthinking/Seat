@@ -7069,11 +7069,58 @@ final class BrowseViewLayoutTests: XCTestCase {
         }
     }
 
+    private func heroCaptureRegion(_ region: CGRect, toBacking: (CGRect) -> CGRect,
+                                   fromBacking: (CGRect) -> CGRect) -> CGRect {
+        fromBacking(toBacking(region).integral)
+    }
+
+    func testHeroCaptureUsesBackingGridWithoutHidingActualInkChanges() {
+        let region = CGRect(x: 663.5, y: 576.5, width: 49.5, height: 16)
+        for scale: CGFloat in [1, 2] {
+            let toBacking = CGAffineTransform(scaleX: scale, y: scale)
+            let fromBacking = toBacking.inverted()
+            let aligned = heroCaptureRegion(region,
+                toBacking: { $0.applying(toBacking) },
+                fromBacking: { $0.applying(fromBacking) })
+            let physical = aligned.applying(toBacking)
+            XCTAssertEqual(physical, physical.integral)
+            XCTAssertTrue(aligned.contains(region))
+            if scale == 2 {
+                // Half a logical point is one real pixel on Retina. Do not
+                // introduce a padding pixel before comparing local glyph ink.
+                XCTAssertEqual(aligned, region)
+                XCTAssertEqual(physical.width, 99)
+            } else {
+                XCTAssertEqual(aligned, region.integral)
+            }
+        }
+
+        // Preserve the original absolute pixel-difference metric. A genuine
+        // glyph shift in a correctly aligned crop must remain a hard cut.
+        func glyph(offset: Int) -> HeroInk {
+            let width = 20, height = 10
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            for y in 1..<9 {
+                for x in (5 + offset)..<(10 + offset) {
+                    pixels[(y * width + x) * 4] = 255
+                }
+            }
+            return HeroInk(width: width, height: height, scale: 1, pixels: pixels)
+        }
+        XCTAssertEqual(glyph(offset: 0).difference(from: glyph(offset: 0)), 0)
+        XCTAssertGreaterThan(glyph(offset: 0).difference(from: glyph(offset: 3)), 15)
+    }
+
     @MainActor
     private func heroInk(_ rect: CGRect, in view: NSView) throws -> HeroInk {
-        var region = rect.integral
-        XCTAssertTrue(view.bounds.contains(region), "Moving text left the viewport: \(rect)")
+        // Keep the original viewport assertion. Align the actual sample to
+        // backing pixels, not whole logical points: on a Retina window, a
+        // half-point translation is an exact pixel, and rect.integral would
+        // add an alternating left padding pixel to otherwise identical ink.
+        XCTAssertTrue(view.bounds.contains(rect.integral), "Moving text left the viewport: \(rect)")
+        var region = rect
         if !view.isFlipped { region.origin.y = view.bounds.height - region.maxY }
+        region = heroCaptureRegion(region, toBacking: view.convertToBacking, fromBacking: view.convertFromBacking)
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: region))
         view.cacheDisplay(in: region, to: bitmap)
         return HeroInk(width: bitmap.pixelsWide, height: bitmap.pixelsHigh,

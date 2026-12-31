@@ -99,9 +99,31 @@ private final class UserStateFixture: @unchecked Sendable {
 
 @MainActor
 final class UserStateModelTests: XCTestCase {
-    private func wait(_ condition: @MainActor () async -> Bool) async throws {
-        for _ in 0..<300 { if await condition() { return }; try await Task.sleep(for: .milliseconds(10)) }
-        XCTFail("Timed out waiting for user state")
+    private struct UserStateWaitTimeout: Error, CustomStringConvertible {
+        let file: String
+        let line: UInt
+        var description: String { "Timed out waiting for user state at \(file):\(line)" }
+    }
+
+    private func wait(file: StaticString = #filePath, line: UInt = #line, attempts: Int = 300,
+                      _ condition: @MainActor () async -> Bool) async throws {
+        for _ in 0..<attempts { if await condition() { return }; try await Task.sleep(for: .milliseconds(10)) }
+        // A failed prerequisite must stop the test instead of falling through
+        // to index or unwrap a catalog that has not loaded. The original
+        // timeout and predicates remain unchanged; XCTest records the throw.
+        throw UserStateWaitTimeout(file: String(describing: file), line: line)
+    }
+
+    func testUserStateWaitTimeoutStopsBeforeDependentAssertions() async throws {
+        var checks = 0
+        do {
+            try await wait(attempts: 1) { checks += 1; return false }
+            XCTFail("Unfulfilled prerequisite must throw before dependent assertions")
+        } catch let error as UserStateWaitTimeout {
+            XCTAssertTrue(error.file.hasSuffix("UserStateModelTests.swift"))
+            XCTAssertGreaterThan(error.line, 0)
+        }
+        XCTAssertEqual(checks, 1)
     }
     private func setup(series: Bool = false, cache: ContinuingCache? = nil, favorite: Bool = false,
                        movieIDs: [String] = ["movie"]) async throws -> (ApplicationModel, UserStateFixture, UserStateStorage) {
@@ -115,7 +137,9 @@ final class UserStateModelTests: XCTestCase {
         let model = ApplicationModel(storage: storage, credentials: .init(read: { _ in "token" }, save: { _,_ in }, remove: { _ in }),
             clientFactory: { MediaServerClient(connection:$0, token:$1, deviceID:$2, session:session) }, continuingCache: cache)
         model.refresh(); try await wait { model.catalogComplete && model.homeContentReady }
-        model.showDetail(model.items[0]); try await wait { !model.detailLoading && !model.seriesLoading }
+        model.showDetail(try XCTUnwrap(model.items.first, "Completed fixture catalog must contain a movie"))
+        try await wait { !model.detailLoading && !model.seriesLoading }
+        _ = try XCTUnwrap(model.detail, "Completed fixture detail must exist")
         return (model, fixture, storage)
     }
     private func temporaryCache() throws -> ContinuingCache {
@@ -491,7 +515,7 @@ final class UserStateModelTests: XCTestCase {
         model.switchConnection(second.id)
         try await wait { !model.userStateBusy && model.catalogComplete }
         XCTAssertEqual(model.connection?.userID, "new-user")
-        XCTAssertFalse(model.items[0].userData.isFavorite); XCTAssertNil(model.userStateError)
+        XCTAssertFalse(try XCTUnwrap(model.items.first, "Completed account catalog must contain a movie").userData.isFavorite); XCTAssertNil(model.userStateError)
     }
     func testSameAccountAliasRefreshesAfterDelayedMutationCompletes() async throws {
         let (model, fixture, _) = try await setup(); fixture.writeDelay = 0.25
@@ -500,7 +524,7 @@ final class UserStateModelTests: XCTestCase {
         model.saved.connections.append(alias)
         model.toggleFavorite(model.detail!); try await wait { fixture.writeCount == 1 }
         model.switchConnection(alias.id); try await wait { model.catalogComplete }
-        XCTAssertFalse(model.items[0].userData.isFavorite)
+        XCTAssertFalse(try XCTUnwrap(model.items.first, "Completed account catalog must contain a movie").userData.isFavorite)
         fixture.favoriteReadOverride = nil
         try await wait { !model.userStateBusy && model.catalogComplete && model.items.first?.userData.isFavorite == true }
         XCTAssertEqual(model.connection?.id, alias.id); XCTAssertFalse(model.userStateNeedsRefresh)
@@ -547,7 +571,7 @@ final class UserStateModelTests: XCTestCase {
         fixture.readsFail(false); restarted.refresh()
         try await wait { restarted.catalogComplete && !restarted.userStateNeedsRefresh }
         XCTAssertNil(restarted.recovery(for:"movie", connection:connection)); XCTAssertTrue(storage.value.pendingUserStates.isEmpty)
-        XCTAssertEqual(fixture.writeCount, 1); XCTAssertTrue(restarted.items[0].userData.played)
+        XCTAssertEqual(fixture.writeCount, 1); XCTAssertTrue(try XCTUnwrap(restarted.items.first, "Completed restart catalog must contain a movie").userData.played)
     }
     func testEpisodeSeriesConflictRetainsPendingAndRecoveryUntilMatchingRefresh() async throws {
         let (model, fixture, storage) = try await setup(series: true)
