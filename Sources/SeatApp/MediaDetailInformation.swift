@@ -28,16 +28,23 @@ enum MediaDetailInformation {
         return labels.joined(separator: " · ")
     }
 
+    static func year(_ item: MediaItem) -> String? {
+        item.productionYear.flatMap { $0 > 0 ? String($0) : nil } ?? item.premiereDate?.formatted(.iso8601.year())
+    }
+
+    static func duration(_ item: MediaItem) -> String? {
+        guard item.durationSeconds > 0 else { return nil }
+        return item.durationSeconds >= 60 ? "\(Int(item.durationSeconds / 60)) 分钟" : durationText(item.durationSeconds)
+    }
+
+    static func classifications(_ item: MediaItem) -> [String] {
+        [genres(item.genres), item.officialRating]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
     static func headline(_ item: MediaItem) -> [String] {
-        let year = item.productionYear.flatMap { $0 > 0 ? String($0) : nil } ?? item.premiereDate?.formatted(.iso8601.year())
-        let length = item.durationSeconds >= 60 ? "\(Int(item.durationSeconds / 60)) 分钟" : durationText(item.durationSeconds)
-        return [
-            year,
-            item.communityRating.map { "★ " + $0.formatted(.number.precision(.fractionLength(1))) },
-            item.durationSeconds > 0 ? length : nil,
-            genres(item.genres),
-            item.officialRating
-        ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let rating = item.communityRating.map { "★ " + $0.formatted(.number.precision(.fractionLength(1))) }
+        return [year(item), rating, duration(item)].compactMap { $0 } + classifications(item)
     }
 
     private static func resolution(_ stream: MediaStream) -> String? {

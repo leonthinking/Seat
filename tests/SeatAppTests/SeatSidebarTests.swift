@@ -175,9 +175,10 @@ final class SeatSidebarTests: XCTestCase {
             try await settle(host.controller.view)
             let frames = host.frames.values
             let go = try XCTUnwrap(frames["toolbar-go"])
-            let refresh = try XCTUnwrap(frames["toolbar-refresh"])
+            let primaryAction = try XCTUnwrap(frames[servers > 0 ? "toolbar-search" : "toolbar-refresh"])
+            XCTAssertNil(frames[servers > 0 ? "toolbar-refresh" : "toolbar-search"])
             XCTAssertEqual(try XCTUnwrap(frames["sidebar-pane"]).width, 0, accuracy: 0.5)
-            XCTAssertLessThanOrEqual(go.maxX, refresh.minX)
+            XCTAssertLessThanOrEqual(go.maxX, primaryAction.minX)
             XCTAssertEqual(frames["toolbar-source"] != nil, servers > 0 && width >= 900)
             XCTAssertEqual(frames["toolbar-library"] != nil, servers > 0)
             XCTAssertEqual(model.applicationPreferences.sidebarCollapsed, userCollapsed)
@@ -189,7 +190,7 @@ final class SeatSidebarTests: XCTestCase {
                 let tabs = try XCTUnwrap(frames["toolbar-tabs"])
                 XCTAssertLessThan(go.maxX, tabs.minX)
                 XCTAssertEqual(tabs.midX, width / 2, accuracy: 0.5)
-                XCTAssertLessThan(tabs.maxX, refresh.minX)
+                XCTAssertLessThan(tabs.maxX, primaryAction.minX)
             }
         }
     }

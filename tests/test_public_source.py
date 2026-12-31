@@ -1,5 +1,7 @@
 """Regressions for publishing the public source without its private work history."""
+import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -18,6 +20,11 @@ mac_spec.loader.exec_module(mac_regression)
 
 
 class PhysicalMacRegressionTests(unittest.TestCase):
+    sdk_cases = (b"testSixtyFPSVideoRendersBeyondThirtyFPSAndFramesChange",
+                 b"testShortFixtureSeekStillMeasuresDecodedAudioAndVideo",
+                 b"testMKVHEVC10BitAndAC3ActuallyDecodeAndSeek",
+                 b"testOutputMuteSurvivesTrackReplacementReloadAndRapidChanges")
+
     def test_filter_with_no_match_or_partial_results_cannot_pass(self):
         manifest = "SeatAppTests.Example/testOne\nSeatAppTests.Example/testTwo\n"
         output = b"Test Case '-[SeatAppTests.Example testOne]' passed (0.02 seconds).\n"
@@ -70,10 +77,7 @@ class PhysicalMacRegressionTests(unittest.TestCase):
             self.assertEqual([release[k] for k in keys[1:]], ["/tmp/sdk", "/tmp/sdk"])
 
     def test_sdk_requires_startup_decode_seek_and_mute(self):
-        names = (b"testSixtyFPSVideoRendersBeyondThirtyFPSAndFramesChange",
-                 b"testShortFixtureSeekStillMeasuresDecodedAudioAndVideo",
-                 b"testMKVHEVC10BitAndAC3ActuallyDecodeAndSeek",
-                 b"testOutputMuteSurvivesTrackReplacementReloadAndRapidChanges")
+        names = self.sdk_cases
         log = b"".join(b"Test Case '-[SeatPlaybackTests.Suite " + name + b"]' passed\n" for name in names)
         with self.assertRaisesRegex(ValueError, "libmpv"):
             mac_regression.validate_sdk_log(log)
@@ -82,6 +86,87 @@ class PhysicalMacRegressionTests(unittest.TestCase):
         for partial in [log.replace(name, b"other") for name in names] + [log + b"1 skipped"]:
             with self.assertRaises(ValueError):
                 mac_regression.validate_sdk_log(partial)
+
+    def test_proof_header_identifies_the_commit_without_disclosing_environment_values(self):
+        commit = "a" * 40
+        with tempfile.TemporaryDirectory() as folder:
+            library = Path(folder) / "opt/mpv/lib/libmpv.dylib"
+            library.parent.mkdir(parents=True)
+            library.touch()
+            env = {"GH_TOKEN": "private-fixture-token", "DEVELOPER_DIR": "/private/fixture-xcode",
+                   "HOMEBREW_PREFIX": folder}
+            with mock.patch.dict("os.environ", env), \
+                    mock.patch.object(mac_regression.shutil, "which", return_value=str(library)), \
+                    mock.patch.object(mac_regression, "output", return_value="private-fixture-session") as output:
+                header = mac_regression.proof_header(commit)
+                self.assertRegex(header, rb"\ASEAT_FULL_V1 " + commit.encode() + rb" [0-9a-f]{64}\n\Z")
+                self.assertEqual(header, mac_regression.proof_header(commit))
+                # The media-reference control launches mpv separately from libmpv.
+                with mock.patch.object(mac_regression.shutil, "which",
+                                       side_effect=lambda name: None if name == "mpv" else str(library)):
+                    self.assertEqual(mac_regression.proof_header(commit), b"")
+                output.return_value = "different-fixture-session"
+                self.assertNotEqual(header, mac_regression.proof_header(commit))
+                output.side_effect = OSError("unavailable")
+                self.assertEqual(mac_regression.proof_header(commit), b"")
+
+    def exercise_proof(self, fault=None):
+        commit = "a" * 40
+        header = b"SEAT_FULL_V1 " + commit.encode() + b" " + b"b" * 64 + b"\n"
+        case = "SeatPlaybackTests.MediaAdjustmentTests/testDisplayRatioFollowsDecodedPixelAspectRotationAndReplacedMedia"
+        ordinary = (f"Test Case '-[{case.replace('/', ' ')}]' passed\nExecuted 1 test, with 0 failures\n".encode()
+                    + b"Ran 1 test in 0.1s\nOK\n" * 2)
+        prepare = b"decoder prepared \xff\r\n"
+        sdk = b"".join(b"Test Case '-[SeatPlaybackTests.Suite " + name + b"]' passed\n" for name in self.sdk_cases)
+        marker = b"SEAT_RELEASE_SDK_VERIFIED\n"
+        if fault == "misplaced marker":
+            prepare += marker
+        else:
+            sdk += marker
+        stages = []
+
+        def run(command, **kwargs):
+            if command[0] == "git":
+                return subprocess.CompletedProcess(command, 0)
+            if command == ["./scripts/test.sh"]:
+                phase, log = "ordinary", ordinary
+            elif "scripts/prepare-decoder.py" in command:
+                phase, log = "prepare", prepare
+            else:
+                self.assertEqual(command[:2], ["swift", "test"])
+                self.assertTrue(kwargs["env"]["SEAT_EXPECTED_SDK"])
+                phase, log = "sdk", sdk
+            stages.append(phase)
+            return subprocess.CompletedProcess(command, 1 if fault == phase else 0, stdout=log)
+
+        def read(command, **kwargs):
+            if command[0] == "swift" and "list" in command:
+                return case + "\n"
+            self.assertEqual(command[0], "git")
+            return commit if "rev-parse" in command else b""
+
+        with io.TextIOWrapper(io.BytesIO(), write_through=True) as stream, \
+                mock.patch.object(mac_regression.sys, "stdout", stream), \
+                mock.patch.object(mac_regression, "proof_header", return_value=header) as make_header, \
+                mock.patch.object(subprocess, "run", side_effect=run), \
+                mock.patch.object(subprocess, "check_output", side_effect=read):
+            digest = mac_regression.run_suite(commit)
+            make_header.assert_called_with(commit)
+            self.assertEqual(stages, ["ordinary", "prepare", "sdk"])
+            expected = header + ordinary + mac_regression.SDK_BOUNDARY + prepare + sdk
+            self.assertEqual(stream.buffer.getvalue(), expected)
+            self.assertEqual(expected.count(mac_regression.SDK_BOUNDARY), 1)
+            self.assertEqual(digest, hashlib.sha256(expected).hexdigest())
+
+    def test_report_hash_covers_exact_stdout_with_separate_full_and_sdk_runs(self):
+        self.exercise_proof()
+
+    def test_failed_commands_or_misplaced_sdk_marker_cannot_produce_a_report(self):
+        for stage in ("ordinary", "prepare", "sdk"):
+            with self.subTest(stage=stage), self.assertRaises(subprocess.CalledProcessError):
+                self.exercise_proof(stage)
+        with self.assertRaises(ValueError):
+            self.exercise_proof("misplaced marker")
 
     def test_retest_invalidates_previous_pass_and_cannot_overwrite_newer_failure(self):
         with mock.patch.object(mac_regression, "post_status", return_value="12") as post, \
@@ -327,10 +412,13 @@ class PublicSourceTests(unittest.TestCase):
                          "tests/fixtures/hevc-ac3.mkv", "docs/decoder-sources.md",
                          "scripts/decoder-sources.py", "scripts/decoder-sources.lock.json", "scripts/prepare-decoder.py"):
             self.assertIn(required, paths)
-        # Adding compiled sources requires an explicit public-source review.
-        compiled = {p.relative_to(ROOT).as_posix() for p in (ROOT / "Sources").rglob("*")
-                    if p.suffix in (".swift", ".c", ".h")}
-        self.assertFalse(compiled.difference(paths), compiled.difference(paths))
+        # The product, its Swift tests and their fixtures travel together.
+        # Development-only lab tests belong to a separate target.
+        common = [ROOT / "Sources", ROOT / "tests/fixtures"]
+        common.extend(d for d in (ROOT / "tests").glob("*Tests") if d.name != "SeatLabTests")
+        required = {p.relative_to(ROOT).as_posix() for directory in common
+                    for p in directory.rglob("*") if p.is_file() and p.name != ".DS_Store"}
+        self.assertFalse(required.difference(paths), required.difference(paths))
 
 
 if __name__ == "__main__":

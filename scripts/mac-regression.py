@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import time
 
 CONTEXT = "Seat / physical Mac regression"
 ROOT = Path(__file__).resolve().parents[1]
+SDK_BOUNDARY = b"\nSEAT_RELEASE_SDK_BEGIN_V1\n"
 
 
 def output(*args):
@@ -69,22 +71,59 @@ def playback_environment(sdk=None):
     return env
 
 
+def proof_header(commit):
+    """Bind the ordinary lane to this Mac session without printing local identifiers."""
+    env = playback_environment()
+    prefix = Path(env.get("HOMEBREW_PREFIX", "/opt/homebrew"))
+    tools = [sys.executable, "/usr/bin/python3",
+             *(shutil.which(name) for name in ("python3", "swift", "ffmpeg", "ffprobe", "mpv")),
+             prefix / "opt/mpv/lib/libmpv.dylib",
+             *sorted((prefix / "opt/mpv/include/mpv").glob("*.h"))]
+    try:
+        session = output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
+        if not session or not all(tools):
+            return b""
+        runtime = [commit, session, platform.release(), platform.machine(), sys.version,
+                   output("swift", "--version"), output("xcrun", "--show-sdk-build-version"),
+                   {key: value for key, value in env.items()
+                    if key.startswith(("LC_", "DYLD_", "SEATSIX_", "SWIFTFLAGS", "XCTest"))
+                    or key in ("DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "PYTHONPATH", "PYTHONHOME",
+                               "PYTHONOPTIMIZE", "LANG", "TZ", "HOMEBREW_PREFIX",
+                               "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH")}]
+        for tool in tools:
+            path = Path(tool).resolve(strict=True)
+            runtime.append([str(path), path.stat().st_mtime_ns, path.stat().st_size])
+    except (OSError, subprocess.CalledProcessError):
+        # A missing fingerprint prevents reuse, never the original regression.
+        return b""
+    digest = hashlib.sha256(json.dumps(runtime, sort_keys=True).encode()).hexdigest()
+    return f"SEAT_FULL_V1 {commit} {digest}\n".encode()
+
+
 def run_suite(commit):
     with tempfile.TemporaryDirectory() as temp:
         checkout = Path(temp) / "checkout"
         subprocess.run(["git", "clone", "--no-local", "--no-checkout", str(ROOT), checkout], check=True)
         subprocess.run(["git", "checkout", "--detach", commit], cwd=checkout, check=True)
+        def emit(data):
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            return data
+
         def execute(command, env=None):
             run = subprocess.run(command, cwd=checkout, env=env, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT)
-            sys.stdout.buffer.write(run.stdout)
-            sys.stdout.buffer.flush()
+            emit(run.stdout)
             run.check_returncode()
             return run.stdout
 
-        log = execute(["./scripts/test.sh"], playback_environment())
-        validate_log(log)
-        check_swift(log, (), playback_environment(), cwd=checkout)
+        header = emit(proof_header(commit))
+        normal = execute(["./scripts/test.sh"], playback_environment())
+        validate_log(normal)
+        check_swift(normal, (), playback_environment(), cwd=checkout)
+        if header and header != proof_header(commit):
+            raise SystemExit("Runtime changed during regression.")
+        log = header + normal + emit(SDK_BOUNDARY)
         sdk = Path(temp) / "sdk"
         cache = ROOT / ".runtime/decoder-download"
         log += execute([sys.executable, "scripts/prepare-decoder.py", sdk, "--cache", cache])

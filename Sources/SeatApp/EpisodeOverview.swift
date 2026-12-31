@@ -45,9 +45,10 @@ struct MediaOverviewView: View {
     let hideUnwatched: Bool
     @Binding var expanded: Bool
     var isLoading = false
+    var cinematic = false
 
     var body: some View {
-        ScopedMediaOverviewView(item: item, hideUnwatched: hideUnwatched, expanded: $expanded, isLoading: isLoading)
+        ScopedMediaOverviewView(item: item, hideUnwatched: hideUnwatched, expanded: $expanded, isLoading: isLoading, cinematic: cinematic)
             .id(EpisodeOverviewScope(connection: connection, item: item, hideUnwatched: hideUnwatched))
     }
 }
@@ -57,6 +58,7 @@ private struct ScopedMediaOverviewView: View {
     let hideUnwatched: Bool
     @Binding var expanded: Bool
     let isLoading: Bool
+    let cinematic: Bool
     @State private var revealed = false
     @Environment(\.detailArtworkAppearance) private var appearance
 
@@ -85,6 +87,8 @@ private struct ScopedMediaOverviewView: View {
                 }
             case .overview(let overview):
                 overviewText(overview)
+                    .movingField(.overview, text: overview, for: item.id, detail: true,
+                                 current: cinematic, expanded: expanded)
                 Button(expanded ? "收起简介" : "展开简介") { expanded.toggle() }
                     .buttonStyle(.plain).font(.caption).foregroundStyle(appearance.accentText)
                     .accessibilityIdentifier("episode-overview-expansion")

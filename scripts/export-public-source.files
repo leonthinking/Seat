@@ -67,6 +67,7 @@ Sources/SeatApp/PlaybackEpisodeSkipSettings.swift
 Sources/SeatApp/PlaybackFrameExport.swift
 Sources/SeatApp/PlaybackInformationView.swift
 Sources/SeatApp/PlaybackInteraction.swift
+Sources/SeatApp/PlaybackNowPlaying.swift
 Sources/SeatApp/PlaybackPictureInPicture.swift
 Sources/SeatApp/PlaybackPreferences.swift
 Sources/SeatApp/PlaybackPreviewBubble.swift
@@ -291,6 +292,7 @@ tests/SeatCoreTests/UserStateMutationTests.swift
 tests/SeatPlaybackTests/LocalChapterTests.swift
 tests/SeatPlaybackTests/LocalPlaybackEngineTests.swift
 tests/SeatPlaybackTests/MediaAdjustmentTests.swift
+tests/SeatPlaybackTests/MediaReferenceIsolationTests.swift
 tests/SeatPlaybackTests/PlaybackCacheTests.swift
 tests/SeatPlaybackTests/PlaybackPreviewSessionTests.swift
 tests/SeatPlaybackTests/PlaybackRateTests.swift

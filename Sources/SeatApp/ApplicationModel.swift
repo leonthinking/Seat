@@ -104,6 +104,7 @@ final class ApplicationModel: ObservableObject {
                 windowChanges.sidebar &+= 1
             }
             if let session = toolbarRefreshSession, session.connection != connection { endToolbarRefresh() }
+            player?.refreshMediaNavigation()
         }
     }
     @Published var libraries: [MediaLibrary] = [] {
@@ -243,7 +244,9 @@ final class ApplicationModel: ObservableObject {
     @Published var filterGenre: String? { didSet { updateLibraryResults() } }
     @Published var watchFilter: LibraryWatchFilter = .all { didSet { updateLibraryResults() } }
     @Published var favoritesOnly = false { didSet { updateLibraryResults() } }
-    @Published private var userStateWrite: (connection: ServerConnection, item: MediaItem)?
+    @Published private var userStateWrite: (connection: ServerConnection, item: MediaItem)? {
+        didSet { player?.refreshMediaNavigation() }
+    }
     @Published private(set) var userStateError: String?
     private var userStateTask: Task<Void, Never>?
     private var changingPlayedAccount: (serverID: String, userID: String)?
@@ -527,9 +530,16 @@ final class ApplicationModel: ObservableObject {
     @Published var player: NativePlaybackController? {
         didSet {
             guard oldValue !== player else { return }
+            oldValue?.refreshMediaNavigation()
             if let previous = oldValue?.connection { retireEarlierScans(for: previous) }
             if let player {
                 let source = player.connection
+                player.playbackPosterRevision = posterRevision
+                player.episodeSwitchAllowed = { [weak self, weak player] in
+                    guard let self, let player else { return false }
+                    return self.allowsEpisodeSwitch(from: player)
+                }
+                player.refreshMediaNavigation()
                 retireEarlierScans(for: source)
                 let key = MediaIdentity(serverID: source.serverID, userID: source.userID, itemID: player.item.id)
                 playbackReadbacks.removeValue(forKey: key)?.task.cancel()
@@ -3455,11 +3465,16 @@ final class ApplicationModel: ObservableObject {
         if let manualSwitchID { return owner.isEpisodeSwitchCurrent(manualSwitchID) }
         return owner.autoPlayNextEpisode && owner.canAutomaticallyContinue
     }
+    private func allowsEpisodeSwitch(from owner: NativePlaybackController) -> Bool {
+        !userStateBusy && !userStateNeedsRefresh && player === owner && !terminating
+            && connection?.id == owner.connection.id && connection?.serverID == owner.connection.serverID
+            && connection?.userID == owner.connection.userID
+    }
+
     func requestEpisodeSwitch(to itemID: String, from owner: NativePlaybackController, fromBeginning: Bool = false) {
-        guard !userStateBusy, !userStateNeedsRefresh, player === owner, owner.canSelectEpisode, let sequence = owner.episodeSequence,
+        guard allowsEpisodeSwitch(from: owner), owner.canSelectEpisode, let sequence = owner.episodeSequence,
               let target = sequence.orderedEpisodes.first(where: { $0.id == itemID }),
-              fromBeginning || target.id != owner.item.id || !owner.isActive,
-              connection?.id == owner.connection.id, !terminating else { return }
+              fromBeginning || target.id != owner.item.id || !owner.isActive else { return }
         invalidatePlaybackIntent()
         let requestID = playbackGeneration
         let switchID = owner.beginEpisodeSwitch()
