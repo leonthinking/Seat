@@ -319,28 +319,222 @@ final class PlaybackChromeLayoutTests: XCTestCase {
         view.cacheDisplay(in: view.bounds, to: image)
         try savePreviewIfRequested(view, name: "player-playhead")
         let scale = CGFloat(image.pixelsHigh) / view.bounds.height
-        func brightness(at x: Int) -> [CGFloat] {
+        func channel(at x: Int, _ channel: KeyPath<NSColor, CGFloat> = \.redComponent) -> [CGFloat] {
             (0..<image.pixelsHigh).compactMap { y in
-                image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.greenComponent
+                image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?[keyPath: channel]
             }
         }
-        let played = brightness(at: image.pixelsWide / 4)
-        let remaining = brightness(at: 3 * image.pixelsWide / 4)
+        let played = channel(at: image.pixelsWide / 4)
+        let remaining = channel(at: 3 * image.pixelsWide / 4)
         XCTAssertGreaterThan(try XCTUnwrap(played.max()), 0.85)
+        let green = channel(at: image.pixelsWide / 4, \.greenComponent)
+        XCTAssertGreaterThan(played[image.pixelsHigh / 2] - green[image.pixelsHigh / 2], 0.6)
         XCTAssertLessThanOrEqual(CGFloat(played.filter { $0 > 0.5 }.count) / scale, 4)
         XCTAssertGreaterThan(try XCTUnwrap(remaining.max()), 0.15)
         XCTAssertLessThan(try XCTUnwrap(remaining.max()), 0.65)
         let markerRegion = (38 * image.pixelsWide / 100)..<(42 * image.pixelsWide / 100)
-        let markerHeight = markerRegion.map { x in brightness(at: x).filter { $0 > 0.75 }.count }.max()
+        let markerHeight = markerRegion.map { x in channel(at: x).filter { $0 > 0.75 }.count }.max()
         XCTAssertGreaterThan(CGFloat(try XCTUnwrap(markerHeight)) / scale, 8,
                              "The 40% playhead must be taller than its rail")
         // Both portions of the rail need a visible edge against white video.
         // A broad shadow behind the slider would also darken unrelated pixels.
         for x in [image.pixelsWide / 10, image.pixelsWide * 9 / 10] {
-            let strip = brightness(at: x)
+            let strip = channel(at: x, \.greenComponent)
             XCTAssertLessThan(try XCTUnwrap(strip.min()), 0.8)
             XCTAssertLessThanOrEqual(CGFloat(strip.filter { $0 < 0.95 }.count) / scale, 6)
         }
+    }
+
+    @MainActor
+    func testPlayerArrowsButtonsAndFocusedSliderShareOneAnimatedSeekMarker() async throws {
+        final class PlayerWindow: NSWindow {
+            // Exercise the real window handler without stealing the user's input.
+            override var isKeyWindow: Bool { true }
+            weak var focused: NSResponder?
+            override var firstResponder: NSResponder? { focused ?? super.firstResponder }
+            override var mouseLocationOutsideOfEventStream: NSPoint { .init(x: 20, y: 180) }
+        }
+        let restore = enableAccessibilityTree()
+        defer { restore() }
+        let movie = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: movie) }
+        let media = Process()
+        media.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        media.arguments = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                           "color=c=navy:size=160x90:rate=10", "-t", "240", "-c:v", "libx264",
+                           "-preset", "ultrafast", "-g", "10", movie.path]
+        try media.run()
+        media.waitUntilExit()
+        XCTAssertEqual(media.terminationStatus, 0)
+        let owner = try makeController(type: "Movie")
+        let engine = try LocalPlaybackEngine()
+        defer { engine.shutdown() }
+        try await engine.load(url: movie, startSeconds: 60)
+        await owner.restorePreferences(engine: engine, mediaSourceID: "fixture", streamURL: movie)
+        owner.preparing = false
+        owner.sample()
+        let input = PlaybackInteractionController()
+        let host = NSHostingController(rootView: PlaybackContent(controller: owner, interaction: input)
+            .frame(width: 940, height: 490))
+        let window = PlayerWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.orderBack(nil)
+        input.attach(to: window, controller: owner)
+        defer { input.detach(); window.contentViewController = nil; window.close() }
+        func settle(_ ms: Int) async throws {
+            try await Task.sleep(for: .milliseconds(ms))
+            host.view.layoutSubtreeIfNeeded()
+        }
+        func sliderIn(_ view: NSView) -> PlaybackSeekSlider? {
+            if let slider = view as? PlaybackSeekSlider { return slider }
+            return view.subviews.lazy.compactMap(sliderIn).first
+        }
+        try await settle(180)
+        let slider = try XCTUnwrap(sliderIn(host.view))
+        let track = slider.convert(slider.bounds, to: host.view)
+        func press(_ name: String) throws {
+            let action = try XCTUnwrap(snapshot(host.view).first { $0.name == name && $0.role == "AXButton" })
+            XCTAssertTrue((action.element as AnyObject).accessibilityPerformPress?() == true)
+        }
+        func arrow(_ code: UInt16, repeating: Bool = false) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+                windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                isARepeat: repeating, keyCode: code))
+            let passed = input.handle(event)
+            if window.focused === slider {
+                XCTAssertTrue(passed === event)
+                if let passed { slider.keyDown(with: passed) }
+            } else {
+                XCTAssertEqual(passed == nil, !repeating)
+            }
+        }
+
+        // Measure accent pixels above and below the rail, and white ink inside.
+        func marker() throws -> (width: CGFloat, center: CGFloat, white: Int) {
+            let image = try XCTUnwrap(slider.bitmapImageRepForCachingDisplay(in: slider.bounds))
+            slider.cacheDisplay(in: slider.bounds, to: image)
+            let scale = CGFloat(image.pixelsWide) / slider.bounds.width
+            var left = image.pixelsWide, right = -1, white = 0
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    guard let c = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > 0.6 else { continue }
+                    if c.redComponent > 0.85 && c.greenComponent > 0.85 && c.blueComponent > 0.85 { white += 1 }
+                    if abs(y - image.pixelsHigh / 2) > Int(3 * scale),
+                       c.redComponent > 0.7, c.greenComponent < 0.3, c.blueComponent < 0.5 {
+                        left = min(left, x)
+                        right = max(right, x)
+                    }
+                }
+            }
+            XCTAssertGreaterThan(right, left)
+            return (CGFloat(right - left + 1) / scale, CGFloat(right + left + 1) / (2 * scale), white)
+        }
+        func checkMorph(_ name: String) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(210))
+            repeat {
+                try await settle(20)
+                let width = try marker().width
+                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    if name == "opening" { XCTAssertGreaterThan(width, 38) }
+                    else { XCTAssertLessThan(width, 15) }
+                    return
+                }
+                if (15...37).contains(width) {
+                    try savePreviewIfRequested(slider, name: "player-seek-" + name)
+                    return
+                }
+            } while .now < deadline
+            XCTFail("No intermediate playhead size while \(name)")
+        }
+        let dot = try marker()
+        XCTAssertLessThan(dot.width, 15)
+        input.setPointerOutside(true)
+        try arrow(124)
+        XCTAssertEqual(owner.manualSeekTarget, 70)
+        try arrow(124)
+        XCTAssertEqual(owner.manualSeekTarget, 80)
+        XCTAssertEqual(owner.seekFeedback?.label, "+20")
+        try await checkMorph("opening")
+        XCTAssertTrue(input.controlsVisible)
+        input.setPointerOutside(false)
+        try await settle(180)
+        let plus20 = try marker()
+        XCTAssertGreaterThan(plus20.width, 38)
+        XCTAssertGreaterThan(plus20.white, 6)
+        XCTAssertEqual(plus20.center, try XCTUnwrap(slider.cell as? NSSliderCell).knobRect(flipped: slider.isFlipped).midX, accuracy: 2)
+        try savePreviewIfRequested(slider, name: "player-seek-20")
+        try press("后退 10 秒")
+        XCTAssertEqual(owner.seekFeedback?.label, "+10")
+        try press("前进 10 秒")
+        try press("前进 10 秒")
+        window.focused = slider
+        try arrow(124, repeating: true)
+        XCTAssertEqual(owner.seekFeedback?.label, "+30")
+        for _ in 0..<3 { try arrow(124) }
+        XCTAssertEqual(owner.seekFeedback?.label, "+60")
+        XCTAssertEqual(owner.manualSeekTarget, 120)
+        try await settle(250)
+        XCTAssertNil(owner.manualSeekTarget)
+        XCTAssertEqual(owner.seekFeedback?.label, "+60")
+        let plus60 = try marker()
+        XCTAssertGreaterThan(plus60.center, plus20.center)
+        XCTAssertEqual(plus60.center, try XCTUnwrap(slider.cell as? NSSliderCell).knobRect(flipped: slider.isFlipped).midX, accuracy: 2)
+        try savePreviewIfRequested(slider, name: "player-seek-60")
+        let expiry = try XCTUnwrap(owner.seekFeedback?.deadline)
+        try await Task.sleep(until: expiry.advanced(by: .milliseconds(-100)), clock: .continuous)
+        XCTAssertEqual(owner.seekFeedback?.label, "+60", "The first press must not clear the latest one")
+        try await Task.sleep(until: expiry, clock: .continuous)
+        try await checkMorph("closing")
+        try await settle(180)
+        XCTAssertNil(owner.seekFeedback)
+        XCTAssertEqual(try marker().width, dot.width, accuracy: 2)
+        XCTAssertEqual(slider.convert(slider.bounds, to: host.view), track)
+        try savePreviewIfRequested(slider, name: "player-seek-closed")
+        for _ in 0..<3 { try arrow(123) }
+        XCTAssertEqual(owner.seekFeedback?.label, "−30")
+        try await settle(210)
+        try savePreviewIfRequested(slider, name: "player-seek-back")
+        engine.play()
+        try await settle(210)
+        engine.pause()
+        owner.sample()
+        XCTAssertGreaterThan(owner.elapsedSeconds, 90)
+        try arrow(124)
+        XCTAssertEqual(owner.seekFeedback?.label, "−20", "Playback time must not contribute to the total")
+        slider.trackDrag {
+            XCTAssertNil(owner.seekFeedback)
+            slider.doubleValue = 2
+            slider.valueChanged()
+        }
+        XCTAssertNil(owner.seekFeedback)
+        var preferences = owner.interfacePreferences
+        preferences.seekForwardSeconds = 60
+        preferences.seekBackwardSeconds = 5
+        owner.updateInterfacePreferences(preferences)
+        try arrow(123)
+        XCTAssertEqual(owner.seekFeedback?.label, "−2")
+        try await settle(220)
+        let start = try marker()
+        XCTAssertGreaterThan(start.width, 38)
+        XCTAssertLessThan(start.center, 28)
+        XCTAssertGreaterThan(start.white, 6)
+        try savePreviewIfRequested(slider, name: "player-seek-start")
+        try arrow(124)
+        XCTAssertEqual(owner.seekFeedback?.label, "+58")
+        try arrow(123)
+        XCTAssertEqual(owner.seekFeedback?.label, "+53")
+        owner.requestSeek(to: 237)
+        XCTAssertNil(owner.seekFeedback)
+        try arrow(124)
+        XCTAssertEqual(owner.seekFeedback?.label, "+2.5")
+        try await settle(230)
+        let end = try marker()
+        XCTAssertGreaterThan(end.width, 38)
+        XCTAssertGreaterThan(end.center, slider.bounds.width - 30)
+        XCTAssertGreaterThan(end.white, 6)
+        try savePreviewIfRequested(slider, name: "player-seek-end")
+        await owner.stop()
+        XCTAssertNil(owner.seekFeedback)
     }
 
     @MainActor
